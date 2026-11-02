@@ -105,6 +105,7 @@ class BLEManager:
         self._connecting: set = set()
         self.disconnected_cooldown: Dict[str, float] = {}
         self.discovered_esps: Dict[str, Dict[str, Any]] = {}
+        self._logged_discovered_esps: set = set()
         self.pending_esp_connections: set = set()
         self.current_room: str = DEFAULT_ROOM
         self._registry_lock = threading.Lock()
@@ -137,10 +138,14 @@ class BLEManager:
         self.stop_event.set()
 
         if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._disconnect_all(), self._loop)
+            try:
+                future = asyncio.run_coroutine_threadsafe(self._disconnect_all(), self._loop)
+                future.result(timeout=1.0)
+            except Exception:
+                pass
 
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=0.2)
+            self._thread.join(timeout=1.5)
 
         with self._registry_lock:
             self.devices.clear()
@@ -152,9 +157,24 @@ class BLEManager:
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self._main_async_supervisor())
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logger.debug(f"[BLEManager] Supervisor loop exited: {e}")
         finally:
+            try:
+                # Cancel and await all remaining pending tasks to prevent 'Task was destroyed but it is pending'
+                pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+                if pending:
+                    for t in pending:
+                        t.cancel()
+                    self._loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            except Exception:
+                pass
+            try:
+                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            except Exception:
+                pass
             self._loop.close()
 
     async def _main_async_supervisor(self) -> None:
@@ -165,7 +185,17 @@ class BLEManager:
 
         while not self.stop_event.is_set():
             try:
-                await self._scan_and_connect()
+                # Run scan in a cancellable task so stopping the manager interrupts the 2.0s scan immediately
+                scan_task = asyncio.create_task(self._scan_and_connect())
+                while not scan_task.done():
+                    if self.stop_event.is_set():
+                        scan_task.cancel()
+                        break
+                    await asyncio.sleep(0.05)
+                if not scan_task.cancelled():
+                    await scan_task
+            except asyncio.CancelledError:
+                break
             except (BleakError, OSError) as ble_err:
                 logger.debug(f"[BLEManager] BLE radio scan error (adapter may be powered off): {ble_err}")
             except Exception as e:
@@ -195,11 +225,10 @@ class BLEManager:
                 continue
 
             now = time.time()
-            if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 10.0:
-                continue
-
             with self._registry_lock:
                 if addr in self.devices or addr in self._connecting:
+                    if addr in self.discovered_esps:
+                        self.discovered_esps[addr]["last_seen"] = now
                     continue
 
             # Match strictly by advertised service UUID
@@ -247,6 +276,16 @@ class BLEManager:
                         "ble_device": d,
                     }
 
+                # Deduplicated discovery logging
+                if addr not in self._logged_discovered_esps:
+                    self._logged_discovered_esps.add(addr)
+                    status_str = "Busy 🔒" if is_busy else "Available"
+                    rssi_val = getattr(adv, "rssi", 0) if adv else 0
+                    logger.info(
+                        f"[BLEManager] Discovered {status_str} ESP32: '{friendly_name}' ({addr}) "
+                        f"[RSSI: {rssi_val} dBm]"
+                    )
+
                 # ESPs require explicit user connection click (or pre-requested connection)
                 should_connect = (addr in self.pending_esp_connections or name in self.pending_esp_connections)
                 if should_connect and not is_busy:
@@ -258,23 +297,47 @@ class BLEManager:
                     asyncio.create_task(self._connect_and_manage_device(d))
             else:
                 # Phones: auto-connect link layer so teacher can receive LAPTOP_ANNOUNCE
+                # Cooldown strictly prevents immediate auto-reconnect loops when manually disconnected
+                if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 5.0:
+                    continue
+
                 with self._registry_lock:
                     self._connecting.add(addr)
                 logger.info(f"[BLEManager] Discovered matching Phone: '{name or addr}' ({addr})")
                 asyncio.create_task(self._connect_and_manage_device(d))
 
         # Prune stale discovered ESPs not seen for > 10.0 seconds
+        # (Preserve devices actively connecting or connected awaiting authentication)
         stale_cutoff = time.time() - 10.0
         with self._registry_lock:
-            stale_addrs = [a for a, info in self.discovered_esps.items() if info.get("last_seen", 0) < stale_cutoff]
+            stale_addrs = [
+                a for a, info in self.discovered_esps.items()
+                if info.get("last_seen", 0) < stale_cutoff
+                and a not in self.devices
+                and a not in self._connecting
+            ]
             for a in stale_addrs:
                 del self.discovered_esps[a]
+                self._logged_discovered_esps.discard(a)
+
+        self._publish_esp_discovery()
+
+    def _publish_esp_discovery(self) -> None:
+        """Emits EspDiscoveryUpdatedEvent with the latest snapshot of discovered ESPs."""
+        with self._registry_lock:
             snapshot = [
                 {
                     "address": info["address"],
                     "name": info["name"],
                     "is_busy": info["is_busy"],
-                    "rssi": info["rssi"],
+                    "rssi": info.get("rssi", 0),
+                    "is_connecting": bool(
+                        info["address"] in self._connecting
+                        or (
+                            info["address"] in self.devices
+                            and not self.devices[info["address"]].is_authenticated
+                        )
+                    ),
                 }
                 for info in self.discovered_esps.values()
             ]
@@ -354,6 +417,8 @@ class BLEManager:
             # Successfully connected; remove from pending connection queue
             self.pending_esp_connections.discard(addr)
             self.pending_esp_connections.discard(name)
+            with self._registry_lock:
+                self._connecting.discard(addr)
 
             logger.info(f"[BLEManager] Connected to {port_label}. Subscribing to notifications...")
 
@@ -493,6 +558,7 @@ class BLEManager:
                     )
                 )
                 logger.info(f"[BLEManager] Authenticated {ctx.device_type} on {ctx.port_label}")
+                self._publish_esp_discovery()
             else:
                 logger.warning(f"[BLEManager] Handshake failed for {ctx.port_label}: status={response.get('status')}")
         else:
@@ -541,6 +607,9 @@ class BLEManager:
             except Exception:
                 pass
 
+        # Publish discovery update so if an ESP connection ended or failed, the UI updates
+        self._publish_esp_discovery()
+
     async def _disconnect_all(self) -> None:
         """Async routine to disconnect all active BLE clients."""
         with self._registry_lock:
@@ -562,6 +631,7 @@ class BLEManager:
         if target_addr:
             self.disconnected_cooldown[target_addr] = time.time()
             self.pending_esp_connections.discard(target_addr)
+            self._logged_discovered_esps.discard(target_addr)
             self._cleanup_device(target_addr)
             return True
         return False
@@ -592,13 +662,18 @@ class BLEManager:
 
             if resolved_addr not in self.devices and resolved_addr not in self._connecting:
                 self._connecting.add(resolved_addr)
+                if resolved_addr in self.discovered_esps:
+                    self.discovered_esps[resolved_addr]["last_seen"] = time.time()
                 if self._loop and self._loop.is_running():
                     device_to_connect = target_device if target_device else resolved_addr
                     asyncio.run_coroutine_threadsafe(
                         self._connect_and_manage_device(device_to_connect),
                         self._loop,
                     )
-            return True
+
+        # Notify UI immediately so the card transitions to Connecting state without delay
+        self._publish_esp_discovery()
+        return True
 
     def get_discovered_esps(self) -> List[Dict[str, Any]]:
         """Returns currently discovered nearby ESP readers."""
@@ -609,6 +684,13 @@ class BLEManager:
                     "name": info["name"],
                     "is_busy": info["is_busy"],
                     "rssi": info["rssi"],
+                    "is_connecting": bool(
+                        info["address"] in self._connecting
+                        or (
+                            info["address"] in self.devices
+                            and not self.devices[info["address"]].is_authenticated
+                        )
+                    ),
                 }
                 for info in self.discovered_esps.values()
             ]

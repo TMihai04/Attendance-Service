@@ -181,8 +181,9 @@ class SidebarWidget(QWidget):
 
         # 4. Hardware Connection Status
         status_box = QFrame()
+        status_box.setObjectName("status_box")
         status_box.setStyleSheet(f"""
-            QFrame {{
+            QFrame#status_box {{
                 background-color: #1e1e1e;
                 border: 1px solid #2e2e2e;
                 border-radius: 8px;
@@ -201,6 +202,9 @@ class SidebarWidget(QWidget):
         # ESP32 Container (supports 1 or multiple connected ESPs with session text boxes)
         self._esps_info: List[Dict[str, Any]] = []
         self._discovered_esps_info: List[Dict[str, Any]] = []
+        self._connecting_esps: set = set()
+        self._trash_sink = QWidget(self)
+        self._trash_sink.hide()
         self.esp_container = QWidget()
         self.esp_container.setStyleSheet("background: transparent; border: none;")
         self.esp_layout = QVBoxLayout(self.esp_container)
@@ -395,6 +399,11 @@ class SidebarWidget(QWidget):
     def update_discovered_esps(self, discovered: List[Dict[str, Any]]) -> None:
         """Updates list of passively discovered nearby ESPs and refreshes the container."""
         self._discovered_esps_info = list(discovered)
+        # Clear local connecting tracking if backend explicitly reports device is not connecting
+        for d in self._discovered_esps_info:
+            addr = d.get("address")
+            if addr and not d.get("is_connecting", False):
+                self._connecting_esps.discard(addr)
         self.update_esp_devices(self._esps_info)
 
     def update_esp_devices(self, esps_info: List[Dict[str, Any]]) -> None:
@@ -407,19 +416,21 @@ class SidebarWidget(QWidget):
         self._esps_info = list(esps_info)
         now = int(time.time())
 
-        # Clear existing widgets and layouts from esp_layout
+        # Clear existing widgets and layouts from esp_layout into hidden sink to detach cleanly without top-level window flashing
         while self.esp_layout.count():
             item = self.esp_layout.takeAt(0)
             w = item.widget()
             if w:
-                w.setParent(None)
+                w.hide()
+                w.setParent(self._trash_sink)
                 w.deleteLater()
             l = item.layout()
             if l:
                 while l.count():
                     sub = l.takeAt(0)
                     if sub.widget():
-                        sub.widget().setParent(None)
+                        sub.widget().hide()
+                        sub.widget().setParent(self._trash_sink)
                         sub.widget().deleteLater()
 
         connected_identifiers = set()
@@ -427,8 +438,11 @@ class SidebarWidget(QWidget):
             if esp.get("port"):
                 connected_identifiers.add(esp["port"])
                 connected_identifiers.add(esp["port"].replace("BLE:", ""))
+                self._connecting_esps.discard(esp["port"])
+                self._connecting_esps.discard(esp["port"].replace("BLE:", ""))
             if esp.get("device_id"):
                 connected_identifiers.add(esp["device_id"])
+                self._connecting_esps.discard(esp["device_id"])
 
         has_any_items = bool(self._esps_info or self._discovered_esps_info)
         if not has_any_items:
@@ -437,7 +451,7 @@ class SidebarWidget(QWidget):
             self.esp_layout.addWidget(none_lbl)
             return
 
-        # 1. Render Connected ESPs (🟢 Green Badge)
+        # 1. Render Connected ESPs (🟢 Green Badge with 2-line layout: Name + Session)
         for esp in self._esps_info:
             port = esp.get("port", "")
             dev_id = esp.get("device_id")
@@ -456,17 +470,27 @@ class SidebarWidget(QWidget):
             target_id = port or dev_id or ""
 
             card = QFrame()
-            card.setFixedHeight(26)
+            card.setFixedHeight(38)
             card.setStyleSheet("""
                 QFrame {
                     background-color: #064e3b;
                     border: 1px solid #059669;
                     border-radius: 6px;
+                    padding: 0px;
                 }
             """)
             card_layout = QHBoxLayout(card)
-            card_layout.setContentsMargins(8, 2, 6, 2)
+            card_layout.setContentsMargins(8, 3, 6, 3)
             card_layout.setSpacing(4)
+            card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+            # Left vertical stack: Name on top, Session title / Idle underneath
+            text_container = QWidget()
+            text_container.setStyleSheet("background: transparent; border: none; padding: 0px;")
+            text_layout = QVBoxLayout(text_container)
+            text_layout.setContentsMargins(0, 0, 0, 0)
+            text_layout.setSpacing(1)
+            text_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
             name_lbl = QLabel(label_text)
             name_lbl.setStyleSheet("""
@@ -476,10 +500,39 @@ class SidebarWidget(QWidget):
                     font-weight: 600;
                     border: none;
                     background: transparent;
+                    padding: 0px;
                 }
             """)
             name_lbl.setToolTip(f"Connected on {port}" if port else "Connected")
-            card_layout.addWidget(name_lbl)
+            text_layout.addWidget(name_lbl)
+
+            session_lbl = QLabel(session_text)
+            session_lbl.setToolTip(session_text)
+            if is_idle:
+                session_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #94a3b8;
+                        font-size: 10px;
+                        font-style: italic;
+                        border: none;
+                        background: transparent;
+                        padding: 0px;
+                    }
+                """)
+            else:
+                session_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #a7f3d0;
+                        font-size: 10px;
+                        font-weight: 500;
+                        border: none;
+                        background: transparent;
+                        padding: 0px;
+                    }
+                """)
+            text_layout.addWidget(session_lbl)
+
+            card_layout.addWidget(text_container)
             card_layout.addStretch()
 
             close_btn = QPushButton("✕")
@@ -505,23 +558,22 @@ class SidebarWidget(QWidget):
                     color: #d1fae5;
                 }
             """)
-            close_btn.clicked.connect(lambda checked=False, p=target_id: self.disconnect_device_requested.emit(p))
-            card_layout.addWidget(close_btn)
+            def _on_disconnect(target_p: str) -> None:
+                self._connecting_esps.discard(target_p)
+                self._connecting_esps.discard(target_p.replace("BLE:", ""))
+                self.disconnect_device_requested.emit(target_p)
+
+            close_btn.clicked.connect(lambda checked=False, p=target_id: _on_disconnect(p))
+            card_layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self.esp_layout.addWidget(card)
 
-            # Styled session text box underneath
-            box = QLabel(session_text)
-            box.setFixedHeight(20)
-            box.setToolTip(session_text)
-            box.setStyleSheet(self._session_box_style(is_idle=is_idle))
-            self.esp_layout.addWidget(box)
-
-        # 2. Render Discovered Nearby ESPs (⚪ Gray or 🔴 Red)
+        # 2. Render Discovered Nearby ESPs (⚪ Gray, 🔵 Connecting, or 🔴 Red)
         for disc in self._discovered_esps_info:
             addr = disc.get("address", "")
             raw_name = (disc.get("name") or "").strip()
             is_busy = disc.get("is_busy", False)
+            is_connecting = disc.get("is_connecting", False) or (addr in self._connecting_esps)
 
             # Format friendly label for display
             is_mac = bool(
@@ -546,6 +598,7 @@ class SidebarWidget(QWidget):
             card_layout = QHBoxLayout(card)
             card_layout.setContentsMargins(8, 2, 6, 2)
             card_layout.setSpacing(4)
+            card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
             if is_busy:
                 # 🔴 Red Badge - Busy / In use by another laptop
@@ -554,6 +607,7 @@ class SidebarWidget(QWidget):
                         background-color: #450a0a;
                         border: 1px solid #dc2626;
                         border-radius: 6px;
+                        padding: 0px;
                     }
                 """)
                 name_lbl = QLabel(display_name)
@@ -564,10 +618,11 @@ class SidebarWidget(QWidget):
                         font-weight: 600;
                         border: none;
                         background: transparent;
+                        padding: 0px;
                     }
                 """)
                 card.setToolTip(f"Busy: {display_name} ({addr}) is currently in use by another teacher's laptop")
-                card_layout.addWidget(name_lbl)
+                card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
                 card_layout.addStretch()
 
                 lock_lbl = QLabel("🔒 Busy")
@@ -578,9 +633,52 @@ class SidebarWidget(QWidget):
                         font-weight: 600;
                         border: none;
                         background: transparent;
+                        padding: 0px;
                     }
                 """)
-                card_layout.addWidget(lock_lbl)
+                card_layout.addWidget(lock_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            elif is_connecting:
+                # 🔵 Connecting Badge - Establishing connection & awaiting authentication
+                card.setStyleSheet("""
+                    QFrame {
+                        background-color: #1e293b;
+                        border: 1px dashed #64748b;
+                        border-radius: 6px;
+                        padding: 0px;
+                    }
+                """)
+                card.setCursor(Qt.CursorShape.ArrowCursor)
+                card.setToolTip(f"Connecting to {display_name} ({addr})... Waiting for authentication")
+
+                name_lbl = QLabel(display_name)
+                name_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #94a3b8;
+                        font-size: 11px;
+                        font-weight: 600;
+                        border: none;
+                        background: transparent;
+                        padding: 0px;
+                    }
+                """)
+                card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+                card_layout.addStretch()
+
+                conn_lbl = QLabel("Connecting...")
+                conn_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #38bdf8;
+                        font-size: 10px;
+                        font-weight: 600;
+                        font-style: italic;
+                        border: none;
+                        background: transparent;
+                        padding: 0px;
+                    }
+                """)
+                card_layout.addWidget(conn_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
             else:
                 # ⚪ Lighter Gray Badge - Available to connect (Entire card is clickable button)
                 card.setStyleSheet("""
@@ -588,6 +686,7 @@ class SidebarWidget(QWidget):
                         background-color: #374151;
                         border: 1px solid #4b5563;
                         border-radius: 6px;
+                        padding: 0px;
                     }
                     QFrame:hover {
                         background-color: #4b5563;
@@ -606,12 +705,18 @@ class SidebarWidget(QWidget):
                         font-weight: 600;
                         border: none;
                         background: transparent;
+                        padding: 0px;
                     }
                 """)
-                card_layout.addWidget(name_lbl)
+                card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
                 card_layout.addStretch()
 
-                card.mousePressEvent = lambda e, a=addr: self.connect_esp_requested.emit(a)
+                def _on_card_click(target_addr: str) -> None:
+                    self._connecting_esps.add(target_addr)
+                    self.update_esp_devices(self._esps_info)
+                    self.connect_esp_requested.emit(target_addr)
+
+                card.mousePressEvent = lambda e, a=addr: _on_card_click(a)
 
             self.esp_layout.addWidget(card)
 
@@ -622,18 +727,21 @@ class SidebarWidget(QWidget):
         """
         self._phones_info = list(phones_info)
 
+        # Clear existing widgets and layouts from phone_layout into hidden sink to detach cleanly without top-level window flashing
         while self.phone_layout.count():
             item = self.phone_layout.takeAt(0)
             w = item.widget()
             if w:
-                w.setParent(None)
+                w.hide()
+                w.setParent(self._trash_sink)
                 w.deleteLater()
             l = item.layout()
             if l:
                 while l.count():
                     sub = l.takeAt(0)
                     if sub.widget():
-                        sub.widget().setParent(None)
+                        sub.widget().hide()
+                        sub.widget().setParent(self._trash_sink)
                         sub.widget().deleteLater()
 
         if not self._phones_info:
@@ -656,11 +764,13 @@ class SidebarWidget(QWidget):
                     background-color: #064e3b;
                     border: 1px solid #059669;
                     border-radius: 6px;
+                    padding: 0px;
                 }
             """)
             card_layout = QHBoxLayout(card)
             card_layout.setContentsMargins(8, 2, 6, 2)
             card_layout.setSpacing(4)
+            card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
             name_lbl = QLabel(label_text)
             name_lbl.setToolTip(f"Device: {label_text}\nPort: {port}" if port else f"Device: {label_text}")
@@ -671,9 +781,10 @@ class SidebarWidget(QWidget):
                     font-weight: 600;
                     border: none;
                     background: transparent;
+                    padding: 0px;
                 }
             """)
-            card_layout.addWidget(name_lbl)
+            card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
             card_layout.addStretch()
 
             close_btn = QPushButton("✕")
@@ -700,7 +811,7 @@ class SidebarWidget(QWidget):
                 }
             """)
             close_btn.clicked.connect(lambda checked=False, p=target_id: self.disconnect_device_requested.emit(p))
-            card_layout.addWidget(close_btn)
+            card_layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self.phone_layout.addWidget(card)
 
