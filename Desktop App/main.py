@@ -42,8 +42,8 @@ def run_gui():
 
     exit_code = qt_app.exec()
     backend_app.stop()
-    # Instant process exit ensuring immediate return to terminal prompt
-    os._exit(exit_code)
+    # Clean process exit allowing native threads to unwind properly
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
