@@ -1,0 +1,750 @@
+"""Students Registry View with separate search fields and attendance history profile dialog."""
+
+import datetime
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from backend.database.models import StudentModel
+from backend.services.attendance_service import AttendanceService
+from backend.services.session_service import SessionService
+from backend.services.student_service import StudentService
+from backend.ui.styles import (
+    COLOR_ACCENT_BLUE,
+    COLOR_ACCENT_GREEN,
+    COLOR_BORDER,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
+    COLOR_TEXT_SECONDARY,
+)
+
+
+class RemovableRFIDBadge(QFrame):
+    """Interactive RFID badge with a hoverable '✕' delete button."""
+
+    delete_requested = Signal(str)
+
+    def __init__(self, rfid_text: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.rfid_text = rfid_text
+        self.setStyleSheet("""
+            RemovableRFIDBadge {
+                background-color: #172554;
+                border: 1px solid #1e40af;
+                border-radius: 4px;
+            }
+            RemovableRFIDBadge:hover {
+                background-color: #1e3a8a;
+                border-color: #3b82f6;
+            }
+        """)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 2, 4, 2)
+        layout.setSpacing(4)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.lbl = QLabel(rfid_text)
+        self.lbl.setStyleSheet("color: #93c5fd; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        layout.addWidget(self.lbl)
+
+        self.x_btn = QPushButton("✕")
+        self.x_btn.setFixedSize(14, 14)
+        self.x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.x_btn.setToolTip(f"Remove card {rfid_text}")
+        self.x_btn.setStyleSheet("""
+            QPushButton {
+                color: #94a3b8;
+                background: transparent;
+                border: none;
+                font-size: 10px;
+                font-weight: 700;
+                padding: 0;
+            }
+            QPushButton:hover {
+                color: #ef4444;
+                background-color: #451a1a;
+                border-radius: 2px;
+            }
+        """)
+        self.x_btn.clicked.connect(lambda: self.delete_requested.emit(self.rfid_text))
+        self.x_btn.hide()
+        layout.addWidget(self.x_btn)
+
+    def enterEvent(self, event):
+        self.x_btn.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.x_btn.hide()
+        super().leaveEvent(event)
+
+
+class StudentHistoryDialog(QDialog):
+    """Profile dialog showing student details and expandable class attendance accordions."""
+
+    def __init__(
+        self,
+        student_serial: str,
+        student_name: str,
+        faculty: str,
+        rfid_list: List[str],
+        attendance_service: AttendanceService,
+        session_service: SessionService,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.student_serial = student_serial
+        self.attendance_service = attendance_service
+        self.session_service = session_service
+
+        self.setWindowTitle(f"Student Profile & Attendance: {student_name}")
+        self.setMinimumWidth(680)
+        self.setMinimumHeight(550)
+        self.resize(700, 580)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: #1e1e1e;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 10px;
+            }}
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+
+        # Header Info Card - sleek, compact, constrained height
+        info_card = QFrame()
+        info_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        info_card.setStyleSheet("""
+            QFrame {
+                background-color: #252526;
+                border: 1px solid #333333;
+                border-radius: 8px;
+            }
+        """)
+        info_layout = QVBoxLayout(info_card)
+        info_layout.setContentsMargins(14, 12, 14, 12)
+        info_layout.setSpacing(5)
+
+        # Query all attendances for this student serial
+        all_att = self.attendance_service.attendance_repo._query_all(
+            "SELECT * FROM Attendances WHERE student_serial_number = ? AND pending_delete = 0 ORDER BY scan_time DESC",
+            (student_serial,),
+        )
+
+        # Row 1: Student Name on left, Total Attended count on right
+        top_row = QHBoxLayout()
+        title_lbl = QLabel(student_name)
+        title_lbl.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        top_row.addWidget(title_lbl)
+        top_row.addStretch()
+
+        total_lbl = QLabel(f"✓ {len(all_att)} Total Sessions Attended")
+        total_lbl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {COLOR_ACCENT_GREEN}; border: none; background: transparent;")
+        top_row.addWidget(total_lbl)
+        info_layout.addLayout(top_row)
+
+        # Row 2: Serial Number as text
+        serial_lbl = QLabel(f"Serial Number: {student_serial}")
+        serial_lbl.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;")
+        info_layout.addWidget(serial_lbl)
+
+        # Row 3: Faculty as text
+        faculty_lbl = QLabel(f"Faculty: {faculty}")
+        faculty_lbl.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;")
+        info_layout.addWidget(faculty_lbl)
+
+        # Row 4: Associated RFIDs as list of labels
+        rfid_row = QHBoxLayout()
+        rfid_row.setSpacing(6)
+        rfid_lbl = QLabel("Associated RFIDs:")
+        rfid_lbl.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_MUTED}; border: none; background: transparent;")
+        rfid_row.addWidget(rfid_lbl)
+
+        if not rfid_list:
+            no_card = QLabel("Unassigned")
+            no_card.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; font-style: italic; border: none; background: transparent;")
+            rfid_row.addWidget(no_card)
+        else:
+            for card_uid in rfid_list:
+                badge = QLabel(card_uid)
+                badge.setStyleSheet("""
+                    background-color: #172554;
+                    color: #93c5fd;
+                    font-size: 10px;
+                    font-weight: 700;
+                    padding: 2px 6px;
+                    border-radius: 4px;
+                    border: 1px solid #1e40af;
+                """)
+                rfid_row.addWidget(badge)
+        rfid_row.addStretch()
+        info_layout.addLayout(rfid_row)
+
+        layout.addWidget(info_card)
+
+        # Group attendances by Class
+        classes_map: Dict[str, List[Any]] = {}
+        for att in all_att:
+            session = self.session_service.session_repo.get_by_id(att["session_id"])
+            if session:
+                cid = session.class_id
+                if cid not in classes_map:
+                    classes_map[cid] = []
+                classes_map[cid].append((att, session))
+
+        # Scroll Area for Class Accordions
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        scroll.setStyleSheet("background: transparent; border: none;")
+
+        scroll_widget = QWidget()
+        scroll_widget.setStyleSheet("background: transparent;")
+        acc_layout = QVBoxLayout(scroll_widget)
+        acc_layout.setContentsMargins(0, 0, 0, 0)
+        acc_layout.setSpacing(10)
+
+        if not classes_map:
+            no_att = QLabel("No attendance records found for this student.")
+            no_att.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-style: italic;")
+            acc_layout.addWidget(no_att)
+        else:
+            for cid, att_list in classes_map.items():
+                class_obj = self.session_service.class_repo.get_by_id(cid)
+                class_name = class_obj.subject_name if class_obj else "Unknown Class"
+                class_type = class_obj.class_type.capitalize() if class_obj else ""
+
+                accordion_card = QFrame()
+                accordion_card.setStyleSheet(f"""
+                    QFrame {{
+                        background-color: #222222;
+                        border: 1px solid {COLOR_BORDER};
+                        border-radius: 8px;
+                    }}
+                """)
+                card_vbox = QVBoxLayout(accordion_card)
+                card_vbox.setContentsMargins(8, 6, 8, 6)
+                card_vbox.setSpacing(4)
+
+                # Accordion Header Button
+                toggle_btn = QPushButton(f"▼ {class_name} ({class_type})  •  {len(att_list)} Sessions Attended")
+                toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                toggle_btn.setStyleSheet(f"""
+                    QPushButton {{
+                        text-align: left;
+                        font-weight: 700;
+                        font-size: 12px;
+                        color: {COLOR_TEXT_PRIMARY};
+                        background: transparent;
+                        border: none;
+                        padding: 3px 4px;
+                    }}
+                    QPushButton:hover {{
+                        color: #60a5fa;
+                    }}
+                """)
+
+                # Nested Sessions Table
+                nested_table = QTableWidget()
+                nested_table.setColumnCount(3)
+                nested_table.setHorizontalHeaderLabels(["Session Date", "Room", "Scan Timestamp"])
+                nested_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+                nested_table.horizontalHeader().setFixedHeight(26)
+                nested_table.horizontalHeader().setStyleSheet("""
+                    QHeaderView::section {
+                        background-color: #252526;
+                        color: #9e9e9e;
+                        font-weight: 600;
+                        font-size: 11px;
+                        padding: 2px 4px;
+                        border: none;
+                        border-bottom: 1px solid #333333;
+                    }
+                """)
+                nested_table.verticalHeader().setVisible(False)
+                nested_table.verticalHeader().setDefaultSectionSize(38)
+                nested_table.setRowCount(len(att_list))
+                table_height = max(70, min(380, 28 + (len(att_list) * 38)))
+                nested_table.setFixedHeight(table_height)
+
+                for r, (att_row, sess_row) in enumerate(att_list):
+                    d_str = datetime.datetime.fromtimestamp(sess_row.started_at).strftime("%b %d, %Y")
+                    time_scan = datetime.datetime.fromtimestamp(att_row["scan_time"]).strftime("%I:%M:%S %p")
+                    room_str = class_obj.class_room if class_obj else "-"
+
+                    d_item = QTableWidgetItem(d_str)
+                    d_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    r_item = QTableWidgetItem(room_str)
+                    r_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    t_item = QTableWidgetItem(time_scan)
+                    t_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                    nested_table.setItem(r, 0, d_item)
+                    nested_table.setItem(r, 1, r_item)
+                    nested_table.setItem(r, 2, t_item)
+
+
+                # Accordion toggle action
+                def make_toggle(table, btn, name_txt, count_num):
+                    def handler():
+                        if table.isVisible():
+                            table.hide()
+                            btn.setText(f"▶ {name_txt}  •  {count_num} Sessions Attended")
+                        else:
+                            table.show()
+                            btn.setText(f"▼ {name_txt}  •  {count_num} Sessions Attended")
+                    return handler
+
+                toggle_btn.clicked.connect(make_toggle(nested_table, toggle_btn, f"{class_name} ({class_type})", len(att_list)))
+
+                card_vbox.addWidget(toggle_btn)
+                card_vbox.addWidget(nested_table)
+                acc_layout.addWidget(accordion_card)
+
+        acc_layout.addStretch()
+        scroll.setWidget(scroll_widget)
+        layout.addWidget(scroll, 1)
+
+        # Close button
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+
+class EditStudentDialog(QDialog):
+    """Dialog to update student name or faculty."""
+
+    def __init__(self, serial_num: str, name: str, faculty: str, student_service: StudentService, parent=None):
+        super().__init__(parent)
+        self.serial_num = serial_num
+        self.student_service = student_service
+
+        self.setWindowTitle(f"Edit Student: {serial_num}")
+        self.setFixedWidth(380)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: #1e1e1e;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+            }}
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+
+        layout.addWidget(QLabel(f"Student Serial: {serial_num}"))
+
+        layout.addWidget(QLabel("Full Name:"))
+        self.name_input = QLineEdit(name)
+        self.name_input.returnPressed.connect(self._on_save)
+        layout.addWidget(self.name_input)
+
+        layout.addWidget(QLabel("Faculty:"))
+        self.faculty_input = QLineEdit(faculty)
+        self.faculty_input.returnPressed.connect(self._on_save)
+        layout.addWidget(self.faculty_input)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setFixedSize(90, 32)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Save")
+        save_btn.setObjectName("primaryButton")
+        save_btn.setFixedSize(90, 32)
+        save_btn.setDefault(True)
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(save_btn)
+
+        layout.addLayout(btn_row)
+
+    def _on_save(self) -> None:
+        name = self.name_input.text().strip()
+        faculty = self.faculty_input.text().strip()
+        if not name or not faculty:
+            QMessageBox.warning(self, "Validation", "Name and faculty cannot be empty.")
+            return
+
+        # Update all rows with this serial
+        now = int(datetime.datetime.now().timestamp())
+        self.student_service.student_repo.update_student_details(
+            serial=self.serial_num, name=name, faculty=faculty, updated_at=now
+        )
+        self.accept()
+
+
+class StudentsView(QWidget):
+    """
+    Students Registry View:
+    - Dedicated separate search fields: Serial, Name, Faculty, RFID.
+    - Table displaying students with multiple RFID badges.
+    - Edit and Remove actions.
+    - History button opening the Student History Profile Dialog with expandable accordions.
+    """
+
+    student_changed = Signal()
+
+    def __init__(
+        self,
+        student_service: StudentService,
+        attendance_service: AttendanceService,
+        session_service: SessionService,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.student_service = student_service
+        self.attendance_service = attendance_service
+        self.session_service = session_service
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        # Header
+        header_row = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_lbl = QLabel("Students Registry")
+        title_lbl.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {COLOR_TEXT_PRIMARY};")
+        self.count_lbl = QLabel("Total Students: 0")
+        self.count_lbl.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};")
+        title_box.addWidget(title_lbl)
+        title_box.addWidget(self.count_lbl)
+        header_row.addLayout(title_box)
+        header_row.addStretch()
+
+        self.remove_inactive_btn = QPushButton("Remove Inactive Students")
+        self.remove_inactive_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remove_inactive_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #3b1818;
+                border: 1px solid #991b1b;
+                border-radius: 6px;
+                padding: 6px 14px;
+                color: #fca5a5;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #7f1d1d;
+                border-color: #ef4444;
+                color: #ffffff;
+            }
+        """)
+        self.remove_inactive_btn.clicked.connect(self._on_remove_inactive_clicked)
+        header_row.addWidget(self.remove_inactive_btn)
+
+        layout.addLayout(header_row)
+
+        # Dedicated Search Filters Row
+        filter_frame = QFrame()
+        filter_frame.setStyleSheet(f"""
+            QFrame {{
+                background-color: #222222;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+                padding: 6px;
+            }}
+        """)
+        f_layout = QHBoxLayout(filter_frame)
+        f_layout.setContentsMargins(8, 4, 8, 4)
+        f_layout.setSpacing(10)
+
+        # Serial filter
+        self.serial_input = QLineEdit()
+        self.serial_input.setPlaceholderText("Serial No...")
+        self.serial_input.setFixedWidth(120)
+        self.serial_input.textChanged.connect(self._apply_filters)
+        f_layout.addWidget(QLabel("Serial:"))
+        f_layout.addWidget(self.serial_input)
+
+        # Name filter
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("Student name...")
+        self.name_input.textChanged.connect(self._apply_filters)
+        f_layout.addWidget(QLabel("Name:"))
+        f_layout.addWidget(self.name_input)
+
+        # Faculty filter
+        self.faculty_input = QLineEdit()
+        self.faculty_input.setPlaceholderText("Faculty...")
+        self.faculty_input.setFixedWidth(140)
+        self.faculty_input.textChanged.connect(self._apply_filters)
+        f_layout.addWidget(QLabel("Faculty:"))
+        f_layout.addWidget(self.faculty_input)
+
+        # RFID filter
+        self.rfid_input = QLineEdit()
+        self.rfid_input.setPlaceholderText("RFID...")
+        self.rfid_input.setFixedWidth(130)
+        self.rfid_input.textChanged.connect(self._apply_filters)
+        f_layout.addWidget(QLabel("RFID:"))
+        f_layout.addWidget(self.rfid_input)
+
+        # Reset button
+        reset_btn = QPushButton("Reset")
+        reset_btn.clicked.connect(self._reset_filters)
+        f_layout.addWidget(reset_btn)
+
+        layout.addWidget(filter_frame)
+
+        # Students Data Table
+        self.table = QTableWidget()
+        self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(["Serial No.", "Full Name", "Faculty", "Associated RFIDs", "Actions"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(4, 250)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(48)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        layout.addWidget(self.table)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        self._apply_filters()
+
+    def _reset_filters(self) -> None:
+        self.serial_input.clear()
+        self.name_input.clear()
+        self.faculty_input.clear()
+        self.rfid_input.clear()
+        self.refresh()
+
+    def _apply_filters(self) -> None:
+        serial_f = self.serial_input.text().strip()
+        name_f = self.name_input.text().strip()
+        faculty_f = self.faculty_input.text().strip()
+        rfid_f = self.rfid_input.text().strip()
+
+        # Query grouped students from repo
+        grouped = self.student_service.student_repo.search_students(
+            name_query=name_f,
+            serial_query=serial_f,
+            faculty_query=faculty_f,
+            rfid_query=rfid_f,
+            include_deleted=False,
+        )
+
+        self.count_lbl.setText(f"Total Students: {len(grouped)}")
+        self.table.setRowCount(len(grouped))
+
+        for row, s in enumerate(grouped):
+            serial_num = s["student_serial_number"]
+            name = s["student_name"]
+            faculty = s["faculty"]
+            rfid_list = s.get("rfid_list", [])
+
+            self.table.setItem(row, 0, QTableWidgetItem(serial_num))
+            self.table.setItem(row, 1, QTableWidgetItem(name))
+            self.table.setItem(row, 2, QTableWidgetItem(faculty))
+
+            # RFID Badges Widget
+            rfid_widget = QWidget()
+            rfid_layout = QHBoxLayout(rfid_widget)
+            rfid_layout.setContentsMargins(4, 0, 4, 0)
+            rfid_layout.setSpacing(6)
+            rfid_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+            if not rfid_list:
+                no_rfid = QLabel("Unassigned (No RFID)")
+                no_rfid.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-style: italic;")
+                rfid_layout.addWidget(no_rfid)
+            else:
+                for uid in rfid_list:
+                    badge = RemovableRFIDBadge(uid)
+                    badge.delete_requested.connect(
+                        lambda card=uid, s_num=serial_num, s_name=name: self._confirm_remove_rfid(card, s_num, s_name)
+                    )
+                    rfid_layout.addWidget(badge)
+            rfid_layout.addStretch()
+            self.table.setCellWidget(row, 3, rfid_widget)
+
+            # Actions Widget
+            actions_widget = QWidget()
+            act_layout = QHBoxLayout(actions_widget)
+            act_layout.setContentsMargins(6, 0, 6, 0)
+            act_layout.setSpacing(8)
+            act_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            # History Button
+            hist_btn = QPushButton("History")
+            hist_btn.setFixedSize(62, 24)
+            hist_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            hist_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #1e293b;
+                    border: 1px solid #475569;
+                    border-radius: 6px;
+                    color: #cbd5e1;
+                    font-size: 11px;
+                    font-weight: 600;
+                    padding: 2px 6px;
+                }
+                QPushButton:hover {
+                    background-color: #334155;
+                    border-color: #94a3b8;
+                    color: #ffffff;
+                }
+            """)
+            hist_btn.clicked.connect(
+                lambda ch=False, s_num=serial_num, s_name=name, s_fac=faculty, cards=rfid_list: self._open_history_dialog(
+                    s_num, s_name, s_fac, cards
+                )
+            )
+            act_layout.addWidget(hist_btn)
+
+            # Edit Button
+            edit_btn = QPushButton("Edit")
+            edit_btn.setFixedSize(46, 24)
+            edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            edit_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #172554;
+                    border: 1px solid #1e40af;
+                    border-radius: 6px;
+                    color: #93c5fd;
+                    font-size: 11px;
+                    font-weight: 600;
+                    padding: 2px 6px;
+                }
+                QPushButton:hover {
+                    background-color: #1d4ed8;
+                    border-color: #3b82f6;
+                    color: #ffffff;
+                }
+            """)
+            edit_btn.clicked.connect(
+                lambda ch=False, s_num=serial_num, s_name=name, s_fac=faculty: self._open_edit_dialog(s_num, s_name, s_fac)
+            )
+            act_layout.addWidget(edit_btn)
+
+            # Remove Button
+            rem_btn = QPushButton("Remove")
+            rem_btn.setFixedSize(64, 24)
+            rem_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rem_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #241416;
+                    border: 1px solid #7f1d1d;
+                    border-radius: 6px;
+                    color: #f87171;
+                    font-size: 11px;
+                    font-weight: 600;
+                    padding: 2px 6px;
+                }
+                QPushButton:hover {
+                    background-color: #450a0a;
+                    border-color: #dc2626;
+                    color: #ffffff;
+                }
+            """)
+            rem_btn.clicked.connect(lambda ch=False, s_num=serial_num, s_name=name: self._remove_student(s_num, s_name))
+            act_layout.addWidget(rem_btn)
+
+            self.table.setCellWidget(row, 4, actions_widget)
+
+    def _open_history_dialog(self, serial_num: str, name: str, faculty: str, rfid_list: List[str]) -> None:
+        dialog = StudentHistoryDialog(
+            student_serial=serial_num,
+            student_name=name,
+            faculty=faculty,
+            rfid_list=rfid_list,
+            attendance_service=self.attendance_service,
+            session_service=self.session_service,
+            parent=self,
+        )
+        dialog.exec()
+
+    def _open_edit_dialog(self, serial_num: str, name: str, faculty: str) -> None:
+        dialog = EditStudentDialog(serial_num, name, faculty, self.student_service, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh()
+            self.student_changed.emit()
+
+    def _confirm_remove_rfid(self, rfid: str, serial_num: str, student_name: str) -> None:
+        confirm = QMessageBox.question(
+            self,
+            "Remove RFID Card",
+            f"Are you sure you want to remove RFID card '{rfid}' from '{student_name}' ({serial_num})?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.student_service.delete_card(rfid)
+            self.refresh()
+            self.student_changed.emit()
+
+    def _remove_student(self, serial_num: str, name: str) -> None:
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Remove Student",
+            f"Are you sure you want to remove '{name}' ({serial_num}) and soft-delete all registered RFID cards and attendance records?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.student_service.delete_student(serial_num)
+            self.attendance_service.delete_student_attendances(serial_num)
+            self.refresh()
+            self.student_changed.emit()
+
+    def _on_remove_inactive_clicked(self) -> None:
+        """Finds and removes students with 0 total attendances across all sessions."""
+        inactive_students = self.student_service.get_inactive_students()
+        if not inactive_students:
+            QMessageBox.information(
+                self,
+                "No Inactive Students",
+                "No inactive students found. All registered students have at least one attendance record.",
+            )
+            return
+
+        names_sample = ", ".join(s.student_name for s in inactive_students[:5])
+        if len(inactive_students) > 5:
+            names_sample += f" ... and {len(inactive_students) - 5} more"
+
+        confirm = QMessageBox.warning(
+            self,
+            "Remove Inactive Students",
+            f"Found {len(inactive_students)} student(s) with 0 attendances recorded:\n\n"
+            f"{names_sample}\n\n"
+            "Are you sure you want to remove them and unassign their RFID cards?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            pruned_count = self.student_service.prune_inactive_students()
+            self.refresh()
+            self.student_changed.emit()
+            QMessageBox.information(
+                self,
+                "Inactive Students Removed",
+                f"Successfully removed {pruned_count} inactive student(s) and unassigned their RFIDs.",
+            )

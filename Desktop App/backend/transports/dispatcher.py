@@ -1,0 +1,310 @@
+import hmac
+import json
+import logging
+from typing import Any, Callable, Dict, Optional, Union
+
+from backend.core.config import DEVICE_AUTH_TOKEN
+from backend.services.attendance_service import AttendanceService
+from backend.services.session_service import SessionService
+from backend.services.student_service import StudentService
+from backend.services.sync_service import SyncService
+from backend.services.timetable_service import TimetableService
+
+logger = logging.getLogger(__name__)
+
+
+class ActionDispatcher:
+    """
+    Decouples incoming JSON commands from transport mechanics.
+    Routes commands from ESP32, Phone, and UI to respective backend services.
+    """
+
+    def __init__(
+        self,
+        session_service: SessionService,
+        attendance_service: AttendanceService,
+        student_service: StudentService,
+        timetable_service: Optional[TimetableService] = None,
+        sync_service: Optional[SyncService] = None,
+    ):
+        self.session_service = session_service
+        self.attendance_service = attendance_service
+        self.student_service = student_service
+        self.timetable_service = timetable_service
+        self.sync_service = sync_service
+
+        self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+            "CONN_REQ": self._handle_conn_req,
+            "START_SESSION": self._handle_start_session,
+            "SELECT_SESSION": self._handle_select_session,
+            "GET_SELECTED_SESSION": self._handle_get_selected_session,
+            "GET_ACTIVE_SESSIONS": self._handle_get_active_sessions,
+            "CLOSE_SESSION": self._handle_close_session,
+            "END_SESSION": self._handle_close_session,
+            "REOPEN_SESSION": self._handle_reopen_session,
+            "SCAN": self._handle_scan,
+            "REGISTER_STUDENT": self._handle_register_student,
+            "SYNC_PUSH": self._handle_sync_push,
+            "DELETE_ACK": self._handle_delete_ack,
+            "SEARCH_CLASSES": self._handle_search_classes,
+            "SUGGEST_CLASSES": self._handle_suggest_classes,
+            "GET_COMPACT_ROSTER": self._handle_get_compact_roster,
+        }
+
+    def dispatch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Dispatches a parsed dictionary payload to the matching handler.
+        Guarantees that all exceptions are caught and returned as structured errors.
+        """
+        if not isinstance(payload, dict):
+            logger.debug("[Dispatcher] Invalid non-dict payload received: %s", type(payload).__name__)
+            return {"status": "ERROR", "message": "Payload must be a dictionary/JSON object."}
+
+        action = payload.get("action")
+        if not action:
+            logger.debug("[Dispatcher] Payload missing 'action' field")
+            return {"status": "ERROR", "message": "Missing required 'action' field."}
+
+        action_upper = str(action).strip().upper()
+        handler = self._handlers.get(action_upper)
+        if not handler:
+            logger.debug("[Dispatcher] Unsupported action: '%s'", action)
+            return {"status": "ERROR", "message": f"Unsupported or unknown action: '{action}'."}
+
+        device_info = payload.get("device_type") or payload.get("source") or "CLIENT"
+        logger.debug("[Dispatcher] INBOUND '%s' from %s", action_upper, device_info)
+
+        try:
+            response = handler(payload)
+            logger.debug("[Dispatcher] OUTBOUND '%s' -> status=%s", action_upper, response.get("status"))
+            return response
+        except Exception as e:
+            logger.exception("[Dispatcher] Internal error executing action '%s': %s", action_upper, e)
+            return {
+                "status": "ERROR",
+                "message": f"Internal error executing action '{action_upper}': {str(e)}",
+            }
+
+    def dispatch_raw(self, raw_line: str) -> str:
+        """
+        Processes a raw wire line (string), dispatches it, and returns the response JSON string.
+        Appends a trailing newline to conform with serial protocol conventions.
+        """
+        line_clean = raw_line.strip()
+        if not line_clean:
+            return json.dumps({"status": "ERROR", "message": "Empty message."}) + "\n"
+
+        try:
+            payload = json.loads(line_clean)
+        except json.JSONDecodeError as err:
+            logger.debug("[Dispatcher] Malformed wire JSON: %s", err)
+            return (
+                json.dumps({"status": "ERROR", "message": f"Malformed JSON: {str(err)}"})
+                + "\n"
+            )
+
+        response = self.dispatch(payload)
+        return json.dumps(response) + "\n"
+
+    # -------------------------------------------------------------------------
+    # Internal Action Handlers
+    # -------------------------------------------------------------------------
+
+    def _handle_conn_req(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Handles initial device authentication handshake.
+        Validates token using constant-time comparison against DEVICE_AUTH_TOKEN.
+        If unauthorized, returns opaque UNAUTHORIZED status with zero information leakage.
+        If authenticated, echoes token back and provisions initial active session state.
+        """
+        token = payload.get("token")
+        device_type = str(payload.get("device_type", "")).strip().upper()
+
+        if (
+            not isinstance(token, str)
+            or not hmac.compare_digest(token, DEVICE_AUTH_TOKEN)
+            or device_type not in ("ESP32", "PHONE")
+        ):
+            return {
+                "action": "CONN_ACK",
+                "status": "UNAUTHORIZED",
+            }
+
+        response: Dict[str, Any] = {
+            "action": "CONN_ACK",
+            "status": "AUTHENTICATED",
+            "token": token,
+            "device_type": device_type,
+        }
+
+        if device_type == "ESP32":
+            curr_id = self.session_service.selected_session_id
+            if curr_id:
+                session = self.session_service.session_repo.get_by_id(curr_id)
+                if session and session.is_active:
+                    attendances = []
+                    if self.attendance_service:
+                        raw_att = self.attendance_service.attendance_repo.get_by_session(curr_id)
+                        attendances = [a.student_serial_number for a in raw_att]
+                    response["active_session"] = {
+                        "session_id": session.session_id,
+                        "display_title": self.session_service.get_session_display_name(curr_id),
+                        "scheduled_end": session.scheduled_end,
+                        "roster": self.student_service.student_repo.get_compact_roster(),
+                        "attendances": attendances,
+                    }
+                else:
+                    response["active_session"] = None
+            else:
+                response["active_session"] = None
+
+        elif device_type == "PHONE":
+            response["active_sessions"] = self.session_service.get_active_sessions()
+            response["selected_session_id"] = self.session_service.selected_session_id
+
+        return response
+
+    def _handle_start_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        class_id = payload.get("class_id")
+        if not class_id:
+            return {"status": "ERROR", "message": "Missing 'class_id' in START_SESSION request."}
+
+        duration = float(payload.get("duration_hours", 2.0))
+        try:
+            session = self.session_service.start_session(class_id=class_id, duration_hours=duration)
+            display_title = self.session_service.get_session_display_name(session.session_id)
+            return {
+                "status": "SUCCESS",
+                "session_id": session.session_id,
+                "class_id": session.class_id,
+                "started_at": session.started_at,
+                "scheduled_end": session.scheduled_end,
+                "display_title": display_title,
+            }
+        except ValueError as val_err:
+            return {"status": "ERROR", "message": str(val_err)}
+
+    def _handle_select_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session_id = payload.get("session_id")
+        timestamp = payload.get("timestamp")
+        try:
+            if session_id:
+                return self.session_service.select_session(session_id=session_id, timestamp=timestamp)
+            else:
+                return self.session_service.unselect_session(timestamp=timestamp)
+        except ValueError as val_err:
+            return {"status": "ERROR", "message": str(val_err)}
+
+    def _handle_get_selected_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        curr_id = self.session_service.selected_session_id
+        display_title = (
+            self.session_service.get_session_display_name(curr_id) if curr_id else None
+        )
+        return {
+            "status": "SUCCESS",
+            "selected_session_id": curr_id,
+            "selected_at": self.session_service.selected_session_updated_at,
+            "display_title": display_title,
+        }
+
+    def _handle_get_active_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        active_list = self.session_service.get_active_sessions()
+        return {"status": "SUCCESS", "active_sessions": active_list}
+
+    def _handle_close_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session_id = payload.get("session_id")
+        if not session_id:
+            return {"status": "ERROR", "message": "Missing 'session_id' in CLOSE_SESSION request."}
+
+        success = self.session_service.end_session(session_id=session_id)
+        if success:
+            return {"status": "SUCCESS", "session_id": session_id}
+        return {"status": "ERROR", "message": f"Session '{session_id}' not found or already closed."}
+
+    def _handle_reopen_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return {"status": "ERROR", "message": "Reopening sessions is permanently disabled."}
+
+    def _handle_scan(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        rfid = payload.get("rfid")
+        if not rfid:
+            return {
+                "action": "SCAN_ACK",
+                "status": "ERROR",
+                "message": "Missing 'rfid' in SCAN request.",
+            }
+
+        session_id = payload.get("session_id")
+        student_serial = payload.get("student_serial")
+        scan_time = payload.get("scan_time")
+        source = payload.get("source", "ESP32")
+
+        res = self.attendance_service.record_scan(
+            session_id=session_id,
+            rfid=rfid,
+            student_serial=student_serial,
+            scan_time=scan_time,
+            source=source,
+        )
+        ack = dict(res)
+        ack["action"] = "SCAN_ACK"
+        return ack
+
+    def _handle_register_student(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        rfid = payload.get("rfid")
+        student_serial = payload.get("student_serial_number") or payload.get("student_serial")
+        student_name = payload.get("student_name")
+        faculty = payload.get("faculty")
+
+        if not rfid or not student_serial or not student_name or not faculty:
+            return {
+                "status": "ERROR",
+                "message": "Missing required fields (rfid, student_serial_number, student_name, faculty).",
+            }
+
+        return self.student_service.register_student(
+            rfid=rfid,
+            student_serial_number=student_serial,
+            student_name=student_name,
+            faculty=faculty,
+        )
+
+    def _handle_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.sync_service:
+            return {"status": "ERROR", "message": "SyncService is not configured on dispatcher."}
+        reply = self.sync_service.process_sync_push(payload)
+        out = dict(reply)
+        out["action"] = "SYNC_REPLY"
+        return out
+
+    def _handle_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.sync_service:
+            return {"status": "ERROR", "message": "SyncService is not configured on dispatcher."}
+        return self.sync_service.process_delete_ack(payload)
+
+    def _handle_search_classes(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.timetable_service:
+            return {"status": "ERROR", "message": "TimetableService is not configured on dispatcher."}
+        classes = self.timetable_service.search_classes(
+            query_str=payload.get("query_str"),
+            subject_query=payload.get("subject_query"),
+            room_query=payload.get("room_query"),
+            class_type=payload.get("class_type"),
+            day_name=payload.get("day_name"),
+        )
+        return {"status": "SUCCESS", "classes": classes}
+
+    def _handle_suggest_classes(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.timetable_service:
+            return {"status": "ERROR", "message": "TimetableService is not configured on dispatcher."}
+        tol = float(payload.get("tolerance_hours", 1.0))
+        curr_h = payload.get("current_hours")
+        if curr_h is not None:
+            curr_h = float(curr_h)
+        suggestions = self.timetable_service.suggest_upcoming_classes(
+            tolerance_hours=tol, current_hours=curr_h
+        )
+        return {"status": "SUCCESS", "suggestions": suggestions}
+
+    def _handle_get_compact_roster(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        roster = self.student_service.student_repo.get_compact_roster()
+        return {"status": "SUCCESS", "roster": roster}

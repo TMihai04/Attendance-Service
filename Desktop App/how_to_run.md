@@ -1,0 +1,132 @@
+# How to Run & Environment Setup Guide
+
+This guide explains how to set up the Python environment using `uv` and `pyproject.toml`, configure environment variables, and launch the **RFID Attendance Manager** desktop application in normal, debug, and headless modes.
+
+---
+
+## 1. Prerequisites
+
+1. **Python 3.11+** installed on your system.
+2. **`uv` Package Manager**:
+   `uv` is an extremely fast Python package and project manager built in Rust.
+   - **Windows (PowerShell)**:
+     ```powershell
+     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+     ```
+   - **macOS / Linux**:
+     ```bash
+     curl -LsSf https://astral.sh/uv/install.sh | sh
+     ```
+   - Verify installation:
+     ```powershell
+     uv --version
+     ```
+
+---
+
+## 2. Environment Setup (Using `pyproject.toml`)
+
+All dependencies (PySide6, Bleak, pySerial, etc.) are declared in [`pyproject.toml`](pyproject.toml).
+
+### Automatic Virtual Environment Sync
+From the `Desktop App` directory, run:
+```powershell
+uv sync
+```
+This automatically:
+- Creates the local virtual environment in `.venv/`.
+- Resolves and installs all required dependencies at exact, compatible versions.
+- Locks the environment into `uv.lock`.
+
+> [!TIP]
+> You do **not** need to manually activate the virtual environment (`.venv\Scripts\activate`) when using `uv run`. `uv run` automatically executes commands inside the project's virtual environment.
+
+---
+
+## 3. Configuration (`.env`)
+
+A local `.env` file in the project root allows customizing ports, tokens, and BLE UUIDs without touching the codebase.
+
+If it does not already exist, create a `.env` file in the project root:
+```env
+# Bluetooth Low Energy (BLE) Service UUID
+# Leave as <COMMS_UUID_HERE> or blank to use the standard development UUID
+COMMS_UUID=<COMMS_UUID_HERE>
+
+# Optional Custom Characteristics (Defaults to standard transparent UART)
+# COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
+# COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
+
+# Physical USB Serial COM Ports (Used if connecting via USB cables)
+ESP32_COM_PORT=COM4
+PHONE_COM_PORT=COM5
+BAUD_RATE=115200
+
+# Pre-Shared Authentication Token (Must match ESP32 & Phone firmware)
+DEVICE_AUTH_TOKEN=er_secure_token_2026
+
+# SQLite Database Location (Defaults to attendance.db in project root)
+# RFID_DB_PATH=attendance.db
+```
+
+---
+
+## 4. Running the Application
+
+### 4.1 Normal Desktop GUI Mode
+Launches the full PySide6 desktop user interface with minimal console logging:
+```powershell
+uv run main.py
+```
+- Opens the interactive dark-themed dashboard.
+- Automatically discovers USB-connected ESP32s and scans for nearby BLE devices in the background.
+- Closing the GUI window exits instantly without lingering background processes.
+
+---
+
+### 4.2 Live Debug Mode (`--debug`)
+Launches the application with unbuffered live console logging enabled:
+```powershell
+uv run main.py --debug
+```
+**Features of Debug Mode:**
+- Every line includes a timestamp and thread identifier: `15:30:10 [DEBUG] (MainThread) backend.services.attendance_service: ...`
+- Real-time logging of:
+  - **Inbound wire actions**: `[Dispatcher] INBOUND 'SCAN' from ESP32`
+  - **Card resolution decisions**: `[AttendanceService] Scan RECORDED: student='Ion Popescu' (12345)` or `Scan DUPLICATE`
+  - **Session state transitions**: `[SessionService] Session started`, `Session selected`
+  - **Mobile sync summaries**: `[SyncService] Phase 1 PUSH completed: 1 sessions accepted, 2 attendances accepted`
+  - **BLE discovery & connections**: `[BLEManager] Discovered matching BLE device: 'Room 101 Reader'`
+- **No Log Flooding**: Third-party BLE advertisement scanner logs (`bleak`) are silenced, keeping your console clean and readable.
+
+---
+
+### 4.3 Headless Server Mode (`--headless`)
+Runs the backend orchestrator and communications engine without displaying the graphical desktop UI:
+```powershell
+uv run main.py --headless
+```
+With debug logs enabled:
+```powershell
+uv run main.py --headless --debug
+```
+- Useful for running on headless servers, micro-PCs, or inside automated test pipelines.
+- Press `Ctrl + C` in the terminal to stop cleanly.
+
+---
+
+## 5. Troubleshooting & FAQs
+
+### Q: Why do I see a warning about `COMMS_UUID` using a fallback?
+```text
+[BLEManager] Placeholder UUID detected ('<COMMS_UUID_HERE>'). Using standard development BLE Service UUID: 0000ffe0-0000-1000-8000-00805f9b34fb
+```
+This is expected behavior. If your `.env` contains `<COMMS_UUID_HERE>`, the app safely falls back to the standard development UUID (`0000ffe0-...`). Once you generate a production UUID, replace `<COMMS_UUID_HERE>` in `.env`.
+
+### Q: Why is my BLE device not appearing in the app?
+1. Check that the ESP32 or Phone advertises the matching Service UUID (`COMMS_UUID`). See [`BLE_setup.md`](BLE_setup.md) for full implementation details.
+2. Make sure Bluetooth is powered on in Windows Settings.
+3. Verify that the device firmware is actively advertising.
+
+### Q: How do I cleanly exit the desktop GUI?
+Simply close the window or click the exit button. The application intercepts the Qt close event, stops background worker threads, and terminates the Python process in $< 0.05$ seconds without hanging the terminal.

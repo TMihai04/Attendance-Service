@@ -1,0 +1,756 @@
+# Bluetooth Low Energy (BLE) Device Setup & Implementation Guide
+
+This guide provides the complete specification and implementation reference for enabling wireless Bluetooth Low Energy (BLE) communication with the **RFID Attendance Manager Laptop Application** (`main.py` / `backend/app.py`).
+
+It covers:
+1. **Architecture & BLE Topology**: How devices discover, connect, and negotiate bandwidth.
+2. **ESP32 Desk Scanner Implementation** (C++ / Arduino IDE / PlatformIO).
+3. **Android Mobile Application Implementation** (Native Kotlin / Jetpack / Android BLE APIs).
+4. **Wire Framing, Buffering & MTU Chunking**: Safe transmission of JSON payloads over BLE.
+5. **Security Handshake & Protocol Flow**.
+
+---
+
+## 1. BLE Architecture & Topology
+
+The attendance system uses a **Central / Peripheral (GATT Client / GATT Server)** topology:
+
+```
+┌──────────────────────────────────────┐                   ┌──────────────────────────────────────┐
+│      ESP32 Desk Scanner (C++)        │                   │         Android Phone (Kotlin)       │
+│      GATT Server (Peripheral)        │                   │         GATT Server (Peripheral)     │
+│   Advertises: COMMS_UUID / Name      │                   │   Advertises: COMMS_UUID / Name      │
+└──────────────────┬───────────────────┘                   └──────────────────┬───────────────────┘
+                   │                                                          │
+                   │                         BLE Wireless                     │
+                   └───────────────────────────────┬──────────────────────────┘
+                                                   │
+                                                   ▼
+                                  ┌─────────────────────────────────┐
+                                  │       Laptop PC (Python)        │
+                                  │       GATT Client (Central)     │
+                                  │       Runs `BLEManager`         │
+                                  │       (Powered by `bleak`)      │
+                                  └─────────────────────────────────┘
+```
+
+### 1.1 Why This Topology?
+- **True Multi-Point Concurrency**: The laptop connects to multiple peripherals simultaneously without the Windows Bluetooth kernel serial locks (`BTHENUM.SYS`) or 15-second COM-port hangs associated with legacy Bluetooth Classic (SPP).
+- **Zero COM Port Configuration**: Neither the user nor the firmware needs to configure virtual COM port numbers (`COM3`, `COM4`, etc.). Discovery and connection happen dynamically over the air.
+- **Unchanged Application Protocol**: Once connected, both devices exchange the **exact same newline-delimited JSON payloads** used by the USB serial transport.
+
+---
+
+## 2. GATT Profile & UUID Specification
+
+Both the ESP32 and the Android Phone host a **Transparent UART-over-BLE GATT Service** consisting of two characteristics:
+
+```mermaid
+classDiagram
+    class AttendanceBleService {
+        UUID: COMMS_UUID (0000ffe0-0000-1000-8000-00805f9b34fb)
+    }
+    class RxCharacteristic {
+        UUID: COMMS_CHAR_RX_UUID (0000ffe1-0000-1000-8000-00805f9b34fb)
+        Properties: WRITE | WRITE_WITHOUT_RESPONSE
+        Direction: Laptop -> Device (Laptop writes commands)
+    }
+    class TxCharacteristic {
+        UUID: COMMS_CHAR_TX_UUID (0000ffe1-0000-1000-8000-00805f9b34fb)
+        Properties: NOTIFY
+        Descriptors: CCCD 0x2902
+        Direction: Device -> Laptop (Device notifies laptop)
+    }
+    AttendanceBleService *-- RxCharacteristic
+    AttendanceBleService *-- TxCharacteristic
+```
+
+### 2.1 UUID Reference Table
+
+| Entity | Standard Development UUID | Custom Nordic UART Service (NUS) Option | Description |
+| :--- | :--- | :--- | :--- |
+| **Primary Service** | `0000ffe0-0000-1000-8000-00805f9b34fb` | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` | Advertised by the device. Primary container for comms. |
+| **RX Characteristic** | `0000ffe1-0000-1000-8000-00805f9b34fb` | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | **Write** property. Laptop sends commands to device here. |
+| **TX Characteristic** | `0000ffe1-0000-1000-8000-00805f9b34fb` | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | **Notify** property. Device pushes scans & events to laptop here. |
+| **Client Config (CCCD)** | `00002902-0000-1000-8000-00805f9b34fb` | `00002902-0000-1000-8000-00805f9b34fb` | Standard BLE descriptor enabling notifications on TX. |
+
+> [!NOTE]
+> The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `.env`. If unspecified or containing `<COMMS_UUID_HERE>`, it automatically defaults to the standard development UUIDs (`0000ffe0-...` / `0000ffe1-...`).
+
+### 2.2 Device Discovery & Advertisement Rules
+The laptop's scanner discovers target devices **strictly by the advertised `COMMS_UUID`**:
+- The device **must** include the `SERVICE_UUID` (`COMMS_UUID`) in its BLE advertisement packet (`addServiceUUID(SERVICE_UUID)` on ESP32, or `addServiceUuid(ParcelUuid(SERVICE_UUID))` on Android).
+- **Naming Freedom**: You can name the device anything you like (e.g., `Room-101-Scanner`, `Prof-Smith-Phone`, or default hardware names). Device naming prefixes are not required.
+- **Device Type Identification**: The laptop determines whether the device is an `ESP32` or a `PHONE` directly from the cryptographically verified `device_type` field inside the incoming `CONN_REQ` handshake payload, rather than relying on arbitrary Bluetooth radio names.
+
+---
+
+## 3. Framing, Buffering & MTU Handling
+
+### 3.1 Newline Framing (`\n`)
+Every JSON payload transmitted over BLE **must terminate with a single newline character (`\n`)**:
+```json
+{"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "ESP32", "device_id": "ESP32-01"}\n
+```
+
+### 3.2 Maximum Transmission Unit (MTU)
+- The default BLE Attribute MTU is **23 bytes** (yielding a maximum payload of **20 bytes** per write/notification).
+- Large payloads (such as `SYNC_PUSH`, `START_SESSION` with rosters, or `CONN_ACK`) exceed 20 bytes.
+- **Rules for Both Devices**:
+  1. **Request a High MTU**: During connection establishment, request an MTU of **517 bytes** (`ATT_MTU = 512 + 5`).
+  2. **Stream Buffering**: Both sides must treat the BLE characteristic as an asynchronous stream. If a payload exceeds the negotiated MTU, it is sent in sequential fragments. The receiver concatenates fragments into an accumulator buffer and extracts complete messages whenever `\n` is found.
+
+---
+
+## 4. ESP32 Implementation (C++ / Arduino IDE)
+
+This implementation uses the official ESP32 BLE library included with the ESP32 Arduino Core (version 2.0+ or 3.0+).
+
+### 4.1 Complete ESP32 Source Code (`esp32_ble_scanner.ino`)
+
+```cpp
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// -----------------------------------------------------------------------------
+// BLE Configuration (Must match laptop config.py / .env)
+// -----------------------------------------------------------------------------
+#define DEVICE_NAME            "ESP32-Reader-1"
+#define SERVICE_UUID           "0000ffe0-0000-1000-8000-00805f9b34fb"
+#define CHARACTERISTIC_RX_UUID "0000ffe1-0000-1000-8000-00805f9b34fb"
+#define CHARACTERISTIC_TX_UUID "0000ffe1-0000-1000-8000-00805f9b34fb"
+
+// Pre-shared security token configured in backend/core/config.py
+const char* AUTH_TOKEN = "er_secure_token_2026";
+
+// -----------------------------------------------------------------------------
+// State Variables
+// -----------------------------------------------------------------------------
+BLEServer* pServer = nullptr;
+BLECharacteristic* pTxChar = nullptr;
+BLECharacteristic* pRxChar = nullptr;
+
+bool isConnected = false;
+bool isAuthenticated = false;
+String rxBuffer = "";
+
+// Forward declarations
+void handleInboundMessage(const String& jsonLine);
+void sendJsonLine(const String& payload);
+
+// -----------------------------------------------------------------------------
+// Tri-State Advertisement Status Payloads (0xFFFF = Custom, 0x01 = Version)
+// Byte 3: 0x00 = FREE (Available, renders Gray on laptops), 0x01 = BUSY (Renders Red)
+// -----------------------------------------------------------------------------
+const uint8_t ADV_STATUS_FREE[4] = {0xFF, 0xFF, 0x01, 0x00};
+const uint8_t ADV_STATUS_BUSY[4] = {0xFF, 0xFF, 0x01, 0x01};
+
+void updateAdvertisementStatus(bool isBusy) {
+    BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->stop();
+
+    BLEAdvertisementData advData;
+    advData.setFlags(0x06); // General Discoverable + BR_EDR_NOT_SUPPORTED
+    advData.setCompleteServices(BLEUUID(SERVICE_UUID));
+
+    const uint8_t* payload = isBusy ? ADV_STATUS_BUSY : ADV_STATUS_FREE;
+    advData.setManufacturerData(std::string((char*)payload, 4));
+
+    pAdvertising->setAdvertisementData(advData);
+    pAdvertising->start();
+}
+
+// -----------------------------------------------------------------------------
+// BLE Server Callbacks (Connection Lifecycle & Tri-State Broadcast)
+// -----------------------------------------------------------------------------
+class ServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer, esp_ble_gatts_cb_param_t *param) override {
+        isConnected = true;
+        isAuthenticated = false;
+        rxBuffer = "";
+        Serial.println("[BLE] Laptop connected! Updating advertisement to BUSY (Red for other laptops)...");
+        
+        // Re-advertise with BUSY status so adjacent laptops lock it
+        updateAdvertisementStatus(true);
+    }
+
+    void onDisconnect(BLEServer* pServer) override {
+        isConnected = false;
+        isAuthenticated = false;
+        rxBuffer = "";
+        Serial.println("[BLE] Laptop disconnected. Re-advertising as FREE (Gray for all laptops)...");
+
+        // Revert advertisement to FREE
+        updateAdvertisementStatus(false);
+    }
+};
+
+// -----------------------------------------------------------------------------
+// BLE RX Callback (Receiving Data from Laptop)
+// -----------------------------------------------------------------------------
+class RxCallbacks : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic* pChar) override {
+        String chunk = pChar->getValue();
+        if (chunk.length() == 0) return;
+
+        rxBuffer += chunk;
+
+        // Process all complete lines terminated by '\n'
+        int nlIndex;
+        while ((nlIndex = rxBuffer.indexOf('\n')) != -1) {
+            String line = rxBuffer.substring(0, nlIndex);
+            rxBuffer = rxBuffer.substring(nlIndex + 1);
+            line.trim();
+            if (line.length() > 0) {
+                handleInboundMessage(line);
+            }
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Outbound Transmission Helper
+// -----------------------------------------------------------------------------
+void sendJsonLine(const String& payload) {
+    if (!isConnected || pTxChar == nullptr) {
+        Serial.println("[BLE] Cannot send: Laptop not connected.");
+        return;
+    }
+
+    String line = payload + "\n";
+    const uint8_t* data = (const uint8_t*)line.c_str();
+    size_t length = line.length();
+
+    // Chunking: Send in slices of 500 bytes (safely within negotiated 517 MTU)
+    const size_t CHUNK_SIZE = 500;
+    size_t offset = 0;
+
+    while (offset < length) {
+        size_t currentChunk = (length - offset > CHUNK_SIZE) ? CHUNK_SIZE : (length - offset);
+        pTxChar->setValue((uint8_t*)(data + offset), currentChunk);
+        pTxChar->notify();
+        offset += currentChunk;
+        delay(5); // Brief yield to prevent radio congestion
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Message Parser & Application Logic
+// -----------------------------------------------------------------------------
+void handleInboundMessage(const String& jsonLine) {
+    Serial.print("[RX from Laptop] ");
+    Serial.println(jsonLine);
+
+    // Simple parsing for demonstration; in production use ArduinoJson
+    if (jsonLine.indexOf("\"action\":\"CONN_ACK\"") != -1) {
+        if (jsonLine.indexOf("\"status\":\"AUTHENTICATED\"") != -1) {
+            isAuthenticated = true;
+            Serial.println("[AUTH] Successfully authenticated with Laptop!");
+        } else {
+            Serial.println("[AUTH ERROR] Unauthorized token. Check AUTH_TOKEN!");
+        }
+    } else if (jsonLine.indexOf("\"action\":\"START_SESSION\"") != -1) {
+        Serial.println("[SESSION] Active class session pushed to ESP32!");
+    } else if (jsonLine.indexOf("\"action\":\"END_SESSION\"") != -1) {
+        Serial.println("[SESSION] Session ended. Entering Idle mode.");
+    } else if (jsonLine.indexOf("\"action\":\"SCAN_ACK\"") != -1) {
+        Serial.println("[ACK] Card scan processed by Laptop.");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Card Tap Simulation / Hardware Interrupt
+// -----------------------------------------------------------------------------
+void reportCardScan(const char* rfid, unsigned long timestampSeconds = 0) {
+    if (!isAuthenticated) {
+        Serial.println("[SCAN] Tap buffered or ignored (Not authenticated).");
+        return;
+    }
+
+    String scanJson = "{";
+    scanJson += "\"action\":\"SCAN\",";
+    scanJson += "\"rfid\":\"" + String(rfid) + "\",";
+    scanJson += "\"source\":\"ESP32\"";
+    if (timestampSeconds > 0) {
+        scanJson += ",\"scan_time\":" + String(timestampSeconds);
+    }
+    scanJson += "}";
+
+    sendJsonLine(scanJson);
+}
+
+// -----------------------------------------------------------------------------
+// Arduino Setup & Loop
+// -----------------------------------------------------------------------------
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+    Serial.println("\n--- Starting ESP32 BLE Attendance Reader ---");
+
+    // 1. Initialize BLE Controller & Stack
+    BLEDevice::init(DEVICE_NAME);
+    BLEDevice::setMTU(517); // Request maximum 517 byte MTU for fast JSON throughput
+
+    // 2. Create GATT Server
+    pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new ServerCallbacks());
+
+    // 3. Create Primary Attendance Service
+    BLEService* pService = pServer->createService(SERVICE_UUID);
+
+    // 4. Create TX Characteristic (Laptop listens to notifications)
+    pTxChar = pService->createCharacteristic(
+        CHARACTERISTIC_TX_UUID,
+        BLECharacteristic::PROPERTY_NOTIFY
+    );
+    pTxChar->addDescriptor(new BLE2902()); // Client Characteristic Configuration Descriptor
+
+    // 5. Create RX Characteristic (Laptop writes commands)
+    pRxChar = pService->createCharacteristic(
+        CHARACTERISTIC_RX_UUID,
+        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+    );
+    pRxChar->setCallbacks(new RxCallbacks());
+
+    // 6. Start Service & Advertising
+    pService->start();
+
+    BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->addServiceUUID(SERVICE_UUID);
+    pAdvertising->setScanResponse(true);
+    pAdvertising->setMinPreferred(0x06); // Functions that help with iPhone connections
+    pAdvertising->setMinPreferred(0x12);
+    BLEDevice::startAdvertising();
+
+    Serial.println("[BLE] Advertising started. Ready for Laptop connection.");
+}
+
+void loop() {
+    // Once connected, immediately send the authentication handshake
+    static bool handshakeSent = false;
+
+    if (isConnected && !handshakeSent) {
+        delay(200); // Allow laptop time to complete GATT discovery and subscribe to TX
+        
+        String connReq = "{";
+        connReq += "\"action\":\"CONN_REQ\",";
+        connReq += "\"token\":\"" + String(AUTH_TOKEN) + "\",";
+        connReq += "\"device_type\":\"ESP32\",";
+        connReq += "\"device_id\":\"" + String(DEVICE_NAME) + "\"";
+        connReq += "}";
+
+        Serial.println("[BLE] Sending CONN_REQ handshake...");
+        sendJsonLine(connReq);
+        handshakeSent = true;
+    }
+
+    if (!isConnected) {
+        handshakeSent = false;
+    }
+
+    // Example: Read serial input from USB to test card scans manually
+    if (Serial.available()) {
+        String card = Serial.readStringUntil('\n');
+        card.trim();
+        if (card.length() > 0) {
+            reportCardScan(card.c_str());
+        }
+    }
+
+    delay(20);
+}
+```
+
+---
+
+## 5. Android Mobile Application Implementation (Kotlin)
+
+On Android, the phone acts as a **GATT Server and BLE Peripheral Advertiser** using Android's native `BluetoothGattServer` and `BluetoothLeAdvertiser` APIs.
+
+### 5.1 AndroidManifest.xml Permissions
+For Android 12+ (API level 31+), declare modern Bluetooth permissions:
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.attendance">
+
+    <!-- BLE Hardware Feature Requirement -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
+    <!-- Android 12+ (API 31+) Permissions -->
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <!-- Legacy Permissions for Android 11 and lower -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+</manifest>
+```
+
+### 5.2 Complete Android BLE Manager in Kotlin (`AttendanceBleServer.kt`)
+
+```kotlin
+package com.example.attendance.ble
+
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.Context
+import android.os.ParcelUuid
+import android.util.Log
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import java.util.*
+
+class AttendanceBleServer(
+    private val context: Context,
+    private val onMessageReceived: (JSONObject) -> Unit
+) {
+    companion object {
+        private const val TAG = "AttendanceBleServer"
+
+        // UUID configuration (must match laptop .env / config.py)
+        val SERVICE_UUID: UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
+        val RX_CHAR_UUID: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
+        val TX_CHAR_UUID: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        const val AUTH_TOKEN = "er_secure_token_2026"
+        const val DEVICE_NAME = "Phone-Android"
+    }
+
+    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val bluetoothAdapter = bluetoothManager.adapter
+    private var gattServer: BluetoothGattServer? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+
+    private var connectedDevice: BluetoothDevice? = null
+    private var isSubscribed = false
+    private val rxAccumulator = StringBuilder()
+
+    // -------------------------------------------------------------------------
+    // Start / Stop Lifecycle
+    // -------------------------------------------------------------------------
+    @SuppressLint("MissingPermission")
+    fun start() {
+        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+            Log.e(TAG, "Bluetooth adapter is disabled or unavailable.")
+            return
+        }
+
+        setupGattServer()
+        startAdvertising()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stop() {
+        stopAdvertising()
+        gattServer?.clearServices()
+        gattServer?.close()
+        gattServer = null
+        connectedDevice = null
+        isSubscribed = false
+        Log.i(TAG, "BLE Server stopped.")
+    }
+
+    // -------------------------------------------------------------------------
+    // GATT Server Setup
+    // -------------------------------------------------------------------------
+    @SuppressLint("MissingPermission")
+    private fun setupGattServer() {
+        gattServer = bluetoothManager.openGattServer(context, gattServerCallback)
+
+        val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+
+        // Single characteristic for development (Read/Write/Notify) or separate RX/TX
+        val commsChar = BluetoothGattCharacteristic(
+            RX_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or
+            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+
+        // Add 0x2902 CCCD Descriptor so laptop can enable notifications
+        val cccd = BluetoothGattDescriptor(
+            CCCD_UUID,
+            BluetoothGattDescriptor.PERMISSION_WRITE or BluetoothGattDescriptor.PERMISSION_READ
+        )
+        commsChar.addDescriptor(cccd)
+
+        service.addCharacteristic(commsChar)
+        gattServer?.addService(service)
+        Log.i(TAG, "GATT Server configured with Service UUID: $SERVICE_UUID")
+    }
+
+    // -------------------------------------------------------------------------
+    // BLE Advertising
+    // -------------------------------------------------------------------------
+    @SuppressLint("MissingPermission")
+    private fun startAdvertising() {
+        advertiser = bluetoothAdapter.bluetoothLeAdvertiser
+        if (advertiser == null) {
+            Log.e(TAG, "Device does not support BLE Peripheral advertising.")
+            return
+        }
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setConnectable(true)
+            .setTimeout(0) // Advertise indefinitely
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .build()
+
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .addServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+
+        // Set adapter name to ensure discovery by laptop filter
+        bluetoothAdapter.name = DEVICE_NAME
+
+        advertiser?.startAdvertising(settings, data, advertiseCallback)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopAdvertising() {
+        advertiser?.stopAdvertising(advertiseCallback)
+    }
+
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            Log.i(TAG, "BLE Advertising started successfully as '$DEVICE_NAME'")
+        }
+
+        override fun onStartFailure(errorCode: Int) {
+            Log.e(TAG, "BLE Advertising failed with error code: $errorCode")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // GATT Server Callback (Connection & IO Handlers)
+    // -------------------------------------------------------------------------
+    private val gattServerCallback = object : BluetoothGattServerCallback() {
+
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                Log.i(TAG, "Laptop connected: ${device.address}")
+                connectedDevice = device
+                rxAccumulator.clear()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                Log.i(TAG, "Laptop disconnected.")
+                connectedDevice = null
+                isSubscribed = false
+                rxAccumulator.clear()
+                // Restart advertising to allow automatic reconnection
+                startAdvertising()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            descriptor: BluetoothGattDescriptor,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?
+        ) {
+            if (descriptor.uuid == CCCD_UUID) {
+                isSubscribed = Arrays.equals(value, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                Log.i(TAG, "Laptop notification subscription state: $isSubscribed")
+
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                }
+
+                // When laptop subscribes, immediately send authentication handshake
+                if (isSubscribed) {
+                    sendHandshake()
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            characteristic: BluetoothGattCharacteristic,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?
+        ) {
+            if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            }
+
+            if (value != null && value.isNotEmpty()) {
+                val chunk = String(value, StandardCharsets.UTF_8)
+                rxAccumulator.append(chunk)
+
+                // Process complete lines delimited by '\n'
+                var nlIndex = rxAccumulator.indexOf("\n")
+                while (nlIndex != -1) {
+                    val line = rxAccumulator.substring(0, nlIndex).trim()
+                    rxAccumulator.delete(0, nlIndex + 1)
+
+                    if (line.isNotEmpty()) {
+                        try {
+                            val json = JSONObject(line)
+                            onMessageReceived(json)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Malformed JSON received: $line", e)
+                        }
+                    }
+                    nlIndex = rxAccumulator.indexOf("\n")
+                }
+            }
+        }
+    }
+
+    private fun onMessageReceived(json: JSONObject) {
+        val action = json.optString("action")
+        when (action) {
+            "LAPTOP_ANNOUNCE" -> {
+                val laptopName = json.optString("laptop_name", "Teacher Laptop")
+                val room = json.optString("room", "Unknown Room")
+                Log.i(TAG, "Received LAPTOP_ANNOUNCE: $laptopName in Room $room")
+                // Option B: Surface consent dialog to user. If accepted, send handshake:
+                sendHandshake()
+            }
+            "CONN_ACK" -> {
+                val status = json.optString("status")
+                if (status == "AUTHENTICATED") {
+                    Log.i(TAG, "Authenticated successfully with Laptop!")
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Outbound Message Sending
+    // -------------------------------------------------------------------------
+    @SuppressLint("MissingPermission")
+    fun sendJson(payload: JSONObject) {
+        val device = connectedDevice
+        val server = gattServer
+        if (device == null || server == null || !isSubscribed) {
+            Log.w(TAG, "Cannot send JSON: Laptop is not connected or not subscribed.")
+            return
+        }
+
+        val service = server.getService(SERVICE_UUID) ?: return
+        val txChar = service.getCharacteristic(TX_CHAR_UUID) ?: return
+
+        val line = payload.toString() + "\n"
+        val bytes = line.toByteArray(StandardCharsets.UTF_8)
+
+        // Safe chunking in 500-byte slices
+        val chunkSize = 500
+        var offset = 0
+
+        while (offset < bytes.size) {
+            val length = Math.min(bytes.size - offset, chunkSize)
+            val chunk = ByteArray(length)
+            System.arraycopy(bytes, offset, chunk, 0, length)
+
+            txChar.value = chunk
+            server.notifyCharacteristicChanged(device, txChar, false)
+            offset += length
+
+            Thread.sleep(10) // Brief yield between chunks
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Handshake & Application Protocol Actions
+    // -------------------------------------------------------------------------
+    private fun sendHandshake() {
+        val handshake = JSONObject().apply {
+            put("action", "CONN_REQ")
+            put("token", AUTH_TOKEN)
+            put("device_type", "PHONE")
+            put("device_id", DEVICE_NAME)
+        }
+        Log.i(TAG, "Sending CONN_REQ to Laptop...")
+        sendJson(handshake)
+    }
+
+    fun sendSyncPush(lastSyncTimestamp: Long, offlineSessions: List<JSONObject>, offlineAttendances: List<JSONObject>) {
+        val pushObj = JSONObject().apply {
+            put("action", "SYNC_PUSH")
+            put("last_sync_timestamp", lastSyncTimestamp)
+            put("sessions", offlineSessions)
+            put("attendances", offlineAttendances)
+        }
+        sendJson(pushObj)
+    }
+
+    fun sendDeleteAck(confirmedIds: List<String>) {
+        val ackObj = JSONObject().apply {
+            put("action", "DELETE_ACK")
+            put("deleted_confirmed", confirmedIds)
+        }
+        sendJson(ackObj)
+    }
+}
+```
+
+---
+
+## 6. End-to-End Handshake & Lifecycle Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Dev as Peripheral (ESP32 / Android Phone)
+    participant BLE as Laptop BLEManager (bleak)
+    participant Disp as ActionDispatcher
+    participant App as Backend State & SQLite
+
+    Note over Dev: 1. Setup GATT Service (COMMS_UUID)<br/>2. Start Advertising (Status: 0x00 FREE)
+    
+    BLE->>Dev: Scan detects advertised COMMS_UUID
+    BLE->>Dev: Connect (BleakClient.connect)
+    BLE->>Dev: Write to CCCD (0x2902) to subscribe to TX notifications
+    BLE->>Dev: Write to RX: {"action": "LAPTOP_ANNOUNCE", "laptop_name": "Prof-Laptop", "room": "PR301"}\n
+
+    Note over Dev: Phone prompts teacher: Accept / Decline<br/>(ESP32 updates status to 0x01 BUSY)
+    Dev->>BLE: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "ESP32", "device_id": "ESP32-01"}\n
+    
+    BLE->>Disp: dispatch(CONN_REQ)
+    Disp->>App: Validate HMAC token & provision initial state
+    App-->>Disp: Authenticated (provisions active_session + roster for ESP32, active_sessions for Phone)
+    Disp-->>BLE: CONN_ACK payload
+    BLE->>Dev: Write to RX: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": {...}}\n
+
+    Note over Dev,App: Normal Operation: Scans & Sync
+    Dev->>BLE: Write to TX: {"action": "SCAN", "rfid": "CARD-001", "source": "ESP32"}\n
+    BLE->>Disp: dispatch(SCAN)
+    Disp->>App: AttendanceService.record_scan()
+    App-->>Disp: Scan result (OK / DUPLICATE / UNREGISTERED / LATE_REJECTED)
+    Disp-->>BLE: SCAN_ACK payload
+    BLE->>Dev: Write to RX: {"action": "SCAN_ACK", "status": "OK", "student_name": "Ion Popescu"}\n
+```
+
+---
+
+## 7. Troubleshooting & Verification Checklist
+
+| Symptom | Cause | Solution |
+| :--- | :--- | :--- |
+| **Laptop scanner does not find the device** | Service UUID is not included in the advertisement packet, or Bluetooth is disabled. | Ensure `pAdvertising->addServiceUUID(SERVICE_UUID)` is called on ESP32 or `addServiceUuid(...)` is in the Android advertise data. |
+| **Laptop connects but immediately disconnects** | `CONN_REQ` was not sent, or token was invalid. | Verify that the device pushes `CONN_REQ` with token `er_secure_token_2026` right after notifications are enabled on the CCCD descriptor. |
+| **JSON messages truncated or dropped** | Message exceeded BLE MTU and was not chunked, or was missing trailing `\n`. | Always append `\n` to every JSON payload. Call `BLEDevice::setMTU(517)` on ESP32 or chunk transmissions into $\le 500$ byte slices. |
+| **Windows BLE adapter error in logs** | Bluetooth adapter turned off or Windows Bluetooth radio disabled. | Enable Bluetooth in Windows Settings. Ensure no other application has locked the Bluetooth adapter in exclusive mode. |

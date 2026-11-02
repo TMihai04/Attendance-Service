@@ -1,1 +1,10 @@
+*.db
+TODO.txt
+.venv
+UI Example Images
+.idea
+__pycache__
+emulators
+scratch
+tests
 .env

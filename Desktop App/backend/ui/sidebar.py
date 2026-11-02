@@ -1,0 +1,762 @@
+"""Permanent Left Sidebar with navigation tabs, target session dropdown, and device status."""
+
+import re
+import time
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from backend.ui.styles import (
+    COLOR_ACCENT_GREEN,
+    COLOR_ACCENT_RED,
+    COLOR_BORDER,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
+    COLOR_TEXT_SECONDARY,
+)
+
+
+class SidebarWidget(QWidget):
+    """
+    Permanent left sidebar hosting:
+    1. Branding Header (RFID Attendance v1.0)
+    2. Vertical Navigation Menu (Main, Classes, Sessions, Students, Attendance)
+    3. Target Session Quick-Switcher Card with dropdown
+    4. Hardware Connection Status Badges (ESP32 and Phone)
+    """
+
+    tab_changed = Signal(int)
+    target_session_selected = Signal(str)
+    open_active_sessions_requested = Signal()
+    stop_current_session_requested = Signal()
+    disconnect_device_requested = Signal(str)
+    connect_esp_requested = Signal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedWidth(240)
+        self.setStyleSheet(f"""
+            QWidget {{
+                background-color: #181818;
+                border-right: 1px solid #2e2e2e;
+            }}
+        """)
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(14, 18, 14, 18)
+        main_layout.setSpacing(10)
+
+        # 1. Branding Header
+        header_layout = QHBoxLayout()
+        header_layout.setSpacing(8)
+
+        title_label = QLabel("RFID Attendance")
+        title_label.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+
+        badge_label = QLabel("v1.0")
+        badge_label.setStyleSheet("""
+            background-color: #2d2d2d;
+            color: #60a5fa;
+            font-size: 10px;
+            font-weight: 600;
+            padding: 2px 6px;
+            border-radius: 4px;
+            border: none;
+        """)
+
+        header_layout.addWidget(title_label)
+        header_layout.addWidget(badge_label)
+        header_layout.addStretch()
+        main_layout.addLayout(header_layout)
+
+        main_layout.addSpacing(15)
+
+        # 2. Navigation Menu Buttons
+        self.nav_buttons: List[QPushButton] = []
+        tabs_config = [
+            "Main",
+            "Classes",
+            "Sessions",
+            "Students",
+            "Attendance",
+            "Advanced",
+        ]
+
+        for idx, title_str in enumerate(tabs_config):
+            btn = QPushButton(f"  {title_str}")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(self._nav_button_style(is_active=(idx == 0)))
+            btn.clicked.connect(lambda checked=False, i=idx: self._on_tab_clicked(i))
+            self.nav_buttons.append(btn)
+            main_layout.addWidget(btn)
+
+        main_layout.addStretch()
+
+        # 3. Target Session Quick-Switcher Card
+        self.target_card = QFrame()
+        self.target_card.setStyleSheet(f"""
+            QFrame {{
+                background-color: #222222;
+                border: 1px solid #2e2e2e;
+                border-radius: 8px;
+            }}
+        """)
+        target_layout = QVBoxLayout(self.target_card)
+        target_layout.setContentsMargins(8, 6, 8, 6)
+        target_layout.setSpacing(6)
+
+        target_title = QLabel("TARGET SESSION")
+        target_title.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {COLOR_TEXT_MUTED}; border: none; background: transparent;")
+        target_layout.addWidget(target_title)
+
+        # Target Session Button (clickable card opening active sessions dialog)
+        self.session_button = QPushButton("No Active Sessions")
+        self.session_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.session_button.setStyleSheet(f"""
+            QPushButton {{
+                background-color: #1e1e1e;
+                border: 1px solid #333333;
+                border-radius: 5px;
+                padding: 6px 8px;
+                color: {COLOR_TEXT_PRIMARY};
+                font-size: 11px;
+                font-weight: 600;
+                text-align: left;
+            }}
+            QPushButton:hover {{
+                background-color: #282828;
+                border-color: #3b82f6;
+            }}
+            QPushButton:disabled {{
+                background-color: #181818;
+                border-color: #282828;
+                color: #6e6e6e;
+            }}
+        """)
+        self.session_button.setEnabled(False)
+        self.session_button.clicked.connect(self.open_active_sessions_requested.emit)
+        target_layout.addWidget(self.session_button)
+
+        # Stop Current Session Button
+        self.stop_session_button = QPushButton("Stop Current Session")
+        self.stop_session_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_session_button.setStyleSheet("""
+            QPushButton {
+                background-color: #450a0a;
+                border: 1px solid #dc2626;
+                border-radius: 5px;
+                padding: 5px 8px;
+                color: #fca5a5;
+                font-size: 11px;
+                font-weight: 600;
+                text-align: center;
+            }
+            QPushButton:hover {
+                background-color: #7f1d1d;
+                border: 1px solid #ef4444;
+                color: #ffffff;
+            }
+            QPushButton:disabled {
+                background-color: #181419;
+                border: 1px solid #241920;
+                color: #4c353e;
+            }
+        """)
+        self.stop_session_button.setEnabled(False)
+        self.stop_session_button.clicked.connect(self.stop_current_session_requested.emit)
+        target_layout.addWidget(self.stop_session_button)
+
+        main_layout.addWidget(self.target_card)
+
+        # 4. Hardware Connection Status
+        status_box = QFrame()
+        status_box.setStyleSheet(f"""
+            QFrame {{
+                background-color: #1e1e1e;
+                border: 1px solid #2e2e2e;
+                border-radius: 8px;
+                padding: 8px;
+            }}
+        """)
+        status_layout = QVBoxLayout(status_box)
+        status_layout.setContentsMargins(8, 8, 8, 8)
+        status_layout.setSpacing(6)
+
+        # ESP32 Section Header
+        esp_title_lbl = QLabel("ESP32s")
+        esp_title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        status_layout.addWidget(esp_title_lbl)
+
+        # ESP32 Container (supports 1 or multiple connected ESPs with session text boxes)
+        self._esps_info: List[Dict[str, Any]] = []
+        self._discovered_esps_info: List[Dict[str, Any]] = []
+        self.esp_container = QWidget()
+        self.esp_container.setStyleSheet("background: transparent; border: none;")
+        self.esp_layout = QVBoxLayout(self.esp_container)
+        self.esp_layout.setContentsMargins(0, 0, 0, 0)
+        self.esp_layout.setSpacing(4)
+        status_layout.addWidget(self.esp_container)
+
+        # Phone Section Header
+        status_layout.addSpacing(6)
+        phone_title_lbl = QLabel("Phones")
+        phone_title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        status_layout.addWidget(phone_title_lbl)
+
+        # Phone Container (vertical list of connected phones or 'No devices connected')
+        self._phones_info: List[Dict[str, Any]] = []
+        self.phone_container = QWidget()
+        self.phone_container.setStyleSheet("background: transparent; border: none;")
+        self.phone_layout = QVBoxLayout(self.phone_container)
+        self.phone_layout.setContentsMargins(0, 0, 0, 0)
+        self.phone_layout.setSpacing(4)
+        status_layout.addWidget(self.phone_container)
+
+        # Initial render of empty device lists
+        self.update_esp_devices([])
+        self.update_phone_devices([])
+
+        main_layout.addWidget(status_box)
+
+        # Periodic timer for re-checking session expiration on connected ESPs
+        self.expiry_timer = QTimer(self)
+        self.expiry_timer.setInterval(1000)
+        self.expiry_timer.timeout.connect(self._check_esp_expiry)
+        self.expiry_timer.start()
+
+    def _nav_button_style(self, is_active: bool) -> str:
+        if is_active:
+            return """
+                QPushButton {
+                    background-color: #2a2a2a;
+                    color: #ffffff;
+                    font-weight: 600;
+                    text-align: left;
+                    padding: 10px 14px;
+                    border: 1px solid #3b82f6;
+                    border-radius: 8px;
+                }
+            """
+        return f"""
+            QPushButton {{
+                background-color: #222222;
+                color: {COLOR_TEXT_SECONDARY};
+                font-weight: 500;
+                text-align: left;
+                padding: 10px 14px;
+                border: 1px solid #2e2e2e;
+                border-radius: 8px;
+            }}
+            QPushButton:hover {{
+                background-color: #282828;
+                border: 1px solid #3c3c3c;
+                color: #ffffff;
+            }}
+        """
+
+    def _badge_style(self, is_online: bool) -> str:
+        if is_online:
+            return f"""
+                background-color: #064e3b;
+                color: {COLOR_ACCENT_GREEN};
+                font-size: 9px;
+                font-weight: 700;
+                padding: 2px 6px;
+                border-radius: 3px;
+                border: 1px solid #059669;
+            """
+        return f"""
+            background-color: #450a0a;
+            color: {COLOR_ACCENT_RED};
+            font-size: 9px;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 3px;
+            border: 1px solid #dc2626;
+        """
+
+    def _on_tab_clicked(self, index: int) -> None:
+        for idx, btn in enumerate(self.nav_buttons):
+            btn.setChecked(idx == index)
+            btn.setStyleSheet(self._nav_button_style(is_active=(idx == index)))
+        self.tab_changed.emit(index)
+
+    def set_active_tab(self, index: int) -> None:
+        if 0 <= index < len(self.nav_buttons):
+            self._on_tab_clicked(index)
+
+    def _create_color_icon(self, color_hex: str) -> QIcon:
+        pix = QPixmap(14, 14)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor(color_hex if color_hex else "#2563eb"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(0, 0, 14, 14, 3, 3)
+        painter.end()
+        return QIcon(pix)
+
+    def update_active_sessions(
+        self,
+        active_sessions: List[Dict[str, Any]],
+        selected_session_id: Optional[str],
+        selected_session_name: Optional[str] = None,
+    ) -> None:
+        """Refreshes the target session button and stop button states."""
+        if not active_sessions:
+            self.session_button.setText("No Active Sessions")
+            self.session_button.setIcon(QIcon())
+            self.session_button.setEnabled(False)
+            self.session_button.setToolTip("No active sessions currently running.")
+            self.stop_session_button.setEnabled(False)
+            self.stop_session_button.setToolTip("No active session to stop.")
+            return
+
+        # Active sessions exist -> Session button is enabled
+        self.session_button.setEnabled(True)
+        self.session_button.setToolTip(f"{len(active_sessions)} active session(s). Click to switch target.")
+
+        # Find selected session details
+        selected_sess = None
+        for s in active_sessions:
+            if s.get("session_id") == selected_session_id:
+                selected_sess = s
+                break
+
+        if selected_sess:
+            sub_name = selected_sess.get("subject_name")
+            room = selected_sess.get("class_room")
+            set_h = selected_sess.get("set_hours")
+            if sub_name and room and set_h:
+                title = f"{sub_name} ({room}, {set_h}h)"
+            else:
+                title = selected_sess.get("display_title", "Session")
+            color = selected_sess.get("color") or "#2563eb"
+            icon = self._create_color_icon(color)
+            self.session_button.setText(title)
+            self.session_button.setIcon(icon)
+            self.stop_session_button.setEnabled(True)
+            self.stop_session_button.setToolTip(f"Stop current session: {title}")
+        else:
+            self.session_button.setText("Select Target Session")
+            self.session_button.setIcon(QIcon())
+            self.stop_session_button.setEnabled(False)
+            self.stop_session_button.setToolTip("No session currently selected.")
+
+    def _session_box_style(self, is_idle: bool) -> str:
+        if is_idle:
+            return """
+                QLabel {
+                    background-color: #252526;
+                    border: 1px solid #333333;
+                    border-radius: 4px;
+                    padding: 1px 6px;
+                    font-size: 10px;
+                    color: #888888;
+                    font-style: italic;
+                }
+            """
+        return """
+            QLabel {
+                background-color: #252526;
+                border: 1px solid #3b82f6;
+                border-radius: 4px;
+                padding: 1px 6px;
+                font-size: 10px;
+                color: #93c5fd;
+                font-weight: 500;
+            }
+        """
+
+    def _check_esp_expiry(self) -> None:
+        """Periodic tick checking if any assigned session has passed its scheduled_end."""
+        if self._esps_info:
+            now = int(time.time())
+            needs_update = False
+            for esp in self._esps_info:
+                end = esp.get("assigned_session_end")
+                if end and now > end and esp.get("assigned_session_title") != "Idle":
+                    needs_update = True
+                    break
+            if needs_update:
+                self.update_esp_devices(self._esps_info)
+
+    def update_discovered_esps(self, discovered: List[Dict[str, Any]]) -> None:
+        """Updates list of passively discovered nearby ESPs and refreshes the container."""
+        self._discovered_esps_info = list(discovered)
+        self.update_esp_devices(self._esps_info)
+
+    def update_esp_devices(self, esps_info: List[Dict[str, Any]]) -> None:
+        """
+        Dynamically renders ESP32 scanners under the 'ESP32s' section:
+        1. Connected ESPs (🟢 Green with session box & disconnect ✕ button)
+        2. Discovered Free ESPs (⚪ Gray with + Connect action)
+        3. Discovered Busy ESPs (🔴 Red with 🔒 Busy indicator)
+        """
+        self._esps_info = list(esps_info)
+        now = int(time.time())
+
+        # Clear existing widgets and layouts from esp_layout
+        while self.esp_layout.count():
+            item = self.esp_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+            l = item.layout()
+            if l:
+                while l.count():
+                    sub = l.takeAt(0)
+                    if sub.widget():
+                        sub.widget().setParent(None)
+                        sub.widget().deleteLater()
+
+        connected_identifiers = set()
+        for esp in self._esps_info:
+            if esp.get("port"):
+                connected_identifiers.add(esp["port"])
+                connected_identifiers.add(esp["port"].replace("BLE:", ""))
+            if esp.get("device_id"):
+                connected_identifiers.add(esp["device_id"])
+
+        has_any_items = bool(self._esps_info or self._discovered_esps_info)
+        if not has_any_items:
+            none_lbl = QLabel("No devices connected")
+            none_lbl.setStyleSheet(f"font-size: 10px; color: {COLOR_TEXT_MUTED}; font-style: italic; border: none; background: transparent;")
+            self.esp_layout.addWidget(none_lbl)
+            return
+
+        # 1. Render Connected ESPs (🟢 Green Badge)
+        for esp in self._esps_info:
+            port = esp.get("port", "")
+            dev_id = esp.get("device_id")
+            assigned_title = esp.get("assigned_session_title")
+            assigned_end = esp.get("assigned_session_end")
+
+            is_expired = bool(assigned_end and now > assigned_end)
+            if not assigned_title or is_expired:
+                session_text = "Idle"
+                is_idle = True
+            else:
+                session_text = assigned_title
+                is_idle = False
+
+            label_text = dev_id if dev_id else (f"ESP32 ({port})" if port else "ESP32 Scanner")
+            target_id = port or dev_id or ""
+
+            card = QFrame()
+            card.setFixedHeight(26)
+            card.setStyleSheet("""
+                QFrame {
+                    background-color: #064e3b;
+                    border: 1px solid #059669;
+                    border-radius: 6px;
+                }
+            """)
+            card_layout = QHBoxLayout(card)
+            card_layout.setContentsMargins(8, 2, 6, 2)
+            card_layout.setSpacing(4)
+
+            name_lbl = QLabel(label_text)
+            name_lbl.setStyleSheet("""
+                QLabel {
+                    color: #6ee7b7;
+                    font-size: 11px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                }
+            """)
+            name_lbl.setToolTip(f"Connected on {port}" if port else "Connected")
+            card_layout.addWidget(name_lbl)
+            card_layout.addStretch()
+
+            close_btn = QPushButton("✕")
+            close_btn.setFixedSize(16, 16)
+            close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            close_btn.setToolTip(f"Disconnect {label_text}")
+            close_btn.setStyleSheet("""
+                QPushButton {
+                    background: transparent;
+                    color: #a7f3d0;
+                    border: none;
+                    font-size: 10px;
+                    font-weight: 700;
+                    padding: 0px;
+                    border-radius: 3px;
+                }
+                QPushButton:hover {
+                    background-color: #047857;
+                    color: #ffffff;
+                }
+                QPushButton:pressed {
+                    background-color: #065f46;
+                    color: #d1fae5;
+                }
+            """)
+            close_btn.clicked.connect(lambda checked=False, p=target_id: self.disconnect_device_requested.emit(p))
+            card_layout.addWidget(close_btn)
+
+            self.esp_layout.addWidget(card)
+
+            # Styled session text box underneath
+            box = QLabel(session_text)
+            box.setFixedHeight(20)
+            box.setToolTip(session_text)
+            box.setStyleSheet(self._session_box_style(is_idle=is_idle))
+            self.esp_layout.addWidget(box)
+
+        # 2. Render Discovered Nearby ESPs (⚪ Gray or 🔴 Red)
+        for disc in self._discovered_esps_info:
+            addr = disc.get("address", "")
+            raw_name = (disc.get("name") or "").strip()
+            is_busy = disc.get("is_busy", False)
+
+            # Format friendly label for display
+            is_mac = bool(
+                not raw_name
+                or raw_name.upper() == addr.upper()
+                or re.match(r"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$", raw_name)
+            )
+            display_name = f"ESP32 ({addr[-5:]})" if is_mac and len(addr) >= 5 else (raw_name or "ESP32 Scanner")
+
+            # Skip if already in connected list
+            if (
+                addr in connected_identifiers
+                or raw_name in connected_identifiers
+                or display_name in connected_identifiers
+                or f"BLE:{raw_name}" in connected_identifiers
+                or f"BLE:{addr}" in connected_identifiers
+            ):
+                continue
+
+            card = QFrame()
+            card.setFixedHeight(26)
+            card_layout = QHBoxLayout(card)
+            card_layout.setContentsMargins(8, 2, 6, 2)
+            card_layout.setSpacing(4)
+
+            if is_busy:
+                # 🔴 Red Badge - Busy / In use by another laptop
+                card.setStyleSheet("""
+                    QFrame {
+                        background-color: #450a0a;
+                        border: 1px solid #dc2626;
+                        border-radius: 6px;
+                    }
+                """)
+                name_lbl = QLabel(display_name)
+                name_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #fca5a5;
+                        font-size: 11px;
+                        font-weight: 600;
+                        border: none;
+                        background: transparent;
+                    }
+                """)
+                card.setToolTip(f"Busy: {display_name} ({addr}) is currently in use by another teacher's laptop")
+                card_layout.addWidget(name_lbl)
+                card_layout.addStretch()
+
+                lock_lbl = QLabel("🔒 Busy")
+                lock_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #fca5a5;
+                        font-size: 10px;
+                        font-weight: 600;
+                        border: none;
+                        background: transparent;
+                    }
+                """)
+                card_layout.addWidget(lock_lbl)
+            else:
+                # ⚪ Lighter Gray Badge - Available to connect (Entire card is clickable button)
+                card.setStyleSheet("""
+                    QFrame {
+                        background-color: #374151;
+                        border: 1px solid #4b5563;
+                        border-radius: 6px;
+                    }
+                    QFrame:hover {
+                        background-color: #4b5563;
+                        border-color: #60a5fa;
+                    }
+                """)
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.setToolTip(f"Click to connect to {display_name} ({addr})")
+
+                name_lbl = QLabel(display_name)
+                name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                name_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #f3f4f6;
+                        font-size: 11px;
+                        font-weight: 600;
+                        border: none;
+                        background: transparent;
+                    }
+                """)
+                card_layout.addWidget(name_lbl)
+                card_layout.addStretch()
+
+                card.mousePressEvent = lambda e, a=addr: self.connect_esp_requested.emit(a)
+
+            self.esp_layout.addWidget(card)
+
+    def update_phone_devices(self, phones_info: List[Dict[str, Any]]) -> None:
+        """
+        Dynamically renders a vertical list of connected Phones under the 'Phones' section.
+        If no Phone is connected, displays 'No devices connected'.
+        """
+        self._phones_info = list(phones_info)
+
+        while self.phone_layout.count():
+            item = self.phone_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+            l = item.layout()
+            if l:
+                while l.count():
+                    sub = l.takeAt(0)
+                    if sub.widget():
+                        sub.widget().setParent(None)
+                        sub.widget().deleteLater()
+
+        if not self._phones_info:
+            none_lbl = QLabel("No devices connected")
+            none_lbl.setStyleSheet(f"font-size: 10px; color: {COLOR_TEXT_MUTED}; font-style: italic; border: none; background: transparent;")
+            self.phone_layout.addWidget(none_lbl)
+            return
+
+        for phone in self._phones_info:
+            port = phone.get("port", "")
+            dev_id = phone.get("device_id")
+            label_text = dev_id if dev_id else (f"Phone ({port})" if port else "Mobile App")
+            target_id = port or dev_id or ""
+
+            # Emerald pill container matching the New Session button styling
+            card = QFrame()
+            card.setFixedHeight(26)
+            card.setStyleSheet("""
+                QFrame {
+                    background-color: #064e3b;
+                    border: 1px solid #059669;
+                    border-radius: 6px;
+                }
+            """)
+            card_layout = QHBoxLayout(card)
+            card_layout.setContentsMargins(8, 2, 6, 2)
+            card_layout.setSpacing(4)
+
+            name_lbl = QLabel(label_text)
+            name_lbl.setToolTip(f"Device: {label_text}\nPort: {port}" if port else f"Device: {label_text}")
+            name_lbl.setStyleSheet("""
+                QLabel {
+                    color: #6ee7b7;
+                    font-size: 11px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                }
+            """)
+            card_layout.addWidget(name_lbl)
+            card_layout.addStretch()
+
+            close_btn = QPushButton("✕")
+            close_btn.setFixedSize(16, 16)
+            close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            close_btn.setToolTip(f"Disconnect {label_text}")
+            close_btn.setStyleSheet("""
+                QPushButton {
+                    background: transparent;
+                    color: #a7f3d0;
+                    border: none;
+                    font-size: 10px;
+                    font-weight: 700;
+                    padding: 0px;
+                    border-radius: 3px;
+                }
+                QPushButton:hover {
+                    background-color: #047857;
+                    color: #ffffff;
+                }
+                QPushButton:pressed {
+                    background-color: #065f46;
+                    color: #d1fae5;
+                }
+            """)
+            close_btn.clicked.connect(lambda checked=False, p=target_id: self.disconnect_device_requested.emit(p))
+            card_layout.addWidget(close_btn)
+
+            self.phone_layout.addWidget(card)
+
+    def update_device_status(
+        self,
+        device_name: str,
+        is_connected: bool,
+        port: str = "",
+        device_id: Optional[str] = None,
+    ) -> None:
+        """Updates connection status lists for ESP32 and Phone."""
+        dev_upper = device_name.strip().upper()
+        if dev_upper == "ESP32":
+            if is_connected:
+                found = False
+                for e in self._esps_info:
+                    if e.get("port") == port:
+                        found = True
+                        if device_id:
+                            e["device_id"] = device_id
+                        break
+                if not found:
+                    self._esps_info.append({
+                        "device_type": "ESP32",
+                        "port": port,
+                        "device_id": device_id or None,
+                        "is_authenticated": True,
+                        "assigned_session_id": None,
+                        "assigned_session_title": None,
+                        "assigned_session_end": None,
+                    })
+            else:
+                if port:
+                    self._esps_info = [e for e in self._esps_info if e.get("port") != port]
+                else:
+                    self._esps_info = []
+            self.update_esp_devices(self._esps_info)
+        else:
+            if is_connected:
+                found = False
+                for p in self._phones_info:
+                    if p.get("port") == port:
+                        found = True
+                        if device_id:
+                            p["device_id"] = device_id
+                        break
+                if not found:
+                    self._phones_info.append({
+                        "device_type": "PHONE",
+                        "port": port,
+                        "device_id": device_id or None,
+                        "is_authenticated": True,
+                    })
+            else:
+                if port:
+                    self._phones_info = [p for p in self._phones_info if p.get("port") != port]
+                else:
+                    self._phones_info = []
+            self.update_phone_devices(self._phones_info)
