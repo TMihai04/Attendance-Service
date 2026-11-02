@@ -1,10 +1,95 @@
-*.db
-TODO.txt
-.venv
-UI Example Images
-.idea
-__pycache__
-emulators
-scratch
-tests
+# Misc
+ignore/
+
+# Environment variables
 .env
+
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Built mobile application files
+*.apk
+*.aar
+*.ap_
+*.aab
+*.apk.idsig
+
+# Files for the ART/Dalvik VM
+*.dex
+
+# Java class files
+*.class
+
+# Generated files
+bin/
+gen/
+out/
+release/
+
+# Gradle
+.gradle/
+build/
+**/build/
+
+# Local configuration (SDK path, etc.)
+local.properties
+
+# Android Studio / IntelliJ
+*.iml
+.idea/
+.navigation/
+captures/
+output.json
+
+# Kotlin
+.kotlin/
+
+# Native builds (NDK / CMake)
+.externalNativeBuild/
+.cxx/
+obj/
+
+# Signing keys — do not commit
+*.jks
+*.keystore
+*.keystore.properties
+keystore.properties
+
+# Google Services (uncomment if the file contains secrets you do not want in git)
+# google-services.json
+
+# ProGuard / R8
+proguard/
+
+# Logs and profiling
+*.log
+*.hprof
+
+# Lint
+**/lint/intermediates/
+**/lint/generated/
+**/lint/outputs/
+**/lint/tmp/
+
+# Android Studio generated test reports
+**/app/src/androidTest/java/androidTest/
+
+# fastlane
+**/fastlane/report.xml
+**/fastlane/Preview.html
+**/fastlane/screenshots/
+**/fastlane/test_output/
+**/fastlane/readme.md
+
+# OS junk
+.DS_Store
+*.db
+desktop.ini
