@@ -1,0 +1,13 @@
+package com.orinj.attendance.utils
+
+object Constants {
+    object Db {
+        const val DATABASE_NAME = "local_database"
+        const val STUDENTS_TABLE_NAME = "students"
+        const val ATTENDANCES_TABLE_NAME = "attendances"
+        const val COURSES_TABLE_NAME = "courses"
+        const val SESSIONS_TABLE_NAME = "sessions"
+        const val CARDS_TABLE_NAME = "cards"
+        const val ATTENDANCE_COUNTS_TABLE_NAME = "attendance_counts"
+    }
+}

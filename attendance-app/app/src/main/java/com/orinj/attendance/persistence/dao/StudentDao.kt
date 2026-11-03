@@ -1,0 +1,37 @@
+package com.orinj.attendance.persistence.dao
+
+import androidx.room.Dao
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.MapColumn
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Transaction
+import androidx.room.Update
+import com.orinj.attendance.persistence.entity.Student
+import com.orinj.attendance.utils.Constants
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface StudentDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(student: Student): Long
+
+    @Update
+    suspend fun update(student: Student)
+
+    @Delete
+    suspend fun delete(student: Student)
+
+    @Query("select * from ${Constants.Db.STUDENTS_TABLE_NAME} where serial = :serial")
+    fun getStudentById(serial: String): Flow<Student>
+
+    @Query("select * from ${Constants.Db.STUDENTS_TABLE_NAME} where serial = :serial")
+    fun getStudentEntriesBySerial(serial: String): Flow<List<Student>>
+
+    @Query("""
+        select * from ${Constants.Db.STUDENTS_TABLE_NAME}
+        order by faculty asc, serial asc
+    """)
+    fun getAllStudentsWithFaculty(): Flow<Map<@MapColumn(columnName = "faculty") String, List<Student>>>
+}
