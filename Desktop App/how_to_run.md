@@ -53,17 +53,14 @@ If it does not already exist, create a `.env` file in the project root:
 # Leave as <COMMS_UUID_HERE> or blank to use the standard development UUID
 COMMS_UUID=<COMMS_UUID_HERE>
 
-# Optional Custom Characteristics (Defaults to standard transparent UART)
-# COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-# COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-
-# Physical USB Serial COM Ports (Used if connecting via USB cables)
-ESP32_COM_PORT=COM4
-PHONE_COM_PORT=COM5
-BAUD_RATE=115200
+COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
+COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
 
 # Pre-Shared Authentication Token (Must match ESP32 & Phone firmware)
 DEVICE_AUTH_TOKEN=er_secure_token_2026
+
+LAPTOP_NAME=Laptop-Name
+DEFAULT_ROOM=Room
 
 # SQLite Database Location (Defaults to attendance.db in project root)
 # RFID_DB_PATH=attendance.db
