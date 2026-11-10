@@ -1,5 +1,7 @@
 package com.orinj.attendance.utils
 
+import android.Manifest
+
 object Constants {
     object Db {
         const val DATABASE_NAME = "local_database"
@@ -9,5 +11,12 @@ object Constants {
         const val SESSIONS_TABLE_NAME = "sessions"
         const val CARDS_TABLE_NAME = "cards"
         const val ATTENDANCE_COUNTS_TABLE_NAME = "attendance_counts"
+    }
+
+    object Permissions {
+        val RUNTIME_BLE_PERMISSIONS =  arrayOf(
+            Manifest.permission.BLUETOOTH_ADVERTISE,
+            Manifest.permission.BLUETOOTH_CONNECT
+        )
     }
 }
