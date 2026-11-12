@@ -679,6 +679,43 @@ class SidebarWidget(QWidget):
                 """)
                 card_layout.addWidget(conn_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
+                cancel_btn = QPushButton("✕")
+                cancel_btn.setFixedSize(16, 16)
+                cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                cancel_btn.setToolTip(f"Cancel connection to {display_name}")
+                cancel_btn.setStyleSheet("""
+                    QPushButton {
+                        background: transparent;
+                        color: #94a3b8;
+                        border: none;
+                        font-size: 10px;
+                        font-weight: 700;
+                        padding: 0px;
+                        border-radius: 3px;
+                    }
+                    QPushButton:hover {
+                        background-color: #334155;
+                        color: #f87171;
+                    }
+                    QPushButton:pressed {
+                        background-color: #1e293b;
+                        color: #ef4444;
+                    }
+                """)
+
+                def _on_cancel(target_p: str) -> None:
+                    clean_p = target_p.replace("BLE:", "")
+                    self._connecting_esps.discard(target_p)
+                    self._connecting_esps.discard(clean_p)
+                    for d in self._discovered_esps_info:
+                        if d.get("address") in (target_p, clean_p):
+                            d["is_connecting"] = False
+                    self.update_esp_devices(self._esps_info)
+                    self.disconnect_device_requested.emit(target_p)
+
+                cancel_btn.clicked.connect(lambda checked=False, a=addr: _on_cancel(a))
+                card_layout.addWidget(cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
             else:
                 # ⚪ Lighter Gray Badge - Available to connect (Entire card is clickable button)
                 card.setStyleSheet("""
