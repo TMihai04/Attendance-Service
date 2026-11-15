@@ -603,7 +603,10 @@ class BLEManager:
             line = line.strip()
             if not line:
                 continue
-            self._process_inbound_line(ctx, line)
+            try:
+                self._process_inbound_line(ctx, line)
+            except Exception as e:
+                logger.exception(f"[BLEManager] Error processing inbound line from {ctx.port_label}: {e}")
 
         # Also support standalone complete JSON payloads sent without a trailing newline (e.g. BLE GATT packets / nRF Connect)
         stripped = ctx.buffer.strip()
@@ -612,8 +615,8 @@ class BLEManager:
                 json.loads(stripped)
                 ctx.buffer = ""
                 self._process_inbound_line(ctx, stripped)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.exception(f"[BLEManager] Error processing standalone inbound JSON from {ctx.port_label}: {e}")
 
     def _process_inbound_line(self, ctx: BleDeviceContext, line: str) -> None:
         """Processes a single complete JSON line from a BLE client."""
@@ -637,7 +640,7 @@ class BLEManager:
                 stale_auth_addrs = []
                 with self._registry_lock:
                     for other_addr, other_ctx in list(self.devices.items()):
-                        if other_addr != addr and other_ctx.device_id == ctx.device_id:
+                        if other_addr != ctx.address and other_ctx.device_id == ctx.device_id:
                             stale_auth_addrs.append(other_addr)
 
                 for old_addr in stale_auth_addrs:
