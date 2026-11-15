@@ -27,6 +27,7 @@ from backend.database.repositories import (
     SessionRepository,
     StudentRepository,
     SubjectRepository,
+    SyncedDeviceRepository,
 )
 from backend.database.schema import init_database
 from backend.services import (
@@ -70,6 +71,7 @@ class AttendanceApp:
         self.student_repo = StudentRepository(self.db_conn)
         self.session_repo = SessionRepository(self.db_conn)
         self.attendance_repo = AttendanceRepository(self.db_conn)
+        self.device_repo = SyncedDeviceRepository(self.db_conn)
 
         # 2. Event Bus
         self.event_bus = EventBus()
@@ -94,6 +96,7 @@ class AttendanceApp:
             attendance_repo=self.attendance_repo,
             event_bus=self.event_bus,
             subject_repo=self.subject_repo,
+            device_repo=self.device_repo,
         )
 
         # 4. Transport & Dispatcher Layer

@@ -312,6 +312,14 @@ class StudentRepository(BaseRepository):
         cursor = self._execute(query, (serial,))
         return cursor.rowcount > 0
 
+    def purge_tombstones_before(self, cutoff_timestamp: int) -> int:
+        """Permanently purges students and RFIDs marked pending_delete with updated_at <= cutoff_timestamp."""
+        q_rfids = "DELETE FROM RFIDs WHERE pending_delete = 1 AND updated_at <= ?"
+        c_rfids = self._execute(q_rfids, (cutoff_timestamp,))
+        q_students = "DELETE FROM Students WHERE pending_delete = 1 AND updated_at <= ?"
+        c_students = self._execute(q_students, (cutoff_timestamp,))
+        return c_rfids.rowcount + c_students.rowcount
+
     def truncate_students(self) -> int:
         """Completely purges all rows from the Students table without cascading."""
         cursor = self._execute_without_fk("DELETE FROM Students")

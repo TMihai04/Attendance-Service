@@ -85,6 +85,15 @@ CREATE TABLE IF NOT EXISTS Attendances (
 );
 """
 
+DDL_SYNCED_DEVICES = """
+CREATE TABLE IF NOT EXISTS SyncedDevices (
+    device_id TEXT PRIMARY KEY,
+    device_name TEXT,
+    last_sync_timestamp INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"""
+
 DDL_INDEXES = """
 -- Rooms Indexes (Case-insensitive)
 CREATE INDEX IF NOT EXISTS idx_rooms_name ON Rooms(room_name COLLATE NOCASE);
@@ -129,6 +138,7 @@ def init_database(conn: sqlite3.Connection) -> None:
         conn.execute(DDL_RFIDS)
         conn.execute(DDL_CLASS_SESSIONS)
         conn.execute(DDL_ATTENDANCES)
+        conn.execute(DDL_SYNCED_DEVICES)
         conn.executescript(DDL_INDEXES)
 
         # Backfill Rooms table from any existing classes
@@ -153,6 +163,7 @@ def reset_database(conn: sqlite3.Connection) -> None:
     """
     conn.execute("PRAGMA foreign_keys = OFF;")
     with conn:
+        conn.execute("DROP TABLE IF EXISTS SyncedDevices;")
         conn.execute("DROP TABLE IF EXISTS Attendances;")
         conn.execute("DROP TABLE IF EXISTS ClassSessions;")
         conn.execute("DROP TABLE IF EXISTS RFIDs;")
