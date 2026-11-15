@@ -28,6 +28,7 @@ from backend.core.config import (
     COMMS_CHAR_RX_UUID,
     COMMS_CHAR_TX_UUID,
     COMMS_UUID,
+    DEFAULT_BLE_DEV_CHAR_UUID,
     DEFAULT_BLE_DEV_SERVICE_UUID,
     DEFAULT_ROOM,
     LAPTOP_NAME,
@@ -39,23 +40,23 @@ from backend.transports.dispatcher import ActionDispatcher
 logger = logging.getLogger(__name__)
 
 
-def normalize_ble_uuid(raw_uuid: str) -> str:
-    """Validates and normalizes UUID string; falls back to development UUID if placeholder."""
+def normalize_ble_uuid(raw_uuid: str, default_fallback: str = DEFAULT_BLE_DEV_SERVICE_UUID) -> str:
+    """Validates and normalizes UUID string; falls back to default UUID if placeholder."""
     val = (raw_uuid or "").strip().lower()
     if not val or "<" in val or "uuid_here" in val:
         logger.info(
             f"[BLEManager] Placeholder UUID detected ('{raw_uuid}'). "
-            f"Using standard development BLE Service UUID: {DEFAULT_BLE_DEV_SERVICE_UUID}"
+            f"Using standard development BLE UUID: {default_fallback}"
         )
-        return DEFAULT_BLE_DEV_SERVICE_UUID
+        return default_fallback
     try:
         return str(uuid.UUID(val))
     except (ValueError, TypeError):
         logger.warning(
             f"[BLEManager] Invalid UUID format in config: '{raw_uuid}'. "
-            f"Falling back to default: {DEFAULT_BLE_DEV_SERVICE_UUID}"
+            f"Falling back to default: {default_fallback}"
         )
-        return DEFAULT_BLE_DEV_SERVICE_UUID
+        return default_fallback
 
 
 @dataclass
@@ -93,9 +94,9 @@ class BLEManager:
     ):
         self.dispatcher = dispatcher
         self.event_bus = event_bus
-        self.service_uuid = normalize_ble_uuid(service_uuid or COMMS_UUID)
-        self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID)
-        self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID)
+        self.service_uuid = normalize_ble_uuid(service_uuid or COMMS_UUID, DEFAULT_BLE_DEV_SERVICE_UUID)
+        self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
+        self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.scan_interval = scan_interval
 
         # Silence third-party bleak scanner from flooding debug logs with raw radio packets
