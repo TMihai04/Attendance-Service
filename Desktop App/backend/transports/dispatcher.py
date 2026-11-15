@@ -49,6 +49,8 @@ class ActionDispatcher:
             "SEARCH_CLASSES": self._handle_search_classes,
             "SUGGEST_CLASSES": self._handle_suggest_classes,
             "GET_COMPACT_ROSTER": self._handle_get_compact_roster,
+            "AUTO_SYNC_ON": self._handle_auto_sync_on,
+            "AUTO_SYNC_OFF": self._handle_auto_sync_off,
         }
 
     def dispatch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -158,11 +160,23 @@ class ActionDispatcher:
             else:
                 response["active_session"] = None
 
-        elif device_type == "PHONE":
-            response["active_sessions"] = self.session_service.get_active_sessions()
-            response["selected_session_id"] = self.session_service.selected_session_id
-
         return response
+
+    def _handle_auto_sync_on(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Enables live event streaming to the mobile client."""
+        return {
+            "action": "AUTO_SYNC_ACK",
+            "auto_sync": True,
+            "status": "SUCCESS",
+        }
+
+    def _handle_auto_sync_off(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Disables live event streaming to the mobile client while maintaining link."""
+        return {
+            "action": "AUTO_SYNC_ACK",
+            "auto_sync": False,
+            "status": "SUCCESS",
+        }
 
     def _handle_start_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         class_id = payload.get("class_id")

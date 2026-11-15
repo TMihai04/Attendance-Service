@@ -296,6 +296,12 @@ class ClassRepository(BaseRepository):
         cursor = self._execute(query, (class_id,))
         return cursor.rowcount > 0
 
+    def purge_tombstones_before(self, cutoff_timestamp: int) -> int:
+        """Permanently purges classes marked pending_delete with updated_at <= cutoff_timestamp."""
+        query = "DELETE FROM Classes WHERE pending_delete = 1 AND updated_at <= ?"
+        cursor = self._execute(query, (cutoff_timestamp,))
+        return cursor.rowcount
+
     def delete_by_subject(self, subject_name: str, complete_wipe: bool = False, updated_at: Optional[int] = None) -> int:
         """Deletes or marks pending_delete all classes belonging to a subject."""
         clean = subject_name.strip()

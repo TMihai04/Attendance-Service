@@ -74,6 +74,7 @@ class BleDeviceContext:
     buffer: str = ""
     rx_char: Optional[str] = None
     tx_char: Optional[str] = None
+    auto_sync_enabled: bool = False
 
 
 class BLEManager:
@@ -670,6 +671,19 @@ class BLEManager:
                 logger.warning(f"[BLEManager] Handshake failed for {ctx.port_label}: status={response.get('status')}")
         else:
             # 2. Authenticated Normal Processing
+            try:
+                parsed_msg = json.loads(line)
+                if isinstance(parsed_msg, dict):
+                    act = str(parsed_msg.get("action", "")).strip().upper()
+                    if act == "AUTO_SYNC_ON":
+                        ctx.auto_sync_enabled = True
+                        logger.info(f"[BLEManager] AUTO_SYNC enabled for {ctx.port_label}")
+                    elif act == "AUTO_SYNC_OFF":
+                        ctx.auto_sync_enabled = False
+                        logger.info(f"[BLEManager] AUTO_SYNC disabled for {ctx.port_label}")
+            except Exception:
+                pass
+
             response_str = self.dispatcher.dispatch_raw(line)
             if response_str:
                 self._write_raw(ctx, response_str)
@@ -860,6 +874,8 @@ class BLEManager:
         with self._registry_lock:
             for ctx in self.devices.values():
                 if ctx.is_authenticated and ctx.device_type == target_type:
+                    if target_type == "PHONE" and not getattr(ctx, "auto_sync_enabled", False):
+                        continue
                     self._write_raw(ctx, msg)
                     sent = True
         return sent

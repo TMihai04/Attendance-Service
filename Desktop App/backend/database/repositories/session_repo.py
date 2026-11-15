@@ -194,6 +194,12 @@ class SessionRepository(BaseRepository):
         cursor = self._execute(query, (session_id,))
         return cursor.rowcount > 0
 
+    def purge_tombstones_before(self, cutoff_timestamp: int) -> int:
+        """Permanently purges class sessions marked pending_delete with updated_at <= cutoff_timestamp."""
+        query = "DELETE FROM ClassSessions WHERE pending_delete = 1 AND updated_at <= ?"
+        cursor = self._execute(query, (cutoff_timestamp,))
+        return cursor.rowcount
+
     def truncate_sessions(self) -> int:
         """Completely purges all rows from the ClassSessions table without cascading."""
         cursor = self._execute_without_fk("DELETE FROM ClassSessions")

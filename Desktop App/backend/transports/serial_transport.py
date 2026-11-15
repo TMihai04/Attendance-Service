@@ -126,6 +126,7 @@ class SerialWorker(threading.Thread):
         self.assigned_session_id: Optional[str] = None
         self.assigned_session_title: Optional[str] = None
         self.assigned_session_end: Optional[int] = None
+        self.auto_sync_enabled: bool = False
 
     def run(self) -> None:
         """Main serial loop reading lines and dispatching actions."""
@@ -214,6 +215,16 @@ class SerialWorker(threading.Thread):
 
                 else:
                     # 2. Authenticated Normal Processing
+                    try:
+                        p_msg = json.loads(line_str)
+                        if isinstance(p_msg, dict):
+                            act = str(p_msg.get("action", "")).strip().upper()
+                            if act == "AUTO_SYNC_ON":
+                                self.auto_sync_enabled = True
+                            elif act == "AUTO_SYNC_OFF":
+                                self.auto_sync_enabled = False
+                    except Exception:
+                        pass
                     response_str = self.dispatcher.dispatch_raw(line_str)
                     self.send_line(response_str)
 
@@ -528,6 +539,8 @@ class SerialManager:
         with self._registry_lock:
             for worker in self.workers.values():
                 if worker.is_authenticated and worker.device_type == target_type:
+                    if target_type == "PHONE" and not getattr(worker, "auto_sync_enabled", False):
+                        continue
                     if worker.send_line(line):
                         sent = True
         return sent
