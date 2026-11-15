@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
-from backend.core.config import DEFAULT_DB_PATH
+from backend.core.config import DEFAULT_DB_PATH, ENABLE_SERIAL
 from backend.core.events import (
     AttendanceDeletedEvent,
     ClassCreatedEvent,
@@ -50,13 +50,13 @@ class AttendanceApp:
     def __init__(
         self,
         db_path: Optional[str] = None,
-        enable_serial: bool = True,
+        enable_serial: Optional[bool] = None,
         enable_ble: bool = True,
         baudrate: int = 115200,
         scan_interval: float = 2.0,
     ):
         self.db_path = db_path or DEFAULT_DB_PATH
-        self.enable_serial = enable_serial
+        self.enable_serial = ENABLE_SERIAL if enable_serial is None else enable_serial
         self.enable_ble = enable_ble
         self.baudrate = baudrate
         self.scan_interval = scan_interval
@@ -601,7 +601,21 @@ def run_app_standalone():
         level=logging.INFO,
         format="[%(asctime)s] [%(levelname)s] [%(threadName)s] %(message)s",
     )
-    app = AttendanceApp()
+    is_serial_cli = "--serial" in sys.argv
+    is_no_serial_cli = "--no-serial" in sys.argv
+    if is_no_serial_cli:
+        enable_serial = False
+    elif is_serial_cli:
+        enable_serial = True
+    else:
+        enable_serial = ENABLE_SERIAL
+
+    if enable_serial:
+        logging.info("[Hardware] USB/Serial port scanner is ENABLED.")
+    else:
+        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial or set ENABLE_SERIAL=true to enable.")
+
+    app = AttendanceApp(enable_serial=enable_serial)
     app.start()
 
     def signal_handler(sig, frame):

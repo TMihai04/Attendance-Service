@@ -28,6 +28,7 @@ from backend.core.config import (
     COMMS_CHAR_RX_UUID,
     COMMS_CHAR_TX_UUID,
     COMMS_UUID,
+    DEFAULT_BLE_DEV_CHAR_UUID,
     DEFAULT_BLE_DEV_SERVICE_UUID,
     DEFAULT_ROOM,
     LAPTOP_NAME,
@@ -39,23 +40,23 @@ from backend.transports.dispatcher import ActionDispatcher
 logger = logging.getLogger(__name__)
 
 
-def normalize_ble_uuid(raw_uuid: str) -> str:
-    """Validates and normalizes UUID string; falls back to development UUID if placeholder."""
+def normalize_ble_uuid(raw_uuid: str, default_fallback: str = DEFAULT_BLE_DEV_SERVICE_UUID) -> str:
+    """Validates and normalizes UUID string; falls back to default UUID if placeholder."""
     val = (raw_uuid or "").strip().lower()
     if not val or "<" in val or "uuid_here" in val:
         logger.info(
             f"[BLEManager] Placeholder UUID detected ('{raw_uuid}'). "
-            f"Using standard development BLE Service UUID: {DEFAULT_BLE_DEV_SERVICE_UUID}"
+            f"Using standard development BLE UUID: {default_fallback}"
         )
-        return DEFAULT_BLE_DEV_SERVICE_UUID
+        return default_fallback
     try:
         return str(uuid.UUID(val))
     except (ValueError, TypeError):
         logger.warning(
             f"[BLEManager] Invalid UUID format in config: '{raw_uuid}'. "
-            f"Falling back to default: {DEFAULT_BLE_DEV_SERVICE_UUID}"
+            f"Falling back to default: {default_fallback}"
         )
-        return DEFAULT_BLE_DEV_SERVICE_UUID
+        return default_fallback
 
 
 @dataclass
@@ -93,9 +94,9 @@ class BLEManager:
     ):
         self.dispatcher = dispatcher
         self.event_bus = event_bus
-        self.service_uuid = normalize_ble_uuid(service_uuid or COMMS_UUID)
-        self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID)
-        self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID)
+        self.service_uuid = normalize_ble_uuid(service_uuid or COMMS_UUID, DEFAULT_BLE_DEV_SERVICE_UUID)
+        self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
+        self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.scan_interval = scan_interval
 
         # Silence third-party bleak scanner from flooding debug logs with raw radio packets
@@ -103,6 +104,7 @@ class BLEManager:
 
         self.devices: Dict[str, BleDeviceContext] = {}
         self._connecting: set = set()
+        self._active_connect_tasks: Dict[str, asyncio.Task] = {}
         self.disconnected_cooldown: Dict[str, float] = {}
         self.discovered_esps: Dict[str, Dict[str, Any]] = {}
         self._logged_discovered_esps: set = set()
@@ -148,6 +150,10 @@ class BLEManager:
             self._thread.join(timeout=1.5)
 
         with self._registry_lock:
+            for task in list(self._active_connect_tasks.values()):
+                if not task.done():
+                    task.cancel()
+            self._active_connect_tasks.clear()
             self.devices.clear()
         logger.info("BLEManager stopped cleanly.")
 
@@ -355,6 +361,14 @@ class BLEManager:
         name = getattr(ble_device, "name", None) or addr
         port_label = f"BLE:{name}"
 
+        with self._registry_lock:
+            if addr not in self._connecting and addr not in self.pending_esp_connections:
+                logger.info(f"[BLEManager] Connection to {port_label} ({addr}) was cancelled before starting.")
+                return
+            curr_task = asyncio.current_task()
+            if curr_task:
+                self._active_connect_tasks[addr] = curr_task
+
         # Resolve WinRT address type when available to prevent 'Device not found' on Windows
         winrt_kwargs = {}
         if hasattr(ble_device, "details"):
@@ -484,9 +498,20 @@ class BLEManager:
             while not self.stop_event.is_set() and client.is_connected:
                 await asyncio.sleep(0.5)
 
+        except asyncio.CancelledError:
+            logger.info(f"[BLEManager] Connection attempt to {port_label} was cancelled by user.")
+            if client and client.is_connected:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            raise
         except Exception as conn_err:
             logger.debug(f"[BLEManager] Disconnect / error on {port_label}: {conn_err}")
         finally:
+            with self._registry_lock:
+                self._active_connect_tasks.pop(addr, None)
+                self._connecting.discard(addr)
             self._cleanup_device(addr)
 
     def _on_notification_received(self, addr: str, data: bytearray) -> None:
@@ -585,6 +610,7 @@ class BLEManager:
         """Cleans up disconnected BLE client and emits disconnection event."""
         with self._registry_lock:
             self._connecting.discard(addr)
+            self._active_connect_tasks.pop(addr, None)
             ctx = self.devices.pop(addr, None)
 
         if ctx and ctx.is_authenticated:
@@ -621,17 +647,48 @@ class BLEManager:
                 pass
 
     def disconnect_device(self, port: str) -> bool:
-        """Explicitly disconnects a BLE client by port label, address, or device_id."""
+        """Explicitly disconnects or interrupts connection to a BLE client by port label, address, or device_id."""
         target_addr = None
+        cleaned_port = (port or "").strip()
+        if cleaned_port.upper().startswith("BLE:"):
+            cleaned_port = cleaned_port[4:].strip()
+
         with self._registry_lock:
+            # 1. Match against active connected devices
             for addr, ctx in self.devices.items():
-                if ctx.port_label == port or addr == port or ctx.device_id == port:
+                if ctx.port_label == port or addr == port or ctx.device_id == port or addr == cleaned_port or ctx.port_label == f"BLE:{cleaned_port}":
                     target_addr = addr
                     break
+
+            # 2. Match against in-flight connecting, pending, or discovered devices
+            if not target_addr:
+                candidates = list(self._connecting) + list(self.pending_esp_connections) + list(self.discovered_esps.keys())
+                for addr in candidates:
+                    if (
+                        addr.upper() == port.upper()
+                        or addr.upper() == cleaned_port.upper()
+                        or (addr in self.discovered_esps and str(self.discovered_esps[addr].get("name", "")).upper() == cleaned_port.upper())
+                    ):
+                        target_addr = addr
+                        break
+
+            if target_addr:
+                self.disconnected_cooldown[target_addr] = time.time()
+                self.pending_esp_connections.discard(target_addr)
+                self.pending_esp_connections.discard(cleaned_port)
+                self.pending_esp_connections.discard(port)
+                self._logged_discovered_esps.discard(target_addr)
+                self._connecting.discard(target_addr)
+
+                # Cancel in-flight connection task if running
+                active_task = self._active_connect_tasks.pop(target_addr, None)
+                if active_task and not active_task.done():
+                    if self._loop and self._loop.is_running():
+                        self._loop.call_soon_threadsafe(active_task.cancel)
+                    else:
+                        active_task.cancel()
+
         if target_addr:
-            self.disconnected_cooldown[target_addr] = time.time()
-            self.pending_esp_connections.discard(target_addr)
-            self._logged_discovered_esps.discard(target_addr)
             self._cleanup_device(target_addr)
             return True
         return False

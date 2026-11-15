@@ -25,6 +25,9 @@ if ENV_FILE.is_file():
 DEFAULT_DB_PATH = os.getenv("RFID_DB_PATH", str(BASE_DIR / "attendance.db"))
 
 # Bluetooth / Serial Port Configuration
+# Serial / USB COM port scanning is disabled by default to ignore USB connections and focus on BLE.
+# Can be enabled via ENABLE_SERIAL=true in .env or passing --serial CLI argument.
+ENABLE_SERIAL = os.getenv("ENABLE_SERIAL", "false").lower() in ("true", "1", "yes")
 ESP32_COM_PORT = os.getenv("ESP32_COM_PORT", "COM4")
 PHONE_COM_PORT = os.getenv("PHONE_COM_PORT", "COM5")
 BAUD_RATE = int(os.getenv("BAUD_RATE", "115200"))
@@ -33,9 +36,10 @@ AUTO_RECONNECT_INTERVAL = float(os.getenv("AUTO_RECONNECT_INTERVAL", "3.0"))
 
 # Bluetooth Low Energy (BLE) Configuration
 DEFAULT_BLE_DEV_SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb"
+DEFAULT_BLE_DEV_CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
 COMMS_UUID = os.getenv("COMMS_UUID", DEFAULT_BLE_DEV_SERVICE_UUID)
-COMMS_CHAR_RX_UUID = os.getenv("COMMS_CHAR_RX_UUID", DEFAULT_BLE_DEV_SERVICE_UUID)
-COMMS_CHAR_TX_UUID = os.getenv("COMMS_CHAR_TX_UUID", DEFAULT_BLE_DEV_SERVICE_UUID)
+COMMS_CHAR_RX_UUID = os.getenv("COMMS_CHAR_RX_UUID", DEFAULT_BLE_DEV_CHAR_UUID)
+COMMS_CHAR_TX_UUID = os.getenv("COMMS_CHAR_TX_UUID", DEFAULT_BLE_DEV_CHAR_UUID)
 
 # Business Logic Defaults
 DEFAULT_GRACE_PERIOD_MINUTES = int(os.getenv("DEFAULT_GRACE_PERIOD_MINUTES", "15"))

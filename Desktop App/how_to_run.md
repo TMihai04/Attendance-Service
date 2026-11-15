@@ -53,17 +53,17 @@ If it does not already exist, create a `.env` file in the project root:
 # Leave as <COMMS_UUID_HERE> or blank to use the standard development UUID
 COMMS_UUID=<COMMS_UUID_HERE>
 
-# Optional Custom Characteristics (Defaults to standard transparent UART)
-# COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-# COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-
-# Physical USB Serial COM Ports (Used if connecting via USB cables)
-ESP32_COM_PORT=COM4
-PHONE_COM_PORT=COM5
-BAUD_RATE=115200
+COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
+COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
 
 # Pre-Shared Authentication Token (Must match ESP32 & Phone firmware)
 DEVICE_AUTH_TOKEN=er_secure_token_2026
+
+# Physical Serial / USB Connections (Defaults to false to ignore USB connections; set true or pass --serial to enable)
+ENABLE_SERIAL=false
+
+LAPTOP_NAME=Laptop-Name
+DEFAULT_ROOM=Room
 
 # SQLite Database Location (Defaults to attendance.db in project root)
 # RFID_DB_PATH=attendance.db
@@ -79,12 +79,27 @@ Launches the full PySide6 desktop user interface with minimal console logging:
 uv run main.py
 ```
 - Opens the interactive dark-themed dashboard.
-- Automatically discovers USB-connected ESP32s and scans for nearby BLE devices in the background.
+- USB serial connections (COM ports) are **ignored by default**, preventing plugged-in ESP32 devices (used for charging or flashing) from being seized or probed over serial.
+- Scans for nearby BLE devices and authenticated phones over Bluetooth Low Energy in the background.
 - Closing the GUI window exits instantly without lingering background processes.
 
 ---
 
-### 4.2 Live Debug Mode (`--debug`)
+### 4.2 USB / Serial Connections (`--serial` / `--no-serial`)
+By default, the desktop app runs in wireless BLE-only mode and ignores USB COM ports.
+- To enable automatic USB serial discovery and COM port communication:
+  ```powershell
+  uv run main.py --serial
+  ```
+  *(or set `ENABLE_SERIAL=true` in `.env`)*
+- To explicitly force-disable USB serial:
+  ```powershell
+  uv run main.py --no-serial
+  ```
+
+---
+
+### 4.3 Live Debug Mode (`--debug`)
 Launches the application with unbuffered live console logging enabled:
 ```powershell
 uv run main.py --debug
@@ -101,7 +116,7 @@ uv run main.py --debug
 
 ---
 
-### 4.3 Headless Server Mode (`--headless`)
+### 4.4 Headless Server Mode (`--headless`)
 Runs the backend orchestrator and communications engine without displaying the graphical desktop UI:
 ```powershell
 uv run main.py --headless
