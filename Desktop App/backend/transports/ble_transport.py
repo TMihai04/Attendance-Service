@@ -75,6 +75,8 @@ class BleDeviceContext:
     rx_char: Optional[str] = None
     tx_char: Optional[str] = None
     auto_sync_enabled: bool = False
+    write_response: bool = True
+    consecutive_write_failures: int = 0
 
 
 class BLEManager:
@@ -92,6 +94,7 @@ class BLEManager:
         char_rx_uuid: Optional[str] = None,
         char_tx_uuid: Optional[str] = None,
         scan_interval: float = 3.0,
+        write_response: bool = True,
     ):
         self.dispatcher = dispatcher
         self.event_bus = event_bus
@@ -99,6 +102,7 @@ class BLEManager:
         self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.scan_interval = scan_interval
+        self.write_response = write_response
 
         # Silence third-party bleak scanner from flooding debug logs with raw radio packets
         logging.getLogger("bleak").setLevel(logging.INFO)
@@ -113,6 +117,7 @@ class BLEManager:
         self.current_room: str = DEFAULT_ROOM
         self._registry_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self._loop_ready = threading.Event()
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -123,6 +128,7 @@ class BLEManager:
         if self._is_running:
             return
         self.stop_event.clear()
+        self._loop_ready.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_event_loop,
@@ -130,6 +136,7 @@ class BLEManager:
             daemon=True,
         )
         self._thread.start()
+        self._loop_ready.wait(timeout=2.0)
         logger.info(f"BLEManager started with Service UUID: {self.service_uuid}")
 
     def stop(self) -> None:
@@ -162,6 +169,7 @@ class BLEManager:
         """Background thread target maintaining the asyncio event loop."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        self._loop_ready.set()
         try:
             self._loop.run_until_complete(self._main_async_supervisor())
         except (Exception, asyncio.CancelledError) as e:
@@ -466,6 +474,7 @@ class BLEManager:
             port_label=port_label,
             rx_char=self.char_rx_uuid,
             tx_char=self.char_tx_uuid,
+            write_response=self.write_response,
         )
 
         with self._registry_lock:
@@ -716,9 +725,24 @@ class BLEManager:
 
         async def _do_write():
             try:
-                await ctx.client.write_gatt_char(ctx.rx_char, payload, response=True)
+                await ctx.client.write_gatt_char(ctx.rx_char, payload, response=ctx.write_response)
+                ctx.consecutive_write_failures = 0
             except Exception as e:
-                logger.debug(f"[BLEManager] Write error on {ctx.port_label}: {e}")
+                ctx.consecutive_write_failures += 1
+                logger.warning(
+                    f"[BLEManager] Write error on {ctx.port_label} "
+                    f"({ctx.consecutive_write_failures}/3): {e}"
+                )
+                if ctx.consecutive_write_failures >= 3:
+                    logger.error(
+                        f"[BLEManager] Persistent write failures on {ctx.port_label} (threshold 3 reached). "
+                        "Terminating broken connection to free peripheral slot."
+                    )
+                    try:
+                        await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                    except Exception:
+                        pass
+                    self._cleanup_device(ctx.address)
 
         asyncio.run_coroutine_threadsafe(_do_write(), self._loop)
 
