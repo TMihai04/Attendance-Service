@@ -28,6 +28,7 @@ from backend.core.config import (
     COMMS_CHAR_RX_UUID,
     COMMS_CHAR_TX_UUID,
     COMMS_UUID,
+    DEFAULT_BLE_DEV_CHAR_UUID,
     DEFAULT_BLE_DEV_SERVICE_UUID,
     DEFAULT_ROOM,
     LAPTOP_NAME,
@@ -39,23 +40,23 @@ from backend.transports.dispatcher import ActionDispatcher
 logger = logging.getLogger(__name__)
 
 
-def normalize_ble_uuid(raw_uuid: str) -> str:
-    """Validates and normalizes UUID string; falls back to development UUID if placeholder."""
+def normalize_ble_uuid(raw_uuid: str, default_fallback: str = DEFAULT_BLE_DEV_SERVICE_UUID) -> str:
+    """Validates and normalizes UUID string; falls back to default UUID if placeholder."""
     val = (raw_uuid or "").strip().lower()
     if not val or "<" in val or "uuid_here" in val:
         logger.info(
             f"[BLEManager] Placeholder UUID detected ('{raw_uuid}'). "
-            f"Using standard development BLE Service UUID: {DEFAULT_BLE_DEV_SERVICE_UUID}"
+            f"Using standard development BLE UUID: {default_fallback}"
         )
-        return DEFAULT_BLE_DEV_SERVICE_UUID
+        return default_fallback
     try:
         return str(uuid.UUID(val))
     except (ValueError, TypeError):
         logger.warning(
             f"[BLEManager] Invalid UUID format in config: '{raw_uuid}'. "
-            f"Falling back to default: {DEFAULT_BLE_DEV_SERVICE_UUID}"
+            f"Falling back to default: {default_fallback}"
         )
-        return DEFAULT_BLE_DEV_SERVICE_UUID
+        return default_fallback
 
 
 @dataclass
@@ -73,6 +74,7 @@ class BleDeviceContext:
     buffer: str = ""
     rx_char: Optional[str] = None
     tx_char: Optional[str] = None
+    auto_sync_enabled: bool = False
 
 
 class BLEManager:
@@ -93,9 +95,9 @@ class BLEManager:
     ):
         self.dispatcher = dispatcher
         self.event_bus = event_bus
-        self.service_uuid = normalize_ble_uuid(service_uuid or COMMS_UUID)
-        self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID)
-        self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID)
+        self.service_uuid = normalize_ble_uuid(service_uuid or COMMS_UUID, DEFAULT_BLE_DEV_SERVICE_UUID)
+        self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
+        self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.scan_interval = scan_interval
 
         # Silence third-party bleak scanner from flooding debug logs with raw radio packets
@@ -306,6 +308,23 @@ class BLEManager:
                 if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 5.0:
                     continue
 
+                # If an active, authenticated connection already exists for this device name, skip duplicate connect
+                is_already_auth = False
+                if name and name != addr:
+                    with self._registry_lock:
+                        for existing_ctx in self.devices.values():
+                            existing_name = getattr(existing_ctx, "port_label", "").replace("BLE:", "").strip()
+                            if (
+                                existing_name.lower() == name.lower()
+                                and existing_ctx.is_authenticated
+                                and existing_ctx.client
+                                and getattr(existing_ctx.client, "is_connected", False)
+                            ):
+                                is_already_auth = True
+                                break
+                if is_already_auth:
+                    continue
+
                 with self._registry_lock:
                     self._connecting.add(addr)
                 logger.info(f"[BLEManager] Discovered matching Phone: '{name or addr}' ({addr})")
@@ -354,11 +373,63 @@ class BLEManager:
             )
         )
 
+    async def _deduplicate_device_by_name(self, name: str, new_addr: str) -> None:
+        """
+        Disconnects and prunes stale unauthenticated connections or in-flight tasks
+        sharing the same device name to prevent BLE peripheral slot exhaustion on RPA rotation.
+        """
+        if not name or name.strip().lower() == new_addr.strip().lower():
+            return
+
+        target_name = name.strip().lower()
+        stale_addrs = []
+
+        with self._registry_lock:
+            for addr, ctx in list(self.devices.items()):
+                if addr.strip().lower() == new_addr.strip().lower():
+                    continue
+                dev_name = getattr(ctx, "port_label", "").replace("BLE:", "").strip().lower()
+                if dev_name == target_name and not ctx.is_authenticated:
+                    stale_addrs.append(addr)
+
+            for c_addr in list(self._connecting):
+                if c_addr.strip().lower() == new_addr.strip().lower():
+                    continue
+                disc_info = self.discovered_esps.get(c_addr, {})
+                c_name = str(disc_info.get("name", "")).strip().lower()
+                if c_name == target_name and c_addr not in stale_addrs:
+                    stale_addrs.append(c_addr)
+
+        for stale_addr in stale_addrs:
+            logger.info(
+                f"[BLEManager] Deduplicating device '{name}': terminating stale unauthenticated connection "
+                f"on {stale_addr} to make room for new address {new_addr}"
+            )
+            with self._registry_lock:
+                task = self._active_connect_tasks.pop(stale_addr, None)
+                self._connecting.discard(stale_addr)
+                ctx = self.devices.get(stale_addr)
+
+            if task and not task.done():
+                task.cancel()
+
+            if ctx and ctx.client:
+                try:
+                    if getattr(ctx.client, "is_connected", False):
+                        await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                except Exception as disc_err:
+                    logger.debug(f"[BLEManager] Disconnect error during deduplication of {stale_addr}: {disc_err}")
+
+            self._cleanup_device(stale_addr)
+
     async def _connect_and_manage_device(self, ble_device: Any) -> None:
         """Connects to a single BLE device, subscribes to notifications, and manages communication."""
         addr = getattr(ble_device, "address", str(ble_device))
         name = getattr(ble_device, "name", None) or addr
         port_label = f"BLE:{name}"
+
+        # Deduplicate existing unauthenticated connections for the same device name
+        await self._deduplicate_device_by_name(name, addr)
 
         with self._registry_lock:
             if addr not in self._connecting and addr not in self.pending_esp_connections:
@@ -532,7 +603,10 @@ class BLEManager:
             line = line.strip()
             if not line:
                 continue
-            self._process_inbound_line(ctx, line)
+            try:
+                self._process_inbound_line(ctx, line)
+            except Exception as e:
+                logger.exception(f"[BLEManager] Error processing inbound line from {ctx.port_label}: {e}")
 
         # Also support standalone complete JSON payloads sent without a trailing newline (e.g. BLE GATT packets / nRF Connect)
         stripped = ctx.buffer.strip()
@@ -541,8 +615,8 @@ class BLEManager:
                 json.loads(stripped)
                 ctx.buffer = ""
                 self._process_inbound_line(ctx, stripped)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.exception(f"[BLEManager] Error processing standalone inbound JSON from {ctx.port_label}: {e}")
 
     def _process_inbound_line(self, ctx: BleDeviceContext, line: str) -> None:
         """Processes a single complete JSON line from a BLE client."""
@@ -561,6 +635,19 @@ class BLEManager:
                 ctx.is_authenticated = True
                 ctx.device_type = str(response.get("device_type", "")).strip().upper()
                 ctx.device_id = str(parsed.get("device_id", ctx.port_label))
+
+                # Deduplicate by device_id: if an older connection exists with the same device_id, clean it up
+                stale_auth_addrs = []
+                with self._registry_lock:
+                    for other_addr, other_ctx in list(self.devices.items()):
+                        if other_addr != ctx.address and other_ctx.device_id == ctx.device_id:
+                            stale_auth_addrs.append(other_addr)
+
+                for old_addr in stale_auth_addrs:
+                    logger.info(
+                        f"[BLEManager] Superseding previous connection for device_id '{ctx.device_id}' ({old_addr})"
+                    )
+                    self._cleanup_device(old_addr)
 
                 active_sess = response.get("active_session")
                 if isinstance(active_sess, dict):
@@ -587,6 +674,19 @@ class BLEManager:
                 logger.warning(f"[BLEManager] Handshake failed for {ctx.port_label}: status={response.get('status')}")
         else:
             # 2. Authenticated Normal Processing
+            try:
+                parsed_msg = json.loads(line)
+                if isinstance(parsed_msg, dict):
+                    act = str(parsed_msg.get("action", "")).strip().upper()
+                    if act == "AUTO_SYNC_ON":
+                        ctx.auto_sync_enabled = True
+                        logger.info(f"[BLEManager] AUTO_SYNC enabled for {ctx.port_label}")
+                    elif act == "AUTO_SYNC_OFF":
+                        ctx.auto_sync_enabled = False
+                        logger.info(f"[BLEManager] AUTO_SYNC disabled for {ctx.port_label}")
+            except Exception:
+                pass
+
             response_str = self.dispatcher.dispatch_raw(line)
             if response_str:
                 self._write_raw(ctx, response_str)
@@ -777,6 +877,8 @@ class BLEManager:
         with self._registry_lock:
             for ctx in self.devices.values():
                 if ctx.is_authenticated and ctx.device_type == target_type:
+                    if target_type == "PHONE" and not getattr(ctx, "auto_sync_enabled", False):
+                        continue
                     self._write_raw(ctx, msg)
                     sent = True
         return sent

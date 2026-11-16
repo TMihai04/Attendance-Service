@@ -12,6 +12,7 @@ from backend.database.repositories import (
     SessionRepository,
     StudentRepository,
     SubjectRepository,
+    SyncedDeviceRepository,
 )
 from backend.services.attendance_service import AttendanceService
 from backend.services.session_service import SessionService
@@ -44,6 +45,7 @@ class SyncService:
         attendance_repo: AttendanceRepository,
         event_bus: EventBus,
         subject_repo: Optional[SubjectRepository] = None,
+        device_repo: Optional[SyncedDeviceRepository] = None,
     ):
         self.session_service = session_service
         self.attendance_service = attendance_service
@@ -53,6 +55,7 @@ class SyncService:
         self.attendance_repo = attendance_repo
         self.event_bus = event_bus
         self.subject_repo = subject_repo
+        self.device_repo = device_repo
 
     def process_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Processes Step 1 of the synchronization handshake."""
@@ -252,7 +255,26 @@ class SyncService:
             "rfids": self.student_repo.get_pending_deletion_rfids(),
         }
 
-        # 6. Calculate Student Attendance Metrics (Option A)
+        # 6. Multi-Device Tracking: Record device sync & check 30-day eviction
+        device_id = payload.get("device_id")
+        device_name = payload.get("device_name")
+        full_resync_required = False
+        active_cutoff = now - (30 * 86400)
+
+        if self.device_repo and device_id:
+            dev = self.device_repo.get_device(device_id)
+            if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
+                full_resync_required = True
+            elif last_sync > 0 and last_sync < active_cutoff:
+                full_resync_required = True
+
+            self.device_repo.upsert_device_sync(
+                device_id=device_id,
+                device_name=device_name,
+                last_sync_timestamp=now,
+            )
+
+        # 7. Calculate Student Attendance Metrics (Option A)
         attendance_metrics = self.attendance_repo.get_all_student_attendance_metrics()
 
         logger.debug(
@@ -278,53 +300,77 @@ class SyncService:
             },
             "tombstones_to_delete": tombstones_to_delete,
             "attendance_metrics": attendance_metrics,
+            "full_resync_required": full_resync_required,
         }
 
     def process_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
         Processes Step 2 of the synchronization handshake:
-        Permanently purges confirmed tombstones from the master SQLite DB.
+        Purges tombstones that have been safely acknowledged across all active devices.
+        Uses 30-day active window eviction to avoid blocking on abandoned devices.
         """
         confirmed = payload.get("deleted_confirmed", {})
+        device_id = payload.get("device_id")
+        now = get_current_epoch()
+
+        if self.device_repo and device_id:
+            self.device_repo.upsert_device_sync(device_id=device_id, last_sync_timestamp=now)
+
         purged_count = 0
 
-        if isinstance(confirmed, dict):
-            for item in confirmed.get("students", []):
-                if self.student_repo.hard_delete(item):
-                    purged_count += 1
-                elif self.student_repo.hard_delete_student(item):
-                    purged_count += 1
-            for rfid in confirmed.get("rfids", []):
-                if self.student_repo.hard_delete(rfid):
-                    purged_count += 1
-            for cid in confirmed.get("classes", []):
-                if self.class_repo.hard_delete(cid):
-                    purged_count += 1
-            for sname in confirmed.get("subjects", []):
-                if self.subject_repo and self.subject_repo.hard_delete(sname):
-                    purged_count += 1
-            for sid in confirmed.get("sessions", []):
-                if self.session_repo.hard_delete(sid):
-                    purged_count += 1
-            for aid in confirmed.get("attendances", []):
-                if self.attendance_repo.hard_delete(aid):
-                    purged_count += 1
-        elif isinstance(confirmed, list):
-            for item_id in confirmed:
-                if self.student_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.student_repo.hard_delete_student(item_id):
-                    purged_count += 1
-                elif self.class_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.subject_repo and self.subject_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.session_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.attendance_repo.hard_delete(item_id):
-                    purged_count += 1
+        # Multi-device tombstone garbage collection:
+        # Determine the earliest sync timestamp among devices active within the last 30 days.
+        min_sync = None
+        if self.device_repo:
+            min_sync = self.device_repo.get_active_min_sync_timestamp(active_window_seconds=30 * 86400)
 
-        now = get_current_epoch()
+        if min_sync is not None:
+            # Purge tombstones that are older than or equal to min_sync (safe across all active devices)
+            if self.subject_repo:
+                purged_count += self.subject_repo.purge_tombstones_before(min_sync)
+            purged_count += self.class_repo.purge_tombstones_before(min_sync)
+            purged_count += self.student_repo.purge_tombstones_before(min_sync)
+            purged_count += self.session_repo.purge_tombstones_before(min_sync)
+            purged_count += self.attendance_repo.purge_tombstones_before(min_sync)
+        else:
+            # Fallback to immediate purge of confirmed items if device tracking is not active
+            if isinstance(confirmed, dict):
+                for item in confirmed.get("students", []):
+                    if self.student_repo.hard_delete(item):
+                        purged_count += 1
+                    elif self.student_repo.hard_delete_student(item):
+                        purged_count += 1
+                for rfid in confirmed.get("rfids", []):
+                    if self.student_repo.hard_delete(rfid):
+                        purged_count += 1
+                for cid in confirmed.get("classes", []):
+                    if self.class_repo.hard_delete(cid):
+                        purged_count += 1
+                for sname in confirmed.get("subjects", []):
+                    if self.subject_repo and self.subject_repo.hard_delete(sname):
+                        purged_count += 1
+                for sid in confirmed.get("sessions", []):
+                    if self.session_repo.hard_delete(sid):
+                        purged_count += 1
+                for aid in confirmed.get("attendances", []):
+                    if self.attendance_repo.hard_delete(aid):
+                        purged_count += 1
+            elif isinstance(confirmed, list):
+                for item_id in confirmed:
+                    if self.student_repo.hard_delete(item_id):
+                        purged_count += 1
+                    elif self.student_repo.hard_delete_student(item_id):
+                        purged_count += 1
+                    elif self.class_repo.hard_delete(item_id):
+                        purged_count += 1
+                    elif self.subject_repo and self.subject_repo.hard_delete(item_id):
+                        purged_count += 1
+                    elif self.session_repo.hard_delete(item_id):
+                        purged_count += 1
+                    elif self.attendance_repo.hard_delete(item_id):
+                        purged_count += 1
+
+        logger.debug("[SyncService] Phase 2 DELETE_ACK completed: %d tombstones purged (min_sync=%s)", purged_count, min_sync)
         logger.debug("[SyncService] Phase 2 DELETE_ACK completed: %d tombstones purged", purged_count)
         self.event_bus.publish(
             SyncCompletedEvent(

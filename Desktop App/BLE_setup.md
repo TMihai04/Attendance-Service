@@ -632,8 +632,16 @@ class AttendanceBleServer(
             "CONN_ACK" -> {
                 val status = json.optString("status")
                 if (status == "AUTHENTICATED") {
-                    Log.i(TAG, "Authenticated successfully with Laptop!")
+                    Log.i(TAG, "Authenticated successfully with Laptop (minimal auth: 0 session data leaked)!")
+                    // Option A: Enable real-time live event broadcasts from laptop
+                    // sendAutoSyncOn()
+                    // Option B: Trigger 2-phase offline database synchronization
+                    // sendSyncPush(...)
                 }
+            }
+            "AUTO_SYNC_ACK" -> {
+                val autoSync = json.optBoolean("auto_sync", false)
+                Log.i(TAG, "Laptop AUTO_SYNC status updated: $autoSync")
             }
         }
     }
@@ -687,9 +695,24 @@ class AttendanceBleServer(
         sendJson(handshake)
     }
 
+    fun sendAutoSyncOn() {
+        val obj = JSONObject().apply {
+            put("action", "AUTO_SYNC_ON")
+        }
+        sendJson(obj)
+    }
+
+    fun sendAutoSyncOff() {
+        val obj = JSONObject().apply {
+            put("action", "AUTO_SYNC_OFF")
+        }
+        sendJson(obj)
+    }
+
     fun sendSyncPush(lastSyncTimestamp: Long, offlineSessions: List<JSONObject>, offlineAttendances: List<JSONObject>) {
         val pushObj = JSONObject().apply {
             put("action", "SYNC_PUSH")
+            put("device_id", DEVICE_NAME)
             put("last_sync_timestamp", lastSyncTimestamp)
             put("sessions", offlineSessions)
             put("attendances", offlineAttendances)
@@ -700,6 +723,7 @@ class AttendanceBleServer(
     fun sendDeleteAck(confirmedIds: List<String>) {
         val ackObj = JSONObject().apply {
             put("action", "DELETE_ACK")
+            put("device_id", DEVICE_NAME)
             put("deleted_confirmed", confirmedIds)
         }
         sendJson(ackObj)
@@ -727,13 +751,35 @@ sequenceDiagram
     BLE->>Dev: Write to RX: {"action": "LAPTOP_ANNOUNCE", "laptop_name": "Prof-Laptop", "room": "PR301"}\n
 
     Note over Dev: Phone prompts teacher: Accept / Decline<br/>(ESP32 updates status to 0x01 BUSY)
-    Dev->>BLE: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "ESP32", "device_id": "ESP32-01"}\n
+    Dev->>BLE: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE", "device_id": "Pixel-8"}\n
     
     BLE->>Disp: dispatch(CONN_REQ)
-    Disp->>App: Validate HMAC token & provision initial state
-    App-->>Disp: Authenticated (provisions active_session + roster for ESP32, active_sessions for Phone)
+    Disp->>App: Validate HMAC token
+    App-->>Disp: Authenticated (provisions active_session + roster for ESP32; minimal auth for Phone)
     Disp-->>BLE: CONN_ACK payload
-    BLE->>Dev: Write to RX: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": {...}}\n
+    BLE->>Dev: Write to RX: {"action": "CONN_ACK", "status": "AUTHENTICATED", "device_type": "PHONE"}\n
+
+    opt Optional Real-Time Broadcast Subscription (Phone)
+        Dev->>BLE: Write to TX: {"action": "AUTO_SYNC_ON"}\n
+        BLE->>Disp: dispatch(AUTO_SYNC_ON)
+        Disp-->>BLE: {"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": true}
+        BLE->>Dev: Write to RX: {"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": true}\n
+    end
+
+    Note over Dev,App: 2-Phase Synchronization (Phone) / Live Scans (ESP32)
+    Dev->>BLE: Write to TX: {"action": "SYNC_PUSH", "device_id": "Pixel-8", ...}\n
+    BLE->>Disp: dispatch(SYNC_PUSH)
+    Disp->>App: SyncService.process_sync_push() (Updates SyncedDevices)
+    App-->>Disp: SYNC_REPLY payload (Server deltas + tombstones)
+    Disp-->>BLE: SYNC_REPLY payload
+    BLE->>Dev: Write to RX: {"action": "SYNC_REPLY", ...}\n
+
+    Dev->>BLE: Write to TX: {"action": "DELETE_ACK", "device_id": "Pixel-8", ...}\n
+    BLE->>Disp: dispatch(DELETE_ACK)
+    Disp->>App: SyncService.process_delete_ack() (Purges tombstones older than active min_sync, 30d TTL)
+    App-->>Disp: {"status": "SUCCESS", "purged_count": N}
+    Disp-->>BLE: DELETE_ACK confirmation
+    BLE->>Dev: Write to RX: {"status": "SUCCESS", "purged_count": N}\n
 
     Note over Dev,App: Normal Operation: Scans & Sync
     Dev->>BLE: Write to TX: {"action": "SCAN", "rfid": "CARD-001", "source": "ESP32"}\n

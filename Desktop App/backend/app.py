@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
-from backend.core.config import DEFAULT_DB_PATH
+from backend.core.config import DEFAULT_DB_PATH, ENABLE_SERIAL
 from backend.core.events import (
     AttendanceDeletedEvent,
     ClassCreatedEvent,
@@ -27,6 +27,7 @@ from backend.database.repositories import (
     SessionRepository,
     StudentRepository,
     SubjectRepository,
+    SyncedDeviceRepository,
 )
 from backend.database.schema import init_database
 from backend.services import (
@@ -50,13 +51,13 @@ class AttendanceApp:
     def __init__(
         self,
         db_path: Optional[str] = None,
-        enable_serial: bool = True,
+        enable_serial: Optional[bool] = None,
         enable_ble: bool = True,
         baudrate: int = 115200,
         scan_interval: float = 2.0,
     ):
         self.db_path = db_path or DEFAULT_DB_PATH
-        self.enable_serial = enable_serial
+        self.enable_serial = ENABLE_SERIAL if enable_serial is None else enable_serial
         self.enable_ble = enable_ble
         self.baudrate = baudrate
         self.scan_interval = scan_interval
@@ -70,6 +71,7 @@ class AttendanceApp:
         self.student_repo = StudentRepository(self.db_conn)
         self.session_repo = SessionRepository(self.db_conn)
         self.attendance_repo = AttendanceRepository(self.db_conn)
+        self.device_repo = SyncedDeviceRepository(self.db_conn)
 
         # 2. Event Bus
         self.event_bus = EventBus()
@@ -94,6 +96,7 @@ class AttendanceApp:
             attendance_repo=self.attendance_repo,
             event_bus=self.event_bus,
             subject_repo=self.subject_repo,
+            device_repo=self.device_repo,
         )
 
         # 4. Transport & Dispatcher Layer
@@ -601,7 +604,21 @@ def run_app_standalone():
         level=logging.INFO,
         format="[%(asctime)s] [%(levelname)s] [%(threadName)s] %(message)s",
     )
-    app = AttendanceApp()
+    is_serial_cli = "--serial" in sys.argv
+    is_no_serial_cli = "--no-serial" in sys.argv
+    if is_no_serial_cli:
+        enable_serial = False
+    elif is_serial_cli:
+        enable_serial = True
+    else:
+        enable_serial = ENABLE_SERIAL
+
+    if enable_serial:
+        logging.info("[Hardware] USB/Serial port scanner is ENABLED.")
+    else:
+        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial or set ENABLE_SERIAL=true to enable.")
+
+    app = AttendanceApp(enable_serial=enable_serial)
     app.start()
 
     def signal_handler(sig, frame):

@@ -16,23 +16,28 @@ sequenceDiagram
     participant Bus as EventBus / SQLite DB
 
     Note over Phone,Port: Transport: Newline-Delimited JSON over Serial/TCP
-    Phone->>Port: CONN_REQ (HMAC Token + Device Type)
+    Phone->>Port: CONN_REQ (HMAC Token + Device Type + Device ID)
     Port->>Disp: dispatch(CONN_REQ)
     Disp->>Serv: Validate HMAC & Device Type
     Serv-->>Disp: Authenticated / Unauthorized
     Disp-->>Port: CONN_ACK payload
-    Port-->>Phone: {"action": "CONN_ACK", "status": "AUTHENTICATED", ...}
+    Port-->>Phone: {"action": "CONN_ACK", "status": "AUTHENTICATED", "device_type": "PHONE", "token": "..."}
     
+    opt Optional Live Broadcast Subscription
+        Phone->>Port: {"action": "AUTO_SYNC_ON"}
+        Port-->>Phone: {"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": true}
+    end
+
     Note over Phone,Port: Established Channel - Ready for 2-Phase Sync & Remote Control
-    Phone->>Port: SYNC_PUSH (Offline Scans + Mod Entries + Selected Session)
+    Phone->>Port: SYNC_PUSH (Device ID + Offline Scans + Mod Entries)
     Port->>Disp: dispatch(SYNC_PUSH)
-    Disp->>Serv: SyncService.process_sync_push()
-    Serv-->>Disp: SYNC_REPLY (Server Updates + Tombstones)
+    Disp->>Serv: SyncService.process_sync_push() (Updates SyncedDevices)
+    Serv-->>Disp: SYNC_REPLY (Server Updates + Tombstones + Full Resync Flag if Stale)
     Disp-->>Phone: {"action": "SYNC_REPLY", ...}
 
-    Phone->>Port: DELETE_ACK (Confirmed Tombstone IDs)
+    Phone->>Port: DELETE_ACK (Device ID + Confirmed Tombstone IDs)
     Port->>Disp: dispatch(DELETE_ACK)
-    Disp->>Serv: SyncService.process_delete_ack()
+    Disp->>Serv: SyncService.process_delete_ack() (Purges tombstones older than 30d active min_sync)
     Serv->>Bus: SyncCompletedEvent
     Disp-->>Phone: {"status": "SUCCESS", "purged_count": N}
 ```
@@ -112,6 +117,7 @@ Initiates device authentication upon opening the connection port. Gated by the L
 | `action` | `string` | **Yes** | `"CONN_REQ"` | Must be exactly `"CONN_REQ"`. |
 | `token` | `string` | **Yes** | — | Device authentication token (`"er_secure_token_2026"`). |
 | `device_type` | `string` | **Yes** | — | Device identifier. Must be `"PHONE"`. |
+| `device_id` | `string` | No | Hardware address / Port | Client device UUID / name for identification. |
 
 #### Accepted Responses
 ##### Success Response (`action: "CONN_ACK"`, `status: "AUTHENTICATED"`):
@@ -121,8 +127,9 @@ Initiates device authentication upon opening the connection port. Gated by the L
 | `status` | `string` | `"AUTHENTICATED"` |
 | `token` | `string` | Echoes back the authenticated token. |
 | `device_type` | `string` | Echoes back `"PHONE"`. |
-| `active_sessions` | `array[object]` | Array of all currently active sessions (where current time $\le$ `scheduled_end`). |
-| `selected_session_id` | `string` \| `null` | UUID of the currently selected target session on the Laptop, or `null`. |
+
+> [!NOTE]
+> **Decoupled Authentication & Minimal `CONN_ACK`**: In this architecture, authentication is strictly decoupled from data transmission. To prevent BLE packet fragmentation and bandwidth overhead, `CONN_ACK` for Mobile Phones contains **zero** session data (no `active_sessions`, no `selected_session_id`). The Phone is responsible for initiating a `SYNC_PUSH` if it needs to exchange database deltas, or querying `GET_ACTIVE_SESSIONS` if it needs to inspect server sessions.
 
 ##### Failure Response (`action: "CONN_ACK"`, `status: "UNAUTHORIZED"`):
 | Field | Type | Description |
@@ -131,13 +138,13 @@ Initiates device authentication upon opening the connection port. Gated by the L
 | `status` | `string` | `"UNAUTHORIZED"` |
 
 #### Further Requests / Next Actions Triggered
-- **On `AUTHENTICATED`**: The Phone immediately triggers **Phase 1 Synchronization (`SYNC_PUSH`)** to reconcile offline scans, offline modifications, and active session selection.
+- **On `AUTHENTICATED`**: The Phone is authenticated. It can trigger **Phase 1 Synchronization (`SYNC_PUSH`)** to reconcile offline logs, and optionally send `AUTO_SYNC_ON` to subscribe to real-time events.
 - **On `UNAUTHORIZED`**: The Phone halts communication and prompts the user or retries with the correct token.
 
 #### Wire Example
 **Request (Phone $\to$ Laptop):**
 ```json
-{"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE"}
+{"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE", "device_id": "Pixel-8-Pro"}
 ```
 
 **Response (Laptop $\to$ Phone):**
@@ -146,30 +153,13 @@ Initiates device authentication upon opening the connection port. Gated by the L
   "action": "CONN_ACK",
   "status": "AUTHENTICATED",
   "token": "er_secure_token_2026",
-  "device_type": "PHONE",
-  "active_sessions": [
-    {
-      "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-      "class_id": "c7a10001-0000-0000-0000-000000000001",
-      "created_at": 1700000000,
-      "started_at": 1700000000,
-      "scheduled_end": 1700007200,
-      "set_hours": 2,
-      "display_title": "Distributed Systems - Room PR01 (2 hours set duration)",
-      "subject_name": "Distributed Systems",
-      "class_type": "course",
-      "class_room": "PR01",
-      "color": "#2563eb",
-      "is_selected": true
-    }
-  ],
-  "selected_session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+  "device_type": "PHONE"
 }
 ```
 
 **Next Follow-up Request (Phone $\to$ Laptop):**
 ```json
-{"action": "SYNC_PUSH", "last_sync_timestamp": 0, "selected_session": {"session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d", "selected_at": 1700000000}, "attendances": [], "modified_entries": {"students": [], "classes": []}}
+{"action": "SYNC_PUSH", "device_id": "Pixel-8-Pro", "last_sync_timestamp": 0, "sessions": [], "attendances": [], "modified_entries": {"students": []}, "new_students": []}
 ```
 
 ---
@@ -183,6 +173,8 @@ Sends all buffered offline closed sessions, attendances, student profile updates
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `action` | `string` | **Yes** | `"SYNC_PUSH"` | Must be exactly `"SYNC_PUSH"`. |
+| `device_id` | `string` | No | Hardware address / Port | Client device identifier for multi-device sync and tombstone tracking. |
+| `device_name` | `string` | No | `null` | Optional human-readable device model / alias. |
 | `last_sync_timestamp` | `integer` | No | `0` | Unix timestamp of previous sync. Laptop returns records modified after this time. |
 | `sessions` | `array[object]` | No | `[]` | Completed/closed sessions created on the phone: `[{"session_id": "<id>", "class_id": "<cid>", "started_at": <epoch>, "scheduled_end": <epoch>, "created_at": <epoch>, "updated_at": <epoch>}]`. |
 | `attendances` | `array[object]` | No | `[]` | Scans recorded in closed sessions: `[{"session_id": "<id>", "rfid": "<tag>", "student_serial": "<serial>", "scan_time": <epoch>}]`. |
@@ -204,20 +196,23 @@ Sends all buffered offline closed sessions, attendances, student profile updates
 | `server_updates` | `object` | Contains reference entities modified on server: `subjects`, `classes`, `students`, `rfids`. |
 | `tombstones_to_delete` | `object` | IDs flagged as `pending_delete`: `{"subjects": [...], "classes": [...], "students": [...], "rfids": [...]}`. |
 | `attendance_metrics` | `object` | Student attendance counts per subject and class type: `{"<serial>": {"<subject>": {"course": X, "lab": Y, "seminar": Z}}}`. |
+| `full_resync_required` | `boolean` | *Optional.* Flagged `true` if device has not synced in $> 30$ days (or is unknown). Indicates older tombstones were purged; phone should clear its mirror and re-populate. |
 
 #### Further Requests / Next Actions Triggered
 - Upon receiving `SYNC_REPLY`, the Phone:
-  1. Applies `server_updates` (`Subjects`, `Classes`, `Students`, `RFIDs`) to its local SQLite database.
-  2. Stores `attendance_metrics` locally to show student attendance progress offline.
-  3. **Purges synced closed sessions and attendances** from its local database (active sessions stay open).
-  4. Displays any `rejected_registrations` warnings to the user.
-  5. **Sends Phase 2 `DELETE_ACK`** to confirm tombstone deletion.
+  1. If `full_resync_required` is `true`, clears local reference mirror tables.
+  2. Applies `server_updates` (`Subjects`, `Classes`, `Students`, `RFIDs`) to its local SQLite database.
+  3. Stores `attendance_metrics` locally to show student attendance progress offline.
+  4. **Purges synced closed sessions and attendances** from its local database (active sessions stay open).
+  5. Displays any `rejected_registrations` warnings to the user.
+  6. **Sends Phase 2 `DELETE_ACK`** to confirm tombstone deletion.
 
 #### Wire Example
 **Request (Phone $\to$ Laptop):**
 ```json
 {
   "action": "SYNC_PUSH",
+  "device_id": "Pixel-8-Pro",
   "last_sync_timestamp": 1700000000,
   "sessions": [
     {
@@ -301,6 +296,7 @@ Sends all buffered offline closed sessions, attendances, student profile updates
 ```json
 {
   "action": "DELETE_ACK",
+  "device_id": "Pixel-8-Pro",
   "deleted_confirmed": {
     "students": [],
     "rfids": [],
@@ -316,19 +312,25 @@ Sends all buffered offline closed sessions, attendances, student profile updates
 ### 3.3 `DELETE_ACK` (2-Phase Synchronization - Phase 2)
 
 #### Description
-Informs the Laptop that the Phone has applied deletions to its local SQLite mirror. The Laptop proceeds to execute hard-delete purges on the master SQLite database.
+Informs the Laptop that the Phone has applied deletions to its local SQLite mirror. The Laptop proceeds to evaluate multi-device tombstone preservation and execute hard-delete purges on the master SQLite database.
+
+> [!IMPORTANT]
+> **Multi-Device Tombstone Preservation & 30-Day Eviction**:
+> The Laptop tracks all active mobile devices in a `SyncedDevices` database table. When a device sends `DELETE_ACK`, the Laptop does **not** immediately hard-delete tombstones globally. Instead, it computes `min_sync`: the earliest sync timestamp across all devices active within the last 30 days (`now - 30 * 86400`).
+> Only tombstones with `updated_at <= min_sync` are purged from the database. If another active device has not synced since the tombstone was created, the tombstone remains preserved on the Laptop so that device will receive it. Abandoned or stale devices ($>30$ days offline) are automatically evicted from the `min_sync` calculation so they never block garbage collection indefinitely.
 
 #### Parameters
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `action` | `string` | **Yes** | `"DELETE_ACK"` | Must be exactly `"DELETE_ACK"`. |
+| `device_id` | `string` | No | Hardware address / Port | Client device identifier for multi-device sync and tombstone tracking. |
 | `deleted_confirmed` | `object` \| `array[string]` | **Yes** | — | Confirmed purged IDs: structured dict (`{"students": [...], "rfids": [...], "classes": [...], "sessions": [...], "attendances": [...]}`) or a flat list of ID strings. |
 
 #### Accepted Responses
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `status` | `string` | `"SUCCESS"` |
-| `purged_count` | `integer` | Count of records permanently purged from SQLite. |
+| `purged_count` | `integer` | Count of records permanently purged from SQLite across all active devices. |
 | `message` | `string` | E.g., `"Successfully purged N confirmed tombstone(s)."` |
 
 #### Further Requests / Next Actions Triggered
@@ -340,6 +342,7 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 ```json
 {
   "action": "DELETE_ACK",
+  "device_id": "Pixel-8-Pro",
   "deleted_confirmed": {
     "students": ["100999"],
     "rfids": ["CARD-999"],
@@ -361,7 +364,54 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 
 ---
 
-### 3.4 `START_SESSION` (Remote Session Creation)
+### 3.4 `AUTO_SYNC_ON` & `AUTO_SYNC_OFF` (Live Broadcast Subscription)
+
+#### Description
+Subscribes or unsubscribes the Mobile Phone from unsolicited real-time live event broadcasts published by the Laptop (`ATTENDANCE_RECORDED`, `ATTENDANCE_REMOVED`, `STUDENT_UPDATED`, `SUBJECT_UPDATED`, `SUBJECT_DELETED`, `CLASS_UPDATED`, `CLASS_DELETED`).
+
+* **Initial Connection State**: `auto_sync_enabled = False` (quiet mode).
+* **Behavior when `AUTO_SYNC_OFF`**: The Laptop **suppresses all unsolicited live event pushes** to that phone. The connection remains alive and the Laptop continues answering all direct phone requests (`SYNC_PUSH`, `START_SESSION`, `SELECT_SESSION`, etc.).
+* **Behavior when `AUTO_SYNC_ON`**: The Phone joins the real-time event pub/sub pool and receives instant broadcast notifications whenever attendances are tapped or entities change on the Laptop.
+
+#### Parameters (`AUTO_SYNC_ON`)
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | `"AUTO_SYNC_ON"` | Must be exactly `"AUTO_SYNC_ON"`. |
+
+#### Parameters (`AUTO_SYNC_OFF`)
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | `"AUTO_SYNC_OFF"` | Must be exactly `"AUTO_SYNC_OFF"`. |
+
+#### Accepted Responses
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"AUTO_SYNC_ACK"` |
+| `status` | `string` | `"SUCCESS"` |
+| `auto_sync` | `boolean` | `true` if subscribed, `false` if muted. |
+
+#### Wire Examples
+**Enable Subscription (Phone $\to$ Laptop):**
+```json
+{"action": "AUTO_SYNC_ON"}
+```
+**Response (Laptop $\to$ Phone):**
+```json
+{"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": true}
+```
+
+**Disable Subscription (Phone $\to$ Laptop):**
+```json
+{"action": "AUTO_SYNC_OFF"}
+```
+**Response (Laptop $\to$ Phone):**
+```json
+{"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": false}
+```
+
+---
+
+### 3.5 `START_SESSION` (Remote Session Creation)
 
 #### Description
 Remotely opens a new active class session for a timetable class.
@@ -419,7 +469,7 @@ Remotely opens a new active class session for a timetable class.
 
 ---
 
-### 3.5 `SELECT_SESSION` (Remote Session Selection & Target Switch)
+### 3.6 `SELECT_SESSION` (Remote Session Selection & Target Switch)
 
 #### Description
 Selects or unselects the active session target for real-time ESP32 scans.
@@ -498,7 +548,7 @@ Selects or unselects the active session target for real-time ESP32 scans.
 
 ---
 
-### 3.6 `CLOSE_SESSION` / `END_SESSION` (Remote Session Closure)
+### 3.7 `CLOSE_SESSION` / `END_SESSION` (Remote Session Closure)
 
 #### Description
 Terminates an active session immediately by updating `scheduled_end = now()`. Accepts either `CLOSE_SESSION` or `END_SESSION`.
@@ -545,7 +595,7 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 
 ---
 
-### 3.7 `REOPEN_SESSION` (Remote Session Extension / Reopening - Permanently Disabled)
+### 3.8 `REOPEN_SESSION` (Remote Session Extension / Reopening - Permanently Disabled)
 
 #### Description
 > [!IMPORTANT]
@@ -588,7 +638,7 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 
 ---
 
-### 3.8 `SCAN` (Live Attendance Ingestion)
+### 3.9 `SCAN` (Live Attendance Ingestion)
 
 #### Description
 Submits an RFID scan directly to the Laptop in real time.
@@ -658,7 +708,7 @@ Submits an RFID scan directly to the Laptop in real time.
 
 ---
 
-### 3.9 `REGISTER_STUDENT` (Live Student Card Registration)
+### 3.10 `REGISTER_STUDENT` (Live Student Card Registration)
 
 #### Description
 Registers a new student profile or assigns an additional RFID card to an existing student. **Only permitted while online/connected** to prevent card collisions.
@@ -741,7 +791,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 
 ---
 
-### 3.10 `GET_SELECTED_SESSION` (Query Active Target Session)
+### 3.11 `GET_SELECTED_SESSION` (Query Active Target Session)
 
 #### Description
 Queries the current active session designated for RFID attendance scans.
@@ -777,7 +827,7 @@ Queries the current active session designated for RFID attendance scans.
 
 ---
 
-### 3.11 `GET_ACTIVE_SESSIONS` (Query All Running Sessions)
+### 3.12 `GET_ACTIVE_SESSIONS` (Query All Running Sessions)
 
 #### Description
 Returns all concurrent sessions where current time $\le$ `scheduled_end`.
@@ -824,7 +874,7 @@ Returns all concurrent sessions where current time $\le$ `scheduled_end`.
 
 ---
 
-### 3.12 `SEARCH_CLASSES` (Timetable Query with Filters)
+### 3.13 `SEARCH_CLASSES` (Timetable Query with Filters)
 
 #### Description
 Filters timetable classes by query terms, room, subject, type, or day of week.
@@ -878,7 +928,7 @@ Filters timetable classes by query terms, room, subject, type, or day of week.
 
 ---
 
-### 3.13 `SUGGEST_CLASSES` (Smart Timetable Auto-Suggestions)
+### 3.14 `SUGGEST_CLASSES` (Smart Timetable Auto-Suggestions)
 
 #### Description
 Returns timetable classes scheduled to start near the current time (within `tolerance_hours`).
@@ -927,7 +977,7 @@ Returns timetable classes scheduled to start near the current time (within `tole
 
 ---
 
-### 3.14 `GET_COMPACT_ROSTER` (Query Compact Student-to-RFID Map)
+### 3.15 `GET_COMPACT_ROSTER` (Query Compact Student-to-RFID Map)
 
 #### Description
 Retrieves a lightweight mapping of all registered RFID tags and student names.
@@ -976,6 +1026,10 @@ These asynchronous push notifications are published by the Laptop over the seria
 
 > [!NOTE]
 > **Decoupled Session Architecture**: In the modern architecture, Laptop session selection and termination specifically control physical ESP32 desk scanners and are **not** broadcast to Mobile Phone clients. The Mobile Phone operates as an autonomous field terminal maintaining its own local session lifecycle in `Phone_ClassSessions`, which is synchronized upon closure via `SYNC_PUSH`.
+
+> [!IMPORTANT]
+> **Pub/Sub Subscription Required (`AUTO_SYNC_ON`)**:
+> Outbound broadcasts are only forwarded to Mobile Phone clients that have explicitly subscribed by sending `{"action": "AUTO_SYNC_ON"}`. By default upon connection (or after sending `{"action": "AUTO_SYNC_OFF"}`), unsolicited live push notifications are suppressed for that phone, saving battery life and BLE bandwidth while still allowing all interactive request/response operations.
 
 ---
 
@@ -1227,43 +1281,57 @@ sequenceDiagram
     participant P as Mobile Phone App
     participant L as Laptop App
 
-    Note over P,L: Step 1: Authentication Handshake
-    P->>L: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE"}
-    L-->>P: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_sessions": [...], "selected_session_id": "S1"}
+    Note over P,L: Step 1: Decoupled Authentication Handshake
+    P->>L: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE", "device_id": "Pixel-8"}
+    L-->>P: {"action": "CONN_ACK", "status": "AUTHENTICATED", "token": "...", "device_type": "PHONE"}
+
+    opt Optional Real-Time Broadcast Subscription
+        P->>L: {"action": "AUTO_SYNC_ON"}
+        L-->>P: {"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": true}
+    end
 
     Note over P,L: Step 2: Phase 1 Synchronization (Push & Pull)
-    P->>L: {"action": "SYNC_PUSH", "last_sync_timestamp": 1700000000, "selected_session": {"session_id": "S1", "selected_at": 1700000500}, "attendances": [scan1], "modified_entries": {...}}
-    L-->>P: {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "attendances_accepted": 1, "selected_session": {...}, "server_updates": {...}, "tombstones_to_delete": {"students": ["ST-DEL"], ...}}
+    P->>L: {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "sessions": [...], "attendances": [...], "modified_entries": {...}}
+    L->>L: Update SyncedDevices(Pixel-8, timestamp)
+    L-->>P: {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "sessions_accepted": 1, "attendances_accepted": 1, "server_updates": {...}, "tombstones_to_delete": {...}}
 
-    Note over P,L: Step 3: Local Mirror Updates & Phase 2 Purge Confirmation
+    Note over P,L: Step 3: Local Mirror Updates & Phase 2 Multi-Device Purge Confirmation
     P->>P: Apply server updates & purge local tombstones
-    P->>L: {"action": "DELETE_ACK", "deleted_confirmed": {"students": ["ST-DEL"], ...}}
-    L->>L: Permanently purge tombstones from master SQLite DB
+    P->>L: {"action": "DELETE_ACK", "device_id": "Pixel-8", "deleted_confirmed": {"students": ["ST-DEL"], ...}}
+    L->>L: Compute active min_sync (30d TTL); purge tombstones with updated_at <= min_sync
     L-->>P: {"status": "SUCCESS", "purged_count": 1, "message": "Successfully purged 1 confirmed tombstone(s)."}
 ```
 
 #### Step-by-Step Payload Walkthrough
 1. **Phone sends `CONN_REQ`**:
    ```json
-   {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE"}
+   {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE", "device_id": "Pixel-8"}
    ```
-2. **Laptop replies with `CONN_ACK`**:
+2. **Laptop replies with minimal `CONN_ACK`**:
    ```json
-   {"action": "CONN_ACK", "status": "AUTHENTICATED", "token": "er_secure_token_2026", "device_type": "PHONE", "active_sessions": [{"session_id": "S1", "display_title": "CS101"}], "selected_session_id": "S1"}
+   {"action": "CONN_ACK", "status": "AUTHENTICATED", "token": "er_secure_token_2026", "device_type": "PHONE"}
    ```
-3. **Phone sends `SYNC_PUSH` (Phase 1)**:
+3. *(Optional)* **Phone enables real-time broadcasts**:
    ```json
-   {"action": "SYNC_PUSH", "last_sync_timestamp": 1700000000, "selected_session": {"session_id": "S1", "selected_at": 1700000500}, "attendances": [{"session_id": "S1", "rfid": "CARD-01", "student_serial": "202401", "scan_time": 1700000200}], "modified_entries": {"students": [], "classes": []}}
+   {"action": "AUTO_SYNC_ON"}
    ```
-4. **Laptop replies with `SYNC_REPLY`**:
+   **Laptop acknowledges**:
    ```json
-   {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "attendances_accepted": 1, "dropped_attendances": [], "selected_session": {"selected_session_id": "S1", "selected_at": 1700000500, "display_title": "CS101 - Lecture"}, "server_updates": {"classes": [], "students": [], "sessions": [], "attendances": []}, "tombstones_to_delete": {"students": ["9999"], "rfids": [], "classes": [], "sessions": [], "attendances": []}}
+   {"action": "AUTO_SYNC_ACK", "status": "SUCCESS", "auto_sync": true}
    ```
-5. **Phone purges local tombstones and sends `DELETE_ACK` (Phase 2)**:
+4. **Phone sends `SYNC_PUSH` (Phase 1)**:
    ```json
-   {"action": "DELETE_ACK", "deleted_confirmed": {"students": ["9999"], "rfids": [], "classes": [], "sessions": [], "attendances": []}}
+   {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "sessions": [], "attendances": [{"session_id": "S1", "rfid": "CARD-01", "student_serial": "202401", "scan_time": 1700000200}], "modified_entries": {"students": []}, "new_students": []}
    ```
-6. **Laptop purges records from SQLite and confirms**:
+5. **Laptop replies with `SYNC_REPLY`**:
+   ```json
+   {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "sessions_accepted": 0, "attendances_accepted": 1, "dropped_attendances": [], "rejected_registrations": [], "server_updates": {"subjects": [], "classes": [], "students": [], "rfids": []}, "tombstones_to_delete": {"subjects": [], "classes": [], "students": ["9999"], "rfids": []}, "attendance_metrics": {}}
+   ```
+6. **Phone purges local tombstones and sends `DELETE_ACK` (Phase 2)**:
+   ```json
+   {"action": "DELETE_ACK", "device_id": "Pixel-8", "deleted_confirmed": {"students": ["9999"], "rfids": [], "classes": [], "sessions": [], "attendances": []}}
+   ```
+7. **Laptop checks active 30-day minimum sync timestamp, purges eligible tombstones, and confirms**:
    ```json
    {"status": "SUCCESS", "message": "Successfully purged 1 confirmed tombstone(s).", "purged_count": 1}
    ```
@@ -1327,9 +1395,11 @@ When the Phone is disconnected from the Laptop:
 
 | Action | Direction | Request Parameters | Response Action / Status | Follow-Up Action / Broadcast |
 | :--- | :--- | :--- | :--- | :--- |
-| `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type` | `CONN_ACK` (`AUTHENTICATED` / `UNAUTHORIZED`) | Phone triggers `SYNC_PUSH` |
-| `SYNC_PUSH` | Phone $\to$ Laptop | `last_sync_timestamp`, `selected_session`, `attendances`, `modified_entries` | `SYNC_REPLY` (`SUCCESS` with updates & tombstones) | Phone applies updates & sends `DELETE_ACK` |
-| `DELETE_ACK` | Phone $\to$ Laptop | `deleted_confirmed` | `SUCCESS` with `purged_count` | Purges master DB; emits `SyncCompletedEvent` |
+| `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type`, `device_id` | `CONN_ACK` (`AUTHENTICATED` / `UNAUTHORIZED`) | Minimal auth (no sessions). Phone may sync or send `AUTO_SYNC_ON` |
+| `AUTO_SYNC_ON` | Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: true`) | Subscribes phone to live event broadcast stream |
+| `AUTO_SYNC_OFF`| Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: false`) | Mutes unsolicited live pushes while keeping request channel open |
+| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `sessions`, `attendances`, `modified_entries`, `new_students` | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones & `full_resync_required` if stale) | Phone updates local mirror & sends `DELETE_ACK` |
+| `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `SUCCESS` with `purged_count` | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
 | `START_SESSION` | Phone $\to$ Laptop | `class_id`, `duration_hours` | `SUCCESS` (`session_id`, `display_title`) | Auto-selects for ESP32; provisions connected ESP32s |
 | `SELECT_SESSION` | Phone $\to$ Laptop | `session_id`, `timestamp` | `SUCCESS` (`session_id`, `display_title`) | Updates server selection; pushes `START_SESSION` to ESP32 |
 | `CLOSE_SESSION` | Phone $\to$ Laptop | `session_id` | `SUCCESS` (`session_id`) | Pushes `END_SESSION` to ESP32; runs fallback selection |

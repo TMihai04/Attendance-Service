@@ -128,6 +128,12 @@ class SubjectRepository(BaseRepository):
         cursor = self._execute(query, (subject_name.strip(),))
         return cursor.rowcount > 0
 
+    def purge_tombstones_before(self, cutoff_timestamp: int) -> int:
+        """Permanently purges subjects marked pending_delete with updated_at <= cutoff_timestamp."""
+        query = "DELETE FROM Subjects WHERE pending_delete = 1 AND updated_at <= ?"
+        cursor = self._execute(query, (cutoff_timestamp,))
+        return cursor.rowcount
+
     def get_modified_since(self, timestamp: int) -> List[SubjectModel]:
         """Returns subjects updated strictly after the given timestamp."""
         query = "SELECT * FROM Subjects WHERE updated_at > ? ORDER BY updated_at ASC"

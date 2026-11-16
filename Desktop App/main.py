@@ -4,9 +4,12 @@ import logging
 import os
 import sys
 
+import signal
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from backend.app import AttendanceApp, run_app_standalone
+from backend.core.config import ENABLE_SERIAL
 from backend.ui.main_window import MainWindow
 
 
@@ -34,11 +37,33 @@ def run_gui():
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName("RFID Attendance Manager")
 
-    backend_app = AttendanceApp(enable_serial=True)
+    is_serial_cli = "--serial" in sys.argv
+    is_no_serial_cli = "--no-serial" in sys.argv
+    if is_no_serial_cli:
+        enable_serial = False
+    elif is_serial_cli:
+        enable_serial = True
+    else:
+        enable_serial = ENABLE_SERIAL
+
+    if enable_serial:
+        logging.info("[Hardware] USB/Serial port scanner is ENABLED.")
+    else:
+        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial or set ENABLE_SERIAL=true in .env to enable.")
+
+    backend_app = AttendanceApp(enable_serial=enable_serial)
     backend_app.start()
 
     window = MainWindow(backend_app)
     window.show()
+
+    # Allow Ctrl+C in terminal to terminate the Qt GUI event loop cleanly
+    signal.signal(signal.SIGINT, lambda *args: qt_app.quit())
+
+    # Heartbeat timer yielding control to Python runtime every 200ms to process signals
+    sigint_timer = QTimer()
+    sigint_timer.timeout.connect(lambda: None)
+    sigint_timer.start(200)
 
     exit_code = qt_app.exec()
     backend_app.stop()
