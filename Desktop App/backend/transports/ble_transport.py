@@ -143,12 +143,12 @@ class BLEManager:
         if self._loop and self._loop.is_running():
             try:
                 future = asyncio.run_coroutine_threadsafe(self._disconnect_all(), self._loop)
-                future.result(timeout=1.0)
+                future.result(timeout=2.0)
             except Exception:
                 pass
 
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+            self._thread.join(timeout=2.5)
 
         with self._registry_lock:
             for task in list(self._active_connect_tasks.values()):
@@ -455,7 +455,11 @@ class BLEManager:
         if winrt_kwargs:
             client_kwargs["winrt"] = winrt_kwargs
 
-        client = BleakClient(ble_device, **client_kwargs)
+        client = BleakClient(
+            ble_device,
+            disconnected_callback=lambda c, a=addr: self._on_device_disconnected_callback(a),
+            **client_kwargs,
+        )
         ctx = BleDeviceContext(
             client=client,
             address=addr,
@@ -487,7 +491,11 @@ class BLEManager:
                                 f_kwargs["winrt"] = {"address_type": "random"}
                             elif f_val == 0 and sys.platform.startswith("win"):
                                 f_kwargs["winrt"] = {"address_type": "public"}
-                    client = BleakClient(fresh_dev, **f_kwargs)
+                    client = BleakClient(
+                        fresh_dev,
+                        disconnected_callback=lambda c, a=addr: self._on_device_disconnected_callback(a),
+                        **f_kwargs,
+                    )
                     ctx.client = client
                     await client.connect()
                 else:
@@ -540,7 +548,16 @@ class BLEManager:
                 )
                 logger.info(f"[BLEManager] Subscribed to TX notifications on {tx_char}")
             except Exception as notify_err:
-                logger.debug(f"[BLEManager] Could not subscribe to {tx_char}: {notify_err}")
+                logger.warning(
+                    f"[BLEManager] Could not subscribe to {tx_char} on {port_label}: {notify_err}. "
+                    "Terminating broken connection to free peripheral slot."
+                )
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                self._cleanup_device(addr)
+                return
 
             # Outbound LAPTOP_ANNOUNCE (Option B: broadcast laptop name and classroom room to Phone/ESP)
             announce_payload = {
@@ -699,11 +716,16 @@ class BLEManager:
 
         async def _do_write():
             try:
-                await ctx.client.write_gatt_char(ctx.rx_char, payload, response=False)
+                await ctx.client.write_gatt_char(ctx.rx_char, payload, response=True)
             except Exception as e:
                 logger.debug(f"[BLEManager] Write error on {ctx.port_label}: {e}")
 
         asyncio.run_coroutine_threadsafe(_do_write(), self._loop)
+
+    def _on_device_disconnected_callback(self, addr: str) -> None:
+        """Callback invoked immediately by Bleak/WinRT when a device disconnects at the Link Layer."""
+        logger.info(f"[BLEManager] Device {addr} disconnected at Link Layer.")
+        self._cleanup_device(addr)
 
     def _cleanup_device(self, addr: str) -> None:
         """Cleans up disconnected BLE client and emits disconnection event."""
@@ -725,7 +747,7 @@ class BLEManager:
             )
             logger.info(f"[BLEManager] Disconnected {dev_type} on {ctx.port_label}")
 
-        if ctx and ctx.client:
+        if ctx and ctx.client and getattr(ctx.client, "is_connected", False):
             try:
                 if self._loop and self._loop.is_running():
                     asyncio.run_coroutine_threadsafe(ctx.client.disconnect(), self._loop)
@@ -736,14 +758,20 @@ class BLEManager:
         self._publish_esp_discovery()
 
     async def _disconnect_all(self) -> None:
-        """Async routine to disconnect all active BLE clients."""
+        """Async routine to disconnect all active BLE clients in parallel."""
         with self._registry_lock:
-            active_clients = [c.client for c in self.devices.values() if c.client and c.client.is_connected]
-        for c in active_clients:
-            try:
-                await c.disconnect()
-            except Exception:
-                pass
+            active_clients = [
+                c.client for c in self.devices.values()
+                if c.client and getattr(c.client, "is_connected", False)
+            ]
+        if not active_clients:
+            return
+        logger.info(f"[BLEManager] Disconnecting {len(active_clients)} active BLE client(s) in parallel...")
+        await asyncio.gather(
+            *[c.disconnect() for c in active_clients],
+            return_exceptions=True
+        )
+        logger.info("[BLEManager] All active BLE clients disconnected cleanly.")
 
     def disconnect_device(self, port: str) -> bool:
         """Explicitly disconnects or interrupts connection to a BLE client by port label, address, or device_id."""
