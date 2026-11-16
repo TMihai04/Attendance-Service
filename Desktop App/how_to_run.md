@@ -49,13 +49,6 @@ A local `.env` file in the project root allows customizing ports, tokens, and BL
 
 If it does not already exist, create a `.env` file in the project root:
 ```env
-# Bluetooth Low Energy (BLE) Service UUID
-# Leave as <COMMS_UUID_HERE> or blank to use the standard development UUID
-COMMS_UUID=<COMMS_UUID_HERE>
-
-COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-
 # Pre-Shared Authentication Token (Must match ESP32 & Phone firmware)
 DEVICE_AUTH_TOKEN=er_secure_token_2026
 
