@@ -48,17 +48,19 @@ Both the ESP32 and the Android Phone host a **Transparent UART-over-BLE GATT Ser
 ```mermaid
 classDiagram
     class AttendanceBleService {
-        UUID: COMMS_UUID (0000ffe0-0000-1000-8000-00805f9b34fb)
+        UUID: COMMS_UUID (6e400001-b5a3-f393-e0a9-e50e24dcca9e)
     }
     class RxCharacteristic {
-        UUID: COMMS_CHAR_RX_UUID (0000ffe1-0000-1000-8000-00805f9b34fb)
+        UUID: COMMS_CHAR_RX_UUID (6e400002-b5a3-f393-e0a9-e50e24dcca9e)
         Properties: WRITE | WRITE_WITHOUT_RESPONSE
+        Permissions: WRITE
         Direction: Laptop -> Device (Laptop writes commands)
     }
     class TxCharacteristic {
-        UUID: COMMS_CHAR_TX_UUID (0000ffe1-0000-1000-8000-00805f9b34fb)
-        Properties: NOTIFY
-        Descriptors: CCCD 0x2902
+        UUID: COMMS_CHAR_TX_UUID (6e400003-b5a3-f393-e0a9-e50e24dcca9e)
+        Properties: NOTIFY | READ
+        Permissions: READ
+        Descriptors: CCCD 0x2902 (READ | WRITE)
         Direction: Device -> Laptop (Device notifies laptop)
     }
     AttendanceBleService *-- RxCharacteristic
@@ -67,15 +69,15 @@ classDiagram
 
 ### 2.1 UUID Reference Table
 
-| Entity | Standard Development UUID | Custom Nordic UART Service (NUS) Option | Description |
+| Entity | Active Configuration (Nordic UART Service) | Standard Fallback Option | Description |
 | :--- | :--- | :--- | :--- |
-| **Primary Service** | `0000ffe0-0000-1000-8000-00805f9b34fb` | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` | Advertised by the device. Primary container for comms. |
-| **RX Characteristic** | `0000ffe1-0000-1000-8000-00805f9b34fb` | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | **Write** property. Laptop sends commands to device here. |
-| **TX Characteristic** | `0000ffe1-0000-1000-8000-00805f9b34fb` | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | **Notify** property. Device pushes scans & events to laptop here. |
+| **Primary Service** | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` | `0000ffe0-0000-1000-8000-00805f9b34fb` | Advertised by the device. Primary container for comms. |
+| **RX Characteristic** | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | `0000ffe1-0000-1000-8000-00805f9b34fb` | **Write** property. Laptop sends commands to device here. |
+| **TX Characteristic** | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | `0000ffe1-0000-1000-8000-00805f9b34fb` | **Notify** property. Device pushes scans & events to laptop here. |
 | **Client Config (CCCD)** | `00002902-0000-1000-8000-00805f9b34fb` | `00002902-0000-1000-8000-00805f9b34fb` | Standard BLE descriptor enabling notifications on TX. |
 
 > [!NOTE]
-> The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `.env`. If unspecified or containing `<COMMS_UUID_HERE>`, it automatically defaults to the standard development UUIDs (`0000ffe0-...` / `0000ffe1-...`).
+> The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `config.py` (or `.env`). The active configuration uses the standard Nordic UART Service (NUS) UUIDs (`6e400001-...`). If placeholders are detected, it automatically falls back to development UUIDs (`0000ffe0-...`).
 
 ### 2.2 Device Discovery & Advertisement Rules
 The laptop's scanner discovers target devices **strictly by the advertised `COMMS_UUID`**:
@@ -119,9 +121,9 @@ This implementation uses the official ESP32 BLE library included with the ESP32 
 // BLE Configuration (Must match laptop config.py / .env)
 // -----------------------------------------------------------------------------
 #define DEVICE_NAME            "ESP32-Reader-1"
-#define SERVICE_UUID           "0000ffe0-0000-1000-8000-00805f9b34fb"
-#define CHARACTERISTIC_RX_UUID "0000ffe1-0000-1000-8000-00805f9b34fb"
-#define CHARACTERISTIC_TX_UUID "0000ffe1-0000-1000-8000-00805f9b34fb"
+#define SERVICE_UUID           "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define CHARACTERISTIC_RX_UUID "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define CHARACTERISTIC_TX_UUID "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 // Pre-shared security token configured in backend/core/config.py
 const char* AUTH_TOKEN = "er_secure_token_2026";
@@ -417,10 +419,10 @@ class AttendanceBleServer(
     companion object {
         private const val TAG = "AttendanceBleServer"
 
-        // UUID configuration (must match laptop .env / config.py)
-        val SERVICE_UUID: UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
-        val RX_CHAR_UUID: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
-        val TX_CHAR_UUID: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
+        // Active Nordic UART Service (NUS) UUID configuration (matches laptop config.py / .env)
+        val SERVICE_UUID: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
+        val RX_CHAR_UUID: UUID = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e") // Laptop writes to Phone
+        val TX_CHAR_UUID: UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e") // Phone notifies Laptop
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         const val AUTH_TOKEN = "er_secure_token_2026"
@@ -470,25 +472,32 @@ class AttendanceBleServer(
 
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
 
-        // Single characteristic for development (Read/Write/Notify) or separate RX/TX
-        val commsChar = BluetoothGattCharacteristic(
+        // 1. RX Characteristic: Laptop writes commands to Phone
+        val rxChar = BluetoothGattCharacteristic(
             RX_CHAR_UUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE or
-            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
             BluetoothGattCharacteristic.PERMISSION_WRITE
         )
 
-        // Add 0x2902 CCCD Descriptor so laptop can enable notifications
+        // 2. TX Characteristic: Phone pushes notifications & events to Laptop
+        val txChar = BluetoothGattCharacteristic(
+            TX_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+
+        // Add 0x2902 CCCD Descriptor so laptop can subscribe to TX notifications
         val cccd = BluetoothGattDescriptor(
             CCCD_UUID,
             BluetoothGattDescriptor.PERMISSION_WRITE or BluetoothGattDescriptor.PERMISSION_READ
         )
-        commsChar.addDescriptor(cccd)
+        txChar.addDescriptor(cccd)
 
-        service.addCharacteristic(commsChar)
+        service.addCharacteristic(rxChar)
+        service.addCharacteristic(txChar)
         gattServer?.addService(service)
-        Log.i(TAG, "GATT Server configured with Service UUID: $SERVICE_UUID")
+        Log.i(TAG, "GATT Server configured with Service UUID: $SERVICE_UUID (RX=$RX_CHAR_UUID, TX=$TX_CHAR_UUID)")
     }
 
     // -------------------------------------------------------------------------
@@ -546,6 +555,9 @@ class AttendanceBleServer(
                 Log.i(TAG, "Laptop connected: ${device.address}")
                 connectedDevice = device
                 rxAccumulator.clear()
+                // IMPORTANT: Do NOT call gattServer?.connect(device, false) here!
+                // Calling connect() registers a persistent client-side handle in Android's Bluetooth stack,
+                // which prevents immediate disconnection and causes 20-30s supervision timeouts.
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "Laptop disconnected.")
                 connectedDevice = null
@@ -553,6 +565,25 @@ class AttendanceBleServer(
                 rxAccumulator.clear()
                 // Restart advertising to allow automatic reconnection
                 startAdvertising()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onDescriptorReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            descriptor: BluetoothGattDescriptor
+        ) {
+            if (descriptor.uuid == CCCD_UUID) {
+                val value = if (isSubscribed) {
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                } else {
+                    BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                }
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            } else {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
             }
         }
 
@@ -579,6 +610,16 @@ class AttendanceBleServer(
                     sendHandshake()
                 }
             }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, characteristic.value)
         }
 
         @SuppressLint("MissingPermission")
@@ -642,6 +683,19 @@ class AttendanceBleServer(
             "AUTO_SYNC_ACK" -> {
                 val autoSync = json.optBoolean("auto_sync", false)
                 Log.i(TAG, "Laptop AUTO_SYNC status updated: $autoSync")
+            }
+            "DISCONNECT_ACK" -> {
+                Log.i(TAG, "Laptop acknowledged DISCONNECT. Cleaning up link...")
+                connectedDevice?.let { dev ->
+                    try {
+                        gattServer?.cancelConnection(dev)
+                    } catch (e: SecurityException) {
+                        Log.e(TAG, "SecurityException on cancelConnection", e)
+                    }
+                }
+                connectedDevice = null
+                isSubscribed = false
+                startAdvertising()
             }
         }
     }
@@ -728,6 +782,70 @@ class AttendanceBleServer(
         }
         sendJson(ackObj)
     }
+
+    // -------------------------------------------------------------------------
+    // Graceful Disconnection (Bypasses 20-30s supervision timeout)
+    // -------------------------------------------------------------------------
+    @SuppressLint("MissingPermission")
+    fun requestDisconnect() {
+        if (connectedDevice == null) {
+            Log.w(TAG, "No device connected to disconnect.")
+            return
+        }
+        Log.i(TAG, "Requesting graceful disconnect from Laptop...")
+        val disconnectPayload = JSONObject().apply {
+            put("action", "DISCONNECT")
+        }
+        sendJson(disconnectPayload)
+        // Note: The Laptop will reply with {"action": "DISCONNECT_ACK"} and immediately sever the Link Layer connection.
+    }
+}
+```
+
+### 5.3 Android Background Service & App Swipe Lifecycle (`onTaskRemoved`)
+
+When running inside an Android `Service`, swiping away the app from the recent apps screen destroys the foreground activity hierarchy. To ensure the BLE link is torn down cleanly in $< 100\text{ ms}$ instead of stranding the connection in a 20–30 second Bluetooth supervision timeout:
+
+```kotlin
+package com.example.attendance.ble
+
+import android.app.Service
+import android.content.Intent
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+
+class AttendanceBleService : Service() {
+    companion object {
+        private const val TAG = "AttendanceBleService"
+    }
+
+    private var bleServer: AttendanceBleServer? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        bleServer = AttendanceBleServer(this) { json ->
+            Log.d(TAG, "Inbound packet from laptop: $json")
+        }
+        bleServer?.start()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        Log.i(TAG, "App swiped away by user. Sending DISCONNECT notification to Laptop...")
+
+        // Gracefully notify laptop so it issues LL_TERMINATE_IND immediately
+        bleServer?.requestDisconnect()
+
+        // Yield ~150ms for the radio TX FIFO to flush over BLE before closing the server
+        Handler(Looper.getMainLooper()).postDelayed({
+            bleServer?.stop()
+            stopSelf()
+        }, 150)
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
 }
 ```
 
@@ -788,6 +906,15 @@ sequenceDiagram
     App-->>Disp: Scan result (OK / DUPLICATE / UNREGISTERED / LATE_REJECTED)
     Disp-->>BLE: SCAN_ACK payload
     BLE->>Dev: Write to RX: {"action": "SCAN_ACK", "status": "OK", "student_name": "Ion Popescu"}\n
+
+    opt Graceful Disconnection Handshake (Bypasses 20-30s Supervision Timeout)
+        Dev->>BLE: Write to TX: {"action": "DISCONNECT"}\n
+        BLE->>Disp: dispatch(DISCONNECT)
+        Disp-->>BLE: {"action": "DISCONNECT_ACK", "status": "SUCCESS"}
+        BLE->>Dev: Write to RX: {"action": "DISCONNECT_ACK", "status": "SUCCESS"}\n
+        BLE->>Dev: LL_TERMINATE_IND (BleakClient.disconnect in <100ms)
+        Dev->>Dev: Reverts to DISCONNECTED state, restarts advertising
+    end
 ```
 
 ---
@@ -799,4 +926,5 @@ sequenceDiagram
 | **Laptop scanner does not find the device** | Service UUID is not included in the advertisement packet, or Bluetooth is disabled. | Ensure `pAdvertising->addServiceUUID(SERVICE_UUID)` is called on ESP32 or `addServiceUuid(...)` is in the Android advertise data. |
 | **Laptop connects but immediately disconnects** | `CONN_REQ` was not sent, or token was invalid. | Verify that the device pushes `CONN_REQ` with token `er_secure_token_2026` right after notifications are enabled on the CCCD descriptor. |
 | **JSON messages truncated or dropped** | Message exceeded BLE MTU and was not chunked, or was missing trailing `\n`. | Always append `\n` to every JSON payload. Call `BLEDevice::setMTU(517)` on ESP32 or chunk transmissions into $\le 500$ byte slices. |
+| **Phone disconnect hangs for 20–30 seconds before unblocking** | Device called `gattServer.connect(device, false)` on incoming Central connection, or connection dropped abruptly without handshake. | Never call `gattServer.connect()` for incoming connections; implement the `DISCONNECT` $\to$ `DISCONNECT_ACK` handshake so the Laptop terminates the BLE Link Layer instantly. |
 | **Windows BLE adapter error in logs** | Bluetooth adapter turned off or Windows Bluetooth radio disabled. | Enable Bluetooth in Windows Settings. Ensure no other application has locked the Bluetooth adapter in exclusive mode. |

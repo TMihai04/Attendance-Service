@@ -651,6 +651,11 @@ class BLEManager:
             try:
                 parsed = json.loads(line)
                 if not isinstance(parsed, dict) or str(parsed.get("action", "")).strip().upper() != "CONN_REQ":
+                    if isinstance(parsed, dict) and str(parsed.get("action", "")).strip().upper() == "DISCONNECT":
+                        logger.info(f"[BLEManager] Unauthenticated device on {ctx.port_label} requested DISCONNECT.")
+                        if self._loop and self._loop.is_running() and ctx.client:
+                            asyncio.run_coroutine_threadsafe(ctx.client.disconnect(), self._loop)
+                        return
                     logger.debug(f"[BLEManager] Dropping pre-handshake non-CONN_REQ packet from {ctx.port_label}: {line}")
                     return
             except Exception:
@@ -704,7 +709,32 @@ class BLEManager:
                 parsed_msg = json.loads(line)
                 if isinstance(parsed_msg, dict):
                     act = str(parsed_msg.get("action", "")).strip().upper()
-                    if act == "AUTO_SYNC_ON":
+                    if act == "DISCONNECT":
+                        logger.info(f"[BLEManager] Client on {ctx.port_label} requested graceful DISCONNECT.")
+                        response_str = self.dispatcher.dispatch_raw(line)
+
+                        async def _graceful_disconnect():
+                            try:
+                                if response_str and ctx.rx_char and ctx.client and ctx.client.is_connected:
+                                    payload = (response_str.strip() + "\n").encode("utf-8")
+                                    await ctx.client.write_gatt_char(ctx.rx_char, payload, response=ctx.write_response)
+                            except Exception as write_err:
+                                logger.debug(f"[BLEManager] Error writing DISCONNECT_ACK on {ctx.port_label}: {write_err}")
+
+                            # Brief 100ms pause to ensure radio packet flush
+                            await asyncio.sleep(0.1)
+
+                            try:
+                                if ctx.client and getattr(ctx.client, "is_connected", False):
+                                    await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                            except Exception:
+                                pass
+                            self._cleanup_device(ctx.address)
+
+                        if self._loop and self._loop.is_running():
+                            asyncio.run_coroutine_threadsafe(_graceful_disconnect(), self._loop)
+                        return
+                    elif act == "AUTO_SYNC_ON":
                         ctx.auto_sync_enabled = True
                         logger.info(f"[BLEManager] AUTO_SYNC enabled for {ctx.port_label}")
                     elif act == "AUTO_SYNC_OFF":
