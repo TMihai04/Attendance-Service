@@ -49,13 +49,6 @@ A local `.env` file in the project root allows customizing ports, tokens, and BL
 
 If it does not already exist, create a `.env` file in the project root:
 ```env
-# Bluetooth Low Energy (BLE) Service UUID
-# Leave as <COMMS_UUID_HERE> or blank to use the standard development UUID
-COMMS_UUID=<COMMS_UUID_HERE>
-
-COMMS_CHAR_RX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-COMMS_CHAR_TX_UUID=0000ffe1-0000-1000-8000-00805f9b34fb
-
 # Pre-Shared Authentication Token (Must match ESP32 & Phone firmware)
 DEVICE_AUTH_TOKEN=er_secure_token_2026
 
@@ -64,6 +57,12 @@ ENABLE_SERIAL=false
 
 LAPTOP_NAME=Laptop-Name
 DEFAULT_ROOM=Room
+
+# Bluetooth Low Energy (BLE) Configuration
+# Active default: Nordic UART Service (NUS)
+# COMMS_UUID=6e400001-b5a3-f393-e0a9-e50e24dcca9e
+# COMMS_CHAR_RX_UUID=6e400002-b5a3-f393-e0a9-e50e24dcca9e
+# COMMS_CHAR_TX_UUID=6e400003-b5a3-f393-e0a9-e50e24dcca9e
 
 # SQLite Database Location (Defaults to attendance.db in project root)
 # RFID_DB_PATH=attendance.db
@@ -132,11 +131,13 @@ uv run main.py --headless --debug
 
 ## 5. Troubleshooting & FAQs
 
-### Q: Why do I see a warning about `COMMS_UUID` using a fallback?
-```text
-[BLEManager] Placeholder UUID detected ('<COMMS_UUID_HERE>'). Using standard development BLE Service UUID: 0000ffe0-0000-1000-8000-00805f9b34fb
-```
-This is expected behavior. If your `.env` contains `<COMMS_UUID_HERE>`, the app safely falls back to the standard development UUID (`0000ffe0-...`). Once you generate a production UUID, replace `<COMMS_UUID_HERE>` in `.env`.
+### Q: What BLE UUIDs does the desktop application expect?
+The application defaults to the standard **Nordic UART Service (NUS)** UUID profile:
+- **Service (`COMMS_UUID`)**: `6e400001-b5a3-f393-e0a9-e50e24dcca9e`
+- **RX (`COMMS_CHAR_RX_UUID`)**: `6e400002-b5a3-f393-e0a9-e50e24dcca9e` (Laptop writes to peripheral)
+- **TX (`COMMS_CHAR_TX_UUID`)**: `6e400003-b5a3-f393-e0a9-e50e24dcca9e` (Peripheral notifies laptop)
+
+If a `<COMMS_UUID_HERE>` placeholder is configured, it falls back to the development service UUID (`0000ffe0-0000-1000-8000-00805f9b34fb`). See [`BLE_setup.md`](BLE_setup.md) for full configuration and firmware code.
 
 ### Q: Why is my BLE device not appearing in the app?
 1. Check that the ESP32 or Phone advertises the matching Service UUID (`COMMS_UUID`). See [`BLE_setup.md`](BLE_setup.md) for full implementation details.

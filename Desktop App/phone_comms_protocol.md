@@ -44,8 +44,9 @@ sequenceDiagram
 
 ### 1.1 Physical & Virtual Transport Mechanics
 - **Transport Mediums**:
-  1. **TCP Socket Bridge (Default & Recommended)**: Connects to `127.0.0.1:8888` via TCP stream. Used by the emulator without requiring virtual COM port drivers or Bluetooth dongles.
-  2. **Serial Connection**: Standard COM port (`COMx` on Windows, `/dev/ttyUSBx` or `/dev/rfcommx` on Linux) at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1).
+  1. **Bluetooth Low Energy (BLE - Primary Production Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (Phone GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full architectural details and Kotlin implementation.
+  2. **TCP Socket Bridge (Development & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by `emulators/phone_emulator.py` without requiring virtual COM port drivers or Bluetooth dongles.
+  3. **Serial Connection**: Standard COM port (`COMx` on Windows, `/dev/ttyUSBx` or `/dev/rfcommx` on Linux) at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1).
 - **Line Framing**: Every message is serialized as a single UTF-8 encoded **JSON object terminated by a single newline character (`\n`)**.
 - **Pre-Handshake Silent Gating**:
   - Before a valid `CONN_REQ` is processed and authenticated, the Laptop silently discards any incoming traffic (protecting against bootloader noise, pairing garbage, or unauthorized clients).
@@ -1015,6 +1016,38 @@ Retrieves a lightweight mapping of all registered RFID tags and student names.
       "student_name": "Bob Smith"
     }
   ]
+}
+```
+
+---
+
+### 3.16 `DISCONNECT` (Graceful Connection Teardown)
+
+#### Description
+Initiates a graceful client-side disconnection. When received, the Laptop sends `DISCONNECT_ACK` back to the Phone, waits ~100ms for packet transmission, and immediately severs the Link Layer connection (`LL_TERMINATE_IND`). This cleanly bypasses the 20–30s BLE supervision timeout.
+
+#### Parameters
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | `"DISCONNECT"` | Must be exactly `"DISCONNECT"`. |
+
+#### Accepted Responses (`action: "DISCONNECT_ACK"`)
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"DISCONNECT_ACK"` |
+| `status` | `string` | `"SUCCESS"` |
+
+#### Wire Example
+**Request (Phone $\to$ Laptop):**
+```json
+{"action": "DISCONNECT"}
+```
+
+**Response (Laptop $\to$ Phone):**
+```json
+{
+  "action": "DISCONNECT_ACK",
+  "status": "SUCCESS"
 }
 ```
 

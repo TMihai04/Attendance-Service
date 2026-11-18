@@ -219,7 +219,12 @@ class SerialWorker(threading.Thread):
                         p_msg = json.loads(line_str)
                         if isinstance(p_msg, dict):
                             act = str(p_msg.get("action", "")).strip().upper()
-                            if act == "AUTO_SYNC_ON":
+                            if act == "DISCONNECT":
+                                response_str = self.dispatcher.dispatch_raw(line_str)
+                                self.send_line(response_str)
+                                self.stop()
+                                break
+                            elif act == "AUTO_SYNC_ON":
                                 self.auto_sync_enabled = True
                             elif act == "AUTO_SYNC_OFF":
                                 self.auto_sync_enabled = False

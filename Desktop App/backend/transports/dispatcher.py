@@ -51,6 +51,7 @@ class ActionDispatcher:
             "GET_COMPACT_ROSTER": self._handle_get_compact_roster,
             "AUTO_SYNC_ON": self._handle_auto_sync_on,
             "AUTO_SYNC_OFF": self._handle_auto_sync_off,
+            "DISCONNECT": self._handle_disconnect,
         }
 
     def dispatch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -175,6 +176,13 @@ class ActionDispatcher:
         return {
             "action": "AUTO_SYNC_ACK",
             "auto_sync": False,
+            "status": "SUCCESS",
+        }
+
+    def _handle_disconnect(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Handles graceful client-initiated disconnect request."""
+        return {
+            "action": "DISCONNECT_ACK",
             "status": "SUCCESS",
         }
 

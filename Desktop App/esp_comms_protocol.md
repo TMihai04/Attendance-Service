@@ -53,8 +53,10 @@ The ESP32 is a resource-constrained embedded microcontroller (typically 520 KB S
 4. **Live Cross-Device Attendance Synchronization**: When an active session is running across multiple scanning devices (e.g. multiple ESP32s or phone apps), any scan recorded by the laptop is pushed to the ESP32 via `ATTENDANCE_RECORDED`. The ESP32 adds the student serial to its local in-RAM `active_attendances` set so its autonomous duplicate detection remains accurate in real time.
 
 ### 1.2 Physical & Virtual Transport Mechanics
-- **Serial Connection (Production Hardware)**: Silicon Labs CP2102 or CH340 USB-to-UART bridge running at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1).
-- **TCP Socket Bridge (Testing & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by `emulators/esp32_emulator.py`.
+- **Transport Mediums**:
+  1. **Bluetooth Low Energy (BLE - Primary Wireless Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (ESP32 GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full C++ firmware code.
+  2. **Serial Connection (USB Hardware Transport)**: Silicon Labs CP2102 or CH340 USB-to-UART bridge running at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1). Enabled via `--serial` CLI flag or `ENABLE_SERIAL=true` in `.env`.
+  3. **TCP Socket Bridge (Testing & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by `emulators/esp32_emulator.py`.
 - **Line Framing**: Every message is serialized as a single UTF-8 encoded **JSON object terminated by a single newline character (`\n`)**.
 - **Pre-Handshake Silent Gating**:
   - The Laptop's background serial worker silently discards incoming bytes until a valid `CONN_REQ` is verified.
@@ -335,6 +337,38 @@ Allows the microcontroller to poll or refresh its complete in-memory compact ros
     {"rfid": "CARD-002", "serial": "202402"},
     {"rfid": "CARD-003", "serial": "202403"}
   ]
+}
+```
+
+---
+
+### 3.5 `DISCONNECT` (Graceful Connection Teardown Handshake)
+
+#### Description
+Initiates a graceful client-side disconnection. When received over serial (or BLE), the Laptop replies with `DISCONNECT_ACK`, waits ~100ms for transmission buffer flushing, and cleanly terminates the connection worker or link layer connection.
+
+#### Parameters
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | `"DISCONNECT"` | Must be exactly `"DISCONNECT"`. |
+
+#### Accepted Responses (`action: "DISCONNECT_ACK"`)
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"DISCONNECT_ACK"` |
+| `status` | `string` | `"SUCCESS"` |
+
+#### Wire Example
+**Request (ESP32 $\to$ Laptop):**
+```json
+{"action": "DISCONNECT"}
+```
+
+**Response (Laptop $\to$ ESP32):**
+```json
+{
+  "action": "DISCONNECT_ACK",
+  "status": "SUCCESS"
 }
 ```
 
