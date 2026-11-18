@@ -1,6 +1,7 @@
 package com.orinj.attendance.utils
 
 import android.Manifest
+import androidx.datastore.preferences.core.stringPreferencesKey
 
 object Constants {
     object Db {
@@ -24,5 +25,12 @@ object Constants {
         const val LAPTOP_ANNOUNCE = "LAPTOP_ANNOUNCE"
         const val CONN_REQ = "CONN_REQ"
         const val CONN_ACK = "CONN_ACK"
+        const val DISCONNECT_REQ = "DISCONNECT"
+        const val DISCONNECT_ACK = "DISCONNECT_ACK"
+    }
+
+    object Preferences {
+        const val DOCUMENT_BLE = "ble_config"
+        val APP_ID = stringPreferencesKey("app_id")
     }
 }

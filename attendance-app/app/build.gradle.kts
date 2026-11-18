@@ -64,4 +64,7 @@ dependencies {
 
     // Gson
     implementation(libs.google.gson)
+
+    // DataStore
+    implementation(libs.androidx.datastore.preferences)
 }

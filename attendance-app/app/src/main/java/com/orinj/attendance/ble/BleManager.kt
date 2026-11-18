@@ -16,17 +16,18 @@ import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
-import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.google.gson.JsonParseException
-import com.orinj.attendance.ble.message.MessageDeserializer
-import com.orinj.attendance.ble.request.AuthRequest
-import com.orinj.attendance.ble.request.LaptopAnnounce
+import com.orinj.attendance.ble.message.MessageJSONable
+import com.orinj.attendance.utils.Constants
+import com.orinj.attendance.utils.datastore
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
 import java.util.UUID
 
 object BleManager {
@@ -34,10 +35,12 @@ object BleManager {
     var isAdvertising: Boolean by mutableStateOf(false)
     var isConnected: Boolean by mutableStateOf(false)
 
+    private var appId: String? = null
     private var bluetoothManager: BluetoothManager? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var gattServer: BluetoothGattServer? = null
+    private var bleWorker: BleBackgroundWorker? = null
 
     private val SERVICE_UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     private val CHARACTERISTIC_UUID_RX = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
@@ -60,7 +63,7 @@ object BleManager {
         override fun onStartFailure(errorCode: Int) {
             super.onStartFailure(errorCode)
 
-            Log.w(TAG, "Failed to start advertiser")
+            Log.w(TAG, "Failed to start advertiser - code: $errorCode")
             isAdvertising = false
         }
     }
@@ -79,6 +82,13 @@ object BleManager {
             }
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                bleWorker = BleBackgroundWorker(
+                    gattServer = gattServer!!,
+                    serviceUuid = SERVICE_UUID,
+                    characteristicUuid = CHARACTERISTIC_UUID_TX,
+                    appId = appId!!,
+                )
+
                 startAdvertising()
             }
         }
@@ -92,6 +102,7 @@ object BleManager {
             Log.d(TAG, "status GATT_SUCCESS: ${status == BluetoothGatt.GATT_SUCCESS}")
             Log.d(TAG, "status: $status")
             Log.d(TAG, "state: $newState")
+            Log.d(TAG, "mac: ${device.address}")
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     if (connectedDevice == device) return
@@ -103,7 +114,6 @@ object BleManager {
 
                     isConnected = true
                     connectedDevice = device
-                    gattServer?.connect(device, false)
                     stopAdvertising()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
@@ -148,7 +158,7 @@ object BleManager {
                         requestId,
                         BluetoothGatt.GATT_SUCCESS,
                         offset,
-                        byteArrayOf(0x00.toByte())
+                        null //byteArrayOf(0x00.toByte())
                     )
                 }
             } else {
@@ -258,7 +268,6 @@ object BleManager {
                 )
             }
 
-            // Might not be needed if `responseNeeded` is always false
             if (responseNeeded) {
                 Log.d(TAG, "Sent back response in CharacteristicWriteRequest()")
                 gattServer?.sendResponse(
@@ -273,49 +282,7 @@ object BleManager {
             val jsonString = value?.decodeToString()
             Log.d(TAG, "r=$requestId, ch=${characteristic?.uuid}, pw=$preparedWrite, rn=$responseNeeded, of=$offset, v=$jsonString")
 
-            // TODO: Move other comm logic elsewhere (background)
-            try {
-                val json = MessageDeserializer.fromJson(jsonString ?: "{\"action\": \"NULL\"}")
-                if (!hasDeviceAnnouncedItself && json !is LaptopAnnounce) {
-                    Log.w(TAG, "First device message is not 'LAPTOP_ANNOUNCE'")
-                    disconnectDevice()
-                } else {
-                    if (!isAuthenticated) {
-                        Log.d(TAG, "Connected device announced itself")
-                        hasDeviceAnnouncedItself = true
-
-                        val authReqJson = AuthRequest().toJson()
-                        val charRx = gattServer?.getService(SERVICE_UUID)
-                            ?.getCharacteristic(CHARACTERISTIC_UUID_TX)!!
-                        Log.d(TAG, "Sending: $authReqJson")
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            gattServer?.notifyCharacteristicChanged(
-                                device,
-                                charRx,
-                                false,
-                                authReqJson.encodeToByteArray()
-                            )
-                        } else {
-                            @Suppress("DEPRECATION")
-                            characteristic!!.value = authReqJson.encodeToByteArray()
-                            @Suppress("DEPRECATION")
-                            gattServer?.notifyCharacteristicChanged(
-                                device,
-                                charRx,
-                                false
-                            )
-                        }
-
-                        isAuthenticated = true
-                    } else {
-                        val jsonObject = MessageDeserializer.fromJson(jsonString!!)
-                        Log.d(TAG, "jsonObject: ${jsonObject::class.simpleName}")
-                    }
-                }
-            } catch (e: JsonParseException) {
-                disconnectDevice()
-                e.message?.let { Log.e(TAG, it) }
-            }
+            bleWorker?.handleRequest(device, value)
         }
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
@@ -331,7 +298,8 @@ object BleManager {
         }
     }
 
-    fun init(context: Context) {
+    suspend fun init(context: Context) {
+        appId = context.datastore.data.map { preferences -> preferences[Constants.Preferences.APP_ID] }.first()
         bluetoothManager = context.getSystemService(BluetoothManager::class.java)
         bluetoothAdapter = bluetoothManager?.adapter
         advertiser = bluetoothAdapter?.bluetoothLeAdvertiser
@@ -341,6 +309,14 @@ object BleManager {
     }
 
     fun canAdvertise(): Boolean = bluetoothAdapter?.isEnabled == true && advertiser != null && !isConnected
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun sendMessage(message: MessageJSONable): Boolean {
+        if (connectedDevice == null) return false
+
+        bleWorker?.sendRequest(connectedDevice!!, message) ?: return false
+        return true
+    }
 
     fun startAdvertising() {
         if (!canAdvertise()) return
@@ -431,7 +407,7 @@ object BleManager {
 
         disconnectDevice()
         try {
-            gattServer?.close()
+            gattServer?.close().let { bleWorker = null }
             gattServer = null
         } catch (e: SecurityException) {
             e.message?.let { Log.e(TAG, it) }
@@ -448,7 +424,8 @@ object BleManager {
 
             try {
                 Log.d(TAG, "Canceling device connection from server")
-                gattServer?.cancelConnection(it)
+
+                bleWorker?.disconnectDevice(it)
             } catch (e: SecurityException) {
                 e.message?.let { Log.e(TAG, it) }
             }

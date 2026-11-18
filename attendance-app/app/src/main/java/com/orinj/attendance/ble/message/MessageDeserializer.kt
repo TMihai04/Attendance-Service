@@ -6,8 +6,10 @@ import com.google.gson.JsonDeserializer
 import com.google.gson.JsonElement
 import com.google.gson.JsonParseException
 import com.orinj.attendance.ble.request.AuthRequest
+import com.orinj.attendance.ble.request.DisconnectRequest
 import com.orinj.attendance.ble.request.LaptopAnnounce
 import com.orinj.attendance.ble.response.AuthAck
+import com.orinj.attendance.ble.response.DisconnectAck
 import com.orinj.attendance.utils.Constants
 import java.lang.reflect.Type
 
@@ -22,6 +24,8 @@ class MessageDeserializer : JsonDeserializer<MessageJSONable> {
             Constants.BleAction.LAPTOP_ANNOUNCE -> LaptopAnnounce::class.java
             Constants.BleAction.CONN_REQ -> AuthRequest::class.java
             Constants.BleAction.CONN_ACK -> AuthAck::class.java
+            Constants.BleAction.DISCONNECT_REQ -> DisconnectRequest::class.java
+            Constants.BleAction.DISCONNECT_ACK -> DisconnectAck::class.java
             else -> throw JsonParseException("Unknown action: $action")
         }
 
