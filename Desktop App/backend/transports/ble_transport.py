@@ -67,6 +67,7 @@ class BleDeviceContext:
     port_label: str
     device_type: Optional[str] = None
     device_id: Optional[str] = None
+    device_name: Optional[str] = None
     is_authenticated: bool = False
     assigned_session_id: Optional[str] = None
     assigned_session_title: Optional[str] = None
@@ -264,8 +265,9 @@ class BLEManager:
 
             # Classify device as ESP32 or Phone based on name and manufacturer payload
             is_esp = bool(
-                name.upper().startswith("ESP")
-                or name.upper().startswith("READER")
+                "ESP" in name.upper()
+                or "READER" in name.upper()
+                or addr in self.discovered_esps
                 or (adv and adv.manufacturer_data and any(k in (0xFFFF, 65535) for k in adv.manufacturer_data))
             )
 
@@ -280,7 +282,8 @@ class BLEManager:
                 if "[BUSY]" in name.upper() or "BUSY" in name.upper():
                     is_busy = True
 
-                friendly_name = name if (name and name != addr) else (f"ESP32 ({addr[-5:]})" if len(addr) >= 5 else "ESP32 Scanner")
+                prev_name = self.discovered_esps.get(addr, {}).get("name")
+                friendly_name = name if (name and name != addr) else (prev_name or (f"ESP32 ({addr[-5:]})" if len(addr) >= 5 else "ESP32 Scanner"))
                 with self._registry_lock:
                     self.discovered_esps[addr] = {
                         "address": addr,
@@ -314,23 +317,6 @@ class BLEManager:
                 # Phones: auto-connect link layer so teacher can receive LAPTOP_ANNOUNCE
                 # Cooldown strictly prevents immediate auto-reconnect loops when manually disconnected
                 if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 5.0:
-                    continue
-
-                # If an active, authenticated connection already exists for this device name, skip duplicate connect
-                is_already_auth = False
-                if name and name != addr:
-                    with self._registry_lock:
-                        for existing_ctx in self.devices.values():
-                            existing_name = getattr(existing_ctx, "port_label", "").replace("BLE:", "").strip()
-                            if (
-                                existing_name.lower() == name.lower()
-                                and existing_ctx.is_authenticated
-                                and existing_ctx.client
-                                and getattr(existing_ctx.client, "is_connected", False)
-                            ):
-                                is_already_auth = True
-                                break
-                if is_already_auth:
                     continue
 
                 with self._registry_lock:
@@ -435,6 +421,10 @@ class BLEManager:
         addr = getattr(ble_device, "address", str(ble_device))
         name = getattr(ble_device, "name", None) or addr
         port_label = f"BLE:{name}"
+        with self._registry_lock:
+            existing_labels = {ctx.port_label for ctx in self.devices.values() if ctx.address != addr}
+            if port_label in existing_labels:
+                port_label = f"BLE:{name} ({addr[-5:]})" if len(addr) >= 5 else f"BLE:{name} ({addr})"
 
         # Deduplicate existing unauthenticated connections for the same device name
         await self._deduplicate_device_by_name(name, addr)
@@ -523,6 +513,13 @@ class BLEManager:
 
             logger.info(f"[BLEManager] Connected to {port_label}. Subscribing to notifications...")
 
+            # Dump discovered services for clear diagnostic visibility
+            services_summary = []
+            for s in client.services:
+                c_info = [f"{c.uuid} [{','.join(c.properties)}]" for c in s.characteristics]
+                services_summary.append(f"{s.uuid} -> {c_info}")
+            logger.info(f"[BLEManager] GATT services discovered on {port_label}: {'; '.join(services_summary)}")
+
             # Automatically resolve TX and RX characteristics from target service
             target_service = None
             for s in client.services:
@@ -545,6 +542,19 @@ class BLEManager:
                         if "write" in c.properties or "write-without-response" in c.properties:
                             rx_char = c.uuid
                             break
+            else:
+                logger.warning(
+                    f"[BLEManager] Service UUID {self.service_uuid} not found in GATT table of {port_label}. "
+                    "Searching other custom services for notify/write characteristics..."
+                )
+                for s in client.services:
+                    if s.uuid.lower().startswith("00001800") or s.uuid.lower().startswith("00001801"):
+                        continue
+                    for c in s.characteristics:
+                        if "notify" in c.properties or "indicate" in c.properties:
+                            tx_char = c.uuid
+                        if "write" in c.properties or "write-without-response" in c.properties:
+                            rx_char = c.uuid
 
             ctx.tx_char = tx_char
             ctx.rx_char = rx_char
@@ -559,6 +569,7 @@ class BLEManager:
             except Exception as notify_err:
                 logger.warning(
                     f"[BLEManager] Could not subscribe to {tx_char} on {port_label}: {notify_err}. "
+                    f"Discovered GATT services: {'; '.join(services_summary)}. "
                     "Terminating broken connection to free peripheral slot."
                 )
                 try:
@@ -666,6 +677,8 @@ class BLEManager:
                 ctx.is_authenticated = True
                 ctx.device_type = str(response.get("device_type", "")).strip().upper()
                 ctx.device_id = str(parsed.get("device_id", ctx.port_label))
+                raw_name = parsed.get("device_name")
+                ctx.device_name = str(raw_name).strip() if raw_name else None
 
                 # Deduplicate by device_id: if an older connection exists with the same device_id, clean it up
                 stale_auth_addrs = []
@@ -697,6 +710,7 @@ class BLEManager:
                         is_connected=True,
                         timestamp=get_current_epoch(),
                         device_id=ctx.device_id,
+                        display_name=ctx.device_name,
                     )
                 )
                 logger.info(f"[BLEManager] Authenticated {ctx.device_type} on {ctx.port_label}")
@@ -797,6 +811,7 @@ class BLEManager:
                     is_connected=False,
                     timestamp=get_current_epoch(),
                     device_id=ctx.device_id,
+                    display_name=ctx.device_name,
                 )
             )
             logger.info(f"[BLEManager] Disconnected {dev_type} on {ctx.port_label}")
@@ -942,11 +957,11 @@ class BLEManager:
     # -------------------------------------------------------------------------
 
     def send_to_port(self, port: str, payload: Dict[str, Any]) -> bool:
-        """Sends a JSON payload to a specific BLE device matching port_label."""
+        """Sends a JSON payload to a specific BLE device matching port_label, device_id, or address."""
         msg = json.dumps(payload)
         with self._registry_lock:
             for ctx in self.devices.values():
-                if ctx.port_label == port and ctx.is_authenticated:
+                if (ctx.port_label == port or ctx.device_id == port or ctx.address == port) and ctx.is_authenticated:
                     self._write_raw(ctx, msg)
                     return True
         return False
@@ -999,7 +1014,7 @@ class BLEManager:
         """Updates the tracked session running on a specific BLE worker."""
         with self._registry_lock:
             for ctx in self.devices.values():
-                if ctx.port_label == port:
+                if ctx.port_label == port or ctx.device_id == port or ctx.address == port:
                     ctx.assigned_session_id = session_id
                     ctx.assigned_session_title = title
                     ctx.assigned_session_end = scheduled_end
@@ -1014,6 +1029,7 @@ class BLEManager:
                         "device_type": "ESP32",
                         "port": ctx.port_label,
                         "device_id": ctx.device_id,
+                        "display_name": ctx.device_name,
                         "is_authenticated": True,
                         "assigned_session_id": ctx.assigned_session_id,
                         "assigned_session_title": ctx.assigned_session_title,
@@ -1031,6 +1047,7 @@ class BLEManager:
                         "device_type": "PHONE",
                         "port": ctx.port_label,
                         "device_id": ctx.device_id,
+                        "display_name": ctx.device_name,
                         "is_authenticated": True,
                     })
         return phones

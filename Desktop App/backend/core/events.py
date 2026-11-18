@@ -181,6 +181,7 @@ class DeviceConnectionEvent:
     is_connected: bool
     timestamp: int
     device_id: Optional[str] = None
+    display_name: Optional[str] = None
 
 
 @dataclass

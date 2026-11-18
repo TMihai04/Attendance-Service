@@ -123,6 +123,7 @@ class SerialWorker(threading.Thread):
         self.is_authenticated = False
         self.device_type: Optional[str] = None
         self.device_id: Optional[str] = None
+        self.device_name: Optional[str] = None
         self.assigned_session_id: Optional[str] = None
         self.assigned_session_title: Optional[str] = None
         self.assigned_session_end: Optional[int] = None
@@ -188,6 +189,8 @@ class SerialWorker(threading.Thread):
                         self.is_authenticated = True
                         self.device_type = str(response.get("device_type", "")).strip().upper()
                         self.device_id = str(parsed.get("device_id", self.port))
+                        raw_name = parsed.get("device_name")
+                        self.device_name = str(raw_name).strip() if raw_name else None
                         active_sess = response.get("active_session")
                         if isinstance(active_sess, dict):
                             self.assigned_session_id = active_sess.get("session_id")
@@ -204,6 +207,7 @@ class SerialWorker(threading.Thread):
                                 is_connected=True,
                                 timestamp=get_current_epoch(),
                                 device_id=self.device_id,
+                                display_name=self.device_name,
                             )
                         )
                         logger.info(
@@ -290,6 +294,7 @@ class SerialWorker(threading.Thread):
                     is_connected=False,
                     timestamp=get_current_epoch(),
                     device_id=self.device_id,
+                    display_name=self.device_name,
                 )
             )
             logger.info(f"[{self.name}] Disconnected {dev_name} on {self.port}.")
@@ -485,6 +490,7 @@ class SerialManager:
                         "device_type": "ESP32",
                         "port": port,
                         "device_id": getattr(worker, "device_id", port),
+                        "display_name": getattr(worker, "device_name", None),
                         "is_authenticated": True,
                         "assigned_session_id": getattr(worker, "assigned_session_id", None),
                         "assigned_session_title": getattr(worker, "assigned_session_title", None),
@@ -502,6 +508,7 @@ class SerialManager:
                         "device_type": "PHONE",
                         "port": port,
                         "device_id": getattr(worker, "device_id", port),
+                        "display_name": getattr(worker, "device_name", None),
                         "is_authenticated": True,
                     })
         return phones
@@ -559,6 +566,8 @@ class SerialManager:
                     devices.append({
                         "device_type": worker.device_type,
                         "port": port,
+                        "device_id": getattr(worker, "device_id", port),
+                        "display_name": getattr(worker, "device_name", None),
                         "is_authenticated": True,
                         "assigned_session_id": getattr(worker, "assigned_session_id", None),
                         "assigned_session_title": getattr(worker, "assigned_session_title", None),

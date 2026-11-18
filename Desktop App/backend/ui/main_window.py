@@ -400,6 +400,7 @@ class MainWindow(QMainWindow):
             is_connected=event.is_connected,
             port=event.port,
             device_id=getattr(event, "device_id", None),
+            display_name=getattr(event, "display_name", None),
         )
         has_serial = bool(self.app.serial_manager and getattr(self.app.serial_manager, "workers", None))
         has_ble = bool(getattr(self.app, "ble_manager", None) and getattr(self.app.ble_manager, "devices", None))

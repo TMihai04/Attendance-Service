@@ -398,6 +398,126 @@ class EditStudentDialog(QDialog):
         self.accept()
 
 
+class AddStudentDialog(QDialog):
+    """Dialog to register a new student with Full Name, Serial Number, Faculty, and RFID."""
+
+    def __init__(self, student_service: StudentService, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.student_service = student_service
+
+        self.setWindowTitle("Add New Student")
+        self.setFixedWidth(400)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: #1e1e1e;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+            }}
+            QLabel {{
+                color: #cbd5e1;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QLineEdit {{
+                background-color: #252526;
+                border: 1px solid #3c3c3c;
+                border-radius: 6px;
+                color: #ffffff;
+                padding: 6px 10px;
+                font-size: 12px;
+            }}
+            QLineEdit:focus {{
+                border-color: #3b82f6;
+            }}
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(10)
+
+        title_lbl = QLabel("Register New Student")
+        title_lbl.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        layout.addWidget(title_lbl)
+
+        layout.addWidget(QLabel("Full Name:"))
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("e.g. John Doe")
+        self.name_input.returnPressed.connect(self._on_register_clicked)
+        layout.addWidget(self.name_input)
+
+        layout.addWidget(QLabel("Student Serial Number:"))
+        self.serial_input = QLineEdit()
+        self.serial_input.setPlaceholderText("e.g. 12345 or CS-101")
+        self.serial_input.returnPressed.connect(self._on_register_clicked)
+        layout.addWidget(self.serial_input)
+
+        layout.addWidget(QLabel("Faculty / Department:"))
+        self.faculty_input = QLineEdit()
+        self.faculty_input.setPlaceholderText("e.g. Automation & Computers")
+        self.faculty_input.returnPressed.connect(self._on_register_clicked)
+        layout.addWidget(self.faculty_input)
+
+        layout.addWidget(QLabel("RFID Card UID:"))
+        self.rfid_input = QLineEdit()
+        self.rfid_input.setPlaceholderText("e.g. 83B0A837")
+        self.rfid_input.textEdited.connect(self._on_rfid_edited)
+        self.rfid_input.returnPressed.connect(self._on_register_clicked)
+        layout.addWidget(self.rfid_input)
+
+        layout.addSpacing(6)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setFixedSize(90, 32)
+        self.cancel_btn.setAutoDefault(False)
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.register_btn = QPushButton("Register")
+        self.register_btn.setObjectName("primaryButton")
+        self.register_btn.setFixedSize(90, 32)
+        self.register_btn.setDefault(True)
+        self.register_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.register_btn.clicked.connect(self._on_register_clicked)
+        btn_row.addWidget(self.register_btn)
+
+        layout.addLayout(btn_row)
+
+    def _on_rfid_edited(self, text: str) -> None:
+        pos = self.rfid_input.cursorPosition()
+        self.rfid_input.setText(text.upper())
+        self.rfid_input.setCursorPosition(pos)
+
+    def _on_register_clicked(self) -> None:
+        name = self.name_input.text().strip()
+        serial = self.serial_input.text().strip()
+        faculty = self.faculty_input.text().strip()
+        rfid = self.rfid_input.text().strip().upper()
+
+        if not name or not serial or not faculty or not rfid:
+            QMessageBox.warning(self, "Validation", "All fields (Full Name, Serial Number, Faculty, and RFID) are required.")
+            return
+
+        res = self.student_service.register_student(
+            rfid=rfid,
+            student_serial_number=serial,
+            student_name=name,
+            faculty=faculty,
+        )
+
+        if res.get("status") == "ERROR":
+            QMessageBox.warning(self, "Registration Error", res.get("message", "Failed to register student."))
+            return
+
+        if res.get("status") == "ALREADY_REGISTERED":
+            QMessageBox.information(self, "Already Registered", res.get("message", "This RFID card is already assigned to this student."))
+
+        self.accept()
+
+
 class StudentsView(QWidget):
     """
     Students Registry View:
@@ -457,6 +577,28 @@ class StudentsView(QWidget):
         """)
         self.remove_inactive_btn.clicked.connect(self._on_remove_inactive_clicked)
         header_row.addWidget(self.remove_inactive_btn)
+
+        self.add_student_btn = QPushButton("+ Add Student")
+        self.add_student_btn.setObjectName("primaryButton")
+        self.add_student_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_student_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #172554;
+                border: 1px solid #1e40af;
+                border-radius: 6px;
+                padding: 6px 14px;
+                color: #93c5fd;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #1d4ed8;
+                border-color: #3b82f6;
+                color: #ffffff;
+            }
+        """)
+        self.add_student_btn.clicked.connect(self._on_add_student_clicked)
+        header_row.addWidget(self.add_student_btn)
 
         layout.addLayout(header_row)
 
@@ -686,6 +828,12 @@ class StudentsView(QWidget):
 
     def _open_edit_dialog(self, serial_num: str, name: str, faculty: str) -> None:
         dialog = EditStudentDialog(serial_num, name, faculty, self.student_service, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh()
+            self.student_changed.emit()
+
+    def _on_add_student_clicked(self) -> None:
+        dialog = AddStudentDialog(self.student_service, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh()
             self.student_changed.emit()

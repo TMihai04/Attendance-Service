@@ -406,6 +406,39 @@ class SidebarWidget(QWidget):
                 self._connecting_esps.discard(addr)
         self.update_esp_devices(self._esps_info)
 
+    @staticmethod
+    def _disambiguate_labels(devices: List[Dict[str, Any]], default_type: str = "Device") -> List[str]:
+        """
+        Computes display labels for a list of devices.
+        Uses 'display_name' (device_name) if available, falling back to 'device_id'.
+        If multiple devices share the same base name, the first keeps the name,
+        and subsequent ones are numbered (2), (3), etc. according to connection order.
+        """
+        from collections import Counter
+
+        base_names = []
+        for d in devices:
+            port = d.get("port", "")
+            name = d.get("display_name") or d.get("device_name") or d.get("device_id")
+            if not name:
+                name = f"{default_type} ({port})" if port else default_type
+            base_names.append(str(name).strip())
+
+        counts = Counter(base_names)
+        seen: Dict[str, int] = {}
+        labels = []
+        for name in base_names:
+            if counts[name] > 1:
+                idx = seen.get(name, 0) + 1
+                seen[name] = idx
+                if idx == 1:
+                    labels.append(name)
+                else:
+                    labels.append(f"{name} ({idx})")
+            else:
+                labels.append(name)
+        return labels
+
     def update_esp_devices(self, esps_info: List[Dict[str, Any]]) -> None:
         """
         Dynamically renders ESP32 scanners under the 'ESP32s' section:
@@ -452,7 +485,9 @@ class SidebarWidget(QWidget):
             return
 
         # 1. Render Connected ESPs (🟢 Green Badge with 2-line layout: Name + Session)
-        for esp in self._esps_info:
+        esp_labels = self._disambiguate_labels(self._esps_info, default_type="ESP32")
+
+        for idx, esp in enumerate(self._esps_info):
             port = esp.get("port", "")
             dev_id = esp.get("device_id")
             assigned_title = esp.get("assigned_session_title")
@@ -466,7 +501,7 @@ class SidebarWidget(QWidget):
                 session_text = assigned_title
                 is_idle = False
 
-            label_text = dev_id if dev_id else (f"ESP32 ({port})" if port else "ESP32 Scanner")
+            label_text = esp_labels[idx]
             target_id = port or dev_id or ""
 
             card = QFrame()
@@ -503,7 +538,12 @@ class SidebarWidget(QWidget):
                     padding: 0px;
                 }
             """)
-            name_lbl.setToolTip(f"Connected on {port}" if port else "Connected")
+            tip_parts = [f"Device: {label_text}"]
+            if dev_id and dev_id != label_text:
+                tip_parts.append(f"ID: {dev_id}")
+            if port:
+                tip_parts.append(f"Port: {port}")
+            name_lbl.setToolTip("\n".join(tip_parts))
             text_layout.addWidget(name_lbl)
 
             session_lbl = QLabel(session_text)
@@ -787,10 +827,12 @@ class SidebarWidget(QWidget):
             self.phone_layout.addWidget(none_lbl)
             return
 
-        for phone in self._phones_info:
+        phone_labels = self._disambiguate_labels(self._phones_info, default_type="Phone")
+
+        for idx, phone in enumerate(self._phones_info):
             port = phone.get("port", "")
             dev_id = phone.get("device_id")
-            label_text = dev_id if dev_id else (f"Phone ({port})" if port else "Mobile App")
+            label_text = phone_labels[idx]
             target_id = port or dev_id or ""
 
             # Emerald pill container matching the New Session button styling
@@ -810,7 +852,12 @@ class SidebarWidget(QWidget):
             card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
             name_lbl = QLabel(label_text)
-            name_lbl.setToolTip(f"Device: {label_text}\nPort: {port}" if port else f"Device: {label_text}")
+            tip_parts = [f"Device: {label_text}"]
+            if dev_id and dev_id != label_text:
+                tip_parts.append(f"ID: {dev_id}")
+            if port:
+                tip_parts.append(f"Port: {port}")
+            name_lbl.setToolTip("\n".join(tip_parts))
             name_lbl.setStyleSheet("""
                 QLabel {
                     color: #6ee7b7;
@@ -858,52 +905,73 @@ class SidebarWidget(QWidget):
         is_connected: bool,
         port: str = "",
         device_id: Optional[str] = None,
+        display_name: Optional[str] = None,
     ) -> None:
         """Updates connection status lists for ESP32 and Phone."""
         dev_upper = device_name.strip().upper()
         if dev_upper == "ESP32":
             if is_connected:
+                if device_id:
+                    self._esps_info = [e for e in self._esps_info if e.get("device_id") != device_id or e.get("port") == port]
+
                 found = False
                 for e in self._esps_info:
-                    if e.get("port") == port:
+                    if (device_id and e.get("device_id") == device_id) or (not device_id and e.get("port") == port):
                         found = True
                         if device_id:
                             e["device_id"] = device_id
+                        if display_name:
+                            e["display_name"] = display_name
+                        if port:
+                            e["port"] = port
                         break
                 if not found:
                     self._esps_info.append({
                         "device_type": "ESP32",
                         "port": port,
                         "device_id": device_id or None,
+                        "display_name": display_name or None,
                         "is_authenticated": True,
                         "assigned_session_id": None,
                         "assigned_session_title": None,
                         "assigned_session_end": None,
                     })
             else:
-                if port:
+                if device_id:
+                    self._esps_info = [e for e in self._esps_info if e.get("device_id") != device_id]
+                elif port:
                     self._esps_info = [e for e in self._esps_info if e.get("port") != port]
                 else:
                     self._esps_info = []
             self.update_esp_devices(self._esps_info)
         else:
             if is_connected:
+                if device_id:
+                    self._phones_info = [p for p in self._phones_info if p.get("device_id") != device_id or p.get("port") == port]
+
                 found = False
                 for p in self._phones_info:
-                    if p.get("port") == port:
+                    if (device_id and p.get("device_id") == device_id) or (not device_id and p.get("port") == port):
                         found = True
                         if device_id:
                             p["device_id"] = device_id
+                        if display_name:
+                            p["display_name"] = display_name
+                        if port:
+                            p["port"] = port
                         break
                 if not found:
                     self._phones_info.append({
                         "device_type": "PHONE",
                         "port": port,
                         "device_id": device_id or None,
+                        "display_name": display_name or None,
                         "is_authenticated": True,
                     })
             else:
-                if port:
+                if device_id:
+                    self._phones_info = [p for p in self._phones_info if p.get("device_id") != device_id]
+                elif port:
                     self._phones_info = [p for p in self._phones_info if p.get("port") != port]
                 else:
                     self._phones_info = []
