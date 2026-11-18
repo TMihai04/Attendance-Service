@@ -21,6 +21,7 @@ import com.orinj.attendance.tag.TagContent
 import com.orinj.attendance.ui.components.navigator.AppNavigator
 import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.theme.AttendanceTheme
+import com.orinj.attendance.ble.BleManager
 
 class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
     private val TAG: String = MainActivity::class.simpleName ?: "MainActivity"
@@ -36,6 +37,9 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         if (nfcAdapter == null) {
             Log.w(TAG, "No NFC adapter available")
         }
+
+        // Initialize BLE manager
+        BleManager.init(this)
 
         enableEdgeToEdge()
         setContent {
@@ -74,6 +78,7 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
 
                 lifecycleOwner.lifecycle.addObserver(observer)
 
+                // This is the cleanup method, not `onDestroy()`
                 onDispose {
                     nfcAdapter?.disableReaderMode(this@MainActivity)
                     lifecycleOwner.lifecycle.removeObserver(observer)
@@ -88,6 +93,12 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
                 )
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+
+        BleManager.stopGattServer()
     }
 
     override fun onTagDiscovered(tag: Tag?) {

@@ -4,7 +4,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,19 +13,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,13 +32,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.orinj.attendance.R
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
 import com.orinj.attendance.ui.theme.AttendanceTheme
-import kotlinx.coroutines.delay
 
 @Composable
 fun BleConnector(
     hasPermissions: Boolean,
-    isAdvertising: Boolean,
+    bleState: Int,
     onOpenSettings: () -> Unit,
     onAdvertise: () -> Unit,
 ) {
@@ -64,10 +59,11 @@ fun BleConnector(
                             .padding(15.dp)
                             .fillMaxWidth(),
                     ) {
-                        val displayIconId = if (isAdvertising) {
-                            R.drawable.ic_bt_searching
-                        } else {
-                            R.drawable.ic_bt_disconnected
+                        val displayIconId = when (bleState) {
+                            BleConnectorViewModel.BLE_STATE_DISCONNECTED -> R.drawable.ic_bt_disconnected
+                            BleConnectorViewModel.BLE_STATE_ADVERTISE -> R.drawable.ic_bt_searching
+                            BleConnectorViewModel.BLE_STATE_CONNECTED -> R.drawable.ic_bt_connected
+                            else -> R.drawable.ic_bt_disconnected
                         }
 
                         Row(
@@ -95,10 +91,11 @@ fun BleConnector(
                         onClick = onAdvertise,
                     ) {
                         Text(
-                            text = if (isAdvertising) {
-                                "Cancel"
-                            } else {
-                                "Advertise"
+                            text = when (bleState) {
+                                BleConnectorViewModel.BLE_STATE_DISCONNECTED -> "Advertise"
+                                BleConnectorViewModel.BLE_STATE_ADVERTISE -> "Cancel"
+                                BleConnectorViewModel.BLE_STATE_CONNECTED -> "Disconnect"
+                                else -> "Oops"
                             }
                         )
                     }
@@ -178,7 +175,7 @@ fun PreviewBleConnectorNoPermissions() {
     AttendanceTheme {
         BleConnector(
             hasPermissions = false,
-            isAdvertising = false,
+            bleState = BleConnectorViewModel.BLE_STATE_DISCONNECTED,
             onOpenSettings = {},
             onAdvertise = {},
         )
@@ -192,7 +189,7 @@ fun PreviewBleConnectorNoAdvertising() {
     AttendanceTheme {
         BleConnector(
             hasPermissions = true,
-            isAdvertising = false,
+            bleState = BleConnectorViewModel.BLE_STATE_DISCONNECTED,
             onOpenSettings = {},
             onAdvertise = {},
         )
@@ -206,7 +203,7 @@ fun PreviewBleConnectorAdvertising() {
     AttendanceTheme {
         BleConnector(
             hasPermissions = true,
-            isAdvertising = true,
+            bleState = BleConnectorViewModel.BLE_STATE_ADVERTISE,
             onOpenSettings = {},
             onAdvertise = {},
         )

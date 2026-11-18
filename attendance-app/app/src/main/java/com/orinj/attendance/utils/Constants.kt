@@ -19,4 +19,10 @@ object Constants {
             Manifest.permission.BLUETOOTH_CONNECT
         )
     }
+
+    object BleAction {
+        const val LAPTOP_ANNOUNCE = "LAPTOP_ANNOUNCE"
+        const val CONN_REQ = "CONN_REQ"
+        const val CONN_ACK = "CONN_ACK"
+    }
 }

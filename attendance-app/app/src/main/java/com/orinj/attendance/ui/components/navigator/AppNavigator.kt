@@ -1,14 +1,18 @@
 package com.orinj.attendance.ui.components.navigator
 
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.asIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -42,6 +46,7 @@ import com.orinj.attendance.ui.components.viewmodel.NfcAttendanceViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcRegisterViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.components.viewmodel.StudentMenuViewModel
+import com.orinj.attendance.ble.BleManager
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.getActivityOrNull
 import com.orinj.attendance.utils.getUtcNow
@@ -325,12 +330,17 @@ fun AppNavigator(
         composable<BleConnectorRoute> {
             val bleConnectorViewModel: BleConnectorViewModel = viewModel(viewModelStoreOwner = activity)
             val hasPermissions by bleConnectorViewModel.hasPermissions.collectAsState()
-            val isAdvertising by bleConnectorViewModel.isAdvertising.collectAsState()
+            val bleState by bleConnectorViewModel.bleState.collectAsState()
 
             val permissionsRequester = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
             ) { permissions ->
                 bleConnectorViewModel.setHasPermissions(/*permissions.isNotEmpty() && */permissions.all { it.value })
+            }
+            val bluetoothActivator = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK) BleManager.startGattServer(context)
             }
 
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -341,19 +351,35 @@ fun AppNavigator(
                 }
             }
 
+            LaunchedEffect(BleManager.isAdvertising, BleManager.isConnected) {
+                Log.d("BleManager+", "A: ${BleManager.isAdvertising}, C: ${BleManager.isConnected}")
+                if (!BleManager.isAdvertising && !BleManager.isConnected) {
+                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+                } else if (BleManager.isAdvertising) {
+                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_ADVERTISE)
+                } else {
+                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
+                }
+            }
+
             DisposableEffect(Unit) {
                 if (!hasPermissions) {
                     permissionsRequester.launch(Constants.Permissions.RUNTIME_BLE_PERMISSIONS)
                 }
 
                 onDispose {
+                    if (BleManager.canAdvertise() && BleManager.isAdvertising) {
+                        BleManager.stopAdvertising()
+                    }
+
                     bleConnectorViewModel.resetModel()
                 }
             }
 
+            // TODO: When bluetooth gets turned off during any point, it breaks :)) FIXME
             BleConnector(
                 hasPermissions = hasPermissions,
-                isAdvertising = isAdvertising,
+                bleState = bleState,
                 onOpenSettings = {
                     val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.fromParts("package", activity.packageName, null)
@@ -361,7 +387,20 @@ fun AppNavigator(
                     }
                     activity.startActivity(settingsIntent)
                 },
-                onAdvertise = bleConnectorViewModel::toggleAdvertising
+                onAdvertise = {
+                    if (BleManager.isConnected) {
+                        BleManager.disconnectDevice()
+                    } else if (BleManager.canAdvertise()) {
+                        if (!BleManager.isAdvertising) {
+                            BleManager.startGattServer(context)
+                        } else {
+                            BleManager.stopAdvertising()
+                        }
+                    } else {
+                        val activateBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                        bluetoothActivator.launch(activateBtIntent)
+                    }
+                }
             )
         }
     }
