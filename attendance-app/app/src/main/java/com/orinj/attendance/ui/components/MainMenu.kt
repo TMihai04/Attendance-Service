@@ -32,6 +32,7 @@ fun MainMenu(
     onCourseSchedule: () -> Unit,
     onAttendanceSession: () -> Unit,
     onStudentMenu: () -> Unit,
+    onBleConnector: () -> Unit,
 ) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -67,6 +68,9 @@ fun MainMenu(
                     val menuButtonModifier = Modifier
                         .padding(vertical = 2.dp, horizontal = 5.dp)
                         .fillMaxWidth()
+                    val menuSectionModifier = Modifier
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .fillMaxWidth()
 
                     MenuSection(
                         title = "Scanner",
@@ -86,9 +90,7 @@ fun MainMenu(
                                 )
                             },
                         ),
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                            .fillMaxWidth()
+                        modifier = menuSectionModifier
                     )
                     MenuSection(
                         title = "Management",
@@ -115,9 +117,20 @@ fun MainMenu(
                                 )
                             },
                         ),
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                            .fillMaxWidth()
+                        modifier = menuSectionModifier
+                    )
+                    MenuSection(
+                        title = "Connectivity",
+                        buttons = listOf(
+                            {
+                                MenuButton(
+                                    onClick = onBleConnector,
+                                    text = "Connection manager",
+                                    modifier = menuButtonModifier
+                                )
+                            },
+                        ),
+                        modifier = menuSectionModifier
                     )
                 }
             }
@@ -198,6 +211,7 @@ fun PreviewMainMenu() {
             onCourseSchedule = {},
             onAttendanceSession = {},
             onStudentMenu = {},
+            onBleConnector = {},
         )
     }
 }

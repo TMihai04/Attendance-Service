@@ -1,9 +1,18 @@
 package com.orinj.attendance.ui.components.navigator
 
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.asIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -11,6 +20,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -21,17 +33,21 @@ import com.orinj.attendance.persistence.OfflineDataRepository
 import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.ui.components.AttendanceSession
+import com.orinj.attendance.ui.components.BleConnector
 import com.orinj.attendance.ui.components.CourseSchedule
 import com.orinj.attendance.ui.components.MainMenu
 import com.orinj.attendance.ui.components.NfcAttendance
 import com.orinj.attendance.ui.components.NfcRegister
 import com.orinj.attendance.ui.components.StudentMenu
 import com.orinj.attendance.ui.components.viewmodel.AttendanceSessionViewModel
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
 import com.orinj.attendance.ui.components.viewmodel.CourseScheduleViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcAttendanceViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcRegisterViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.components.viewmodel.StudentMenuViewModel
+import com.orinj.attendance.ble.BleManager
+import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.getActivityOrNull
 import com.orinj.attendance.utils.getUtcNow
 import com.orinj.attendance.utils.makeToast
@@ -72,7 +88,8 @@ fun AppNavigator(
                 onNfcAttendance = { navController.navigate(NfcAttendanceRoute) },
                 onCourseSchedule = { navController.navigate(CourseScheduleRoute) },
                 onAttendanceSession = { navController.navigate(AttendanceSessionRoute) },
-                onStudentMenu = { navController.navigate(StudentMenuRoute) }
+                onStudentMenu = { navController.navigate(StudentMenuRoute) },
+                onBleConnector = { navController.navigate(BleConnectorRoute) }
             )
         }
 
@@ -141,7 +158,10 @@ fun AppNavigator(
                     dataRepository.getCardWithStudent(it.id)
                 } ?: flowOf(null)
             }.collectAsState(null)
-            Log.d("android-nfc", cardWithStudent.toString())
+
+            if (coursesWithActiveSessions.isEmpty()) {
+                attendanceViewModel.setSelectorState(false)
+            }
 
             DisposableEffect(Unit) {
                 onDispose {
@@ -288,6 +308,12 @@ fun AppNavigator(
                 } ?: flowOf(emptyList())
             }.collectAsState(emptyList())
 
+            DisposableEffect(Unit) {
+                onDispose {
+                    studentMenuViewModel.resetModel()
+                }
+            }
+
             StudentMenu(
                 uiState = uiState,
                 onValueChanged = studentMenuViewModel::updateState,
@@ -298,6 +324,83 @@ fun AppNavigator(
                 onOpenDialog = { studentMenuViewModel.setDialog(true) },
                 onAcceptDialog = {}, // TODO: Maybe add some functionality here
                 onCancelDialog = studentMenuViewModel::resetModel
+            )
+        }
+
+        composable<BleConnectorRoute> {
+            val bleConnectorViewModel: BleConnectorViewModel = viewModel(viewModelStoreOwner = activity)
+            val hasPermissions by bleConnectorViewModel.hasPermissions.collectAsState()
+            val bleState by bleConnectorViewModel.bleState.collectAsState()
+
+            val permissionsRequester = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) { permissions ->
+                bleConnectorViewModel.setHasPermissions(/*permissions.isNotEmpty() && */permissions.all { it.value })
+            }
+            val bluetoothActivator = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK) BleManager.startGattServer(context)
+            }
+
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                if (Constants.Permissions.RUNTIME_BLE_PERMISSIONS.all {
+                        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+                    }) {
+                    bleConnectorViewModel.setHasPermissions(true)
+                }
+            }
+
+            LaunchedEffect(BleManager.isAdvertising, BleManager.isConnected) {
+                Log.d("BleManager+", "A: ${BleManager.isAdvertising}, C: ${BleManager.isConnected}")
+                if (!BleManager.isAdvertising && !BleManager.isConnected) {
+                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+                } else if (BleManager.isAdvertising) {
+                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_ADVERTISE)
+                } else {
+                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
+                }
+            }
+
+            DisposableEffect(Unit) {
+                if (!hasPermissions) {
+                    permissionsRequester.launch(Constants.Permissions.RUNTIME_BLE_PERMISSIONS)
+                }
+
+                onDispose {
+                    if (BleManager.canAdvertise() && BleManager.isAdvertising) {
+                        BleManager.stopAdvertising()
+                    }
+
+                    bleConnectorViewModel.resetModel()
+                }
+            }
+
+            // TODO: When bluetooth gets turned off during any point, it breaks :)) FIXME
+            BleConnector(
+                hasPermissions = hasPermissions,
+                bleState = bleState,
+                onOpenSettings = {
+                    val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", activity.packageName, null)
+//                        flags = Intent.FLAG_ACTIVITY_NEW_TASK // Use this so Settings open in new window
+                    }
+                    activity.startActivity(settingsIntent)
+                },
+                onAdvertise = {
+                    if (BleManager.isConnected) {
+                        BleManager.disconnectDevice()
+                    } else if (BleManager.canAdvertise()) {
+                        if (!BleManager.isAdvertising) {
+                            BleManager.startGattServer(context)
+                        } else {
+                            BleManager.stopAdvertising()
+                        }
+                    } else {
+                        val activateBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                        bluetoothActivator.launch(activateBtIntent)
+                    }
+                }
             )
         }
     }

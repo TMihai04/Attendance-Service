@@ -1,6 +1,7 @@
 package com.orinj.attendance.utils
 
 import android.content.Context
+import android.util.Log
 import android.widget.Toast
 import java.time.DayOfWeek
 import java.time.Instant
@@ -53,4 +54,16 @@ fun makeToast(
         text,
         if (isLong) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
     ).show()
+}
+
+
+fun checkSecurityException(
+    tag: String = "checkSecurityException",
+    block: () -> Any,
+) {
+    try {
+        block()
+    } catch (e: SecurityException) {
+        e.message?.let { Log.e(tag, it) }
+    }
 }

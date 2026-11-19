@@ -13,3 +13,6 @@ import kotlinx.serialization.Serializable
 @Serializable object AttendanceSessionRoute
 
 @Serializable object StudentMenuRoute
+
+@Serializable
+object BleConnectorRoute

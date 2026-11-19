@@ -1,5 +1,6 @@
 package com.orinj.attendance
 
+import android.content.Context
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.os.Bundle
@@ -13,17 +14,30 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.orinj.attendance.tag.TagContent
 import com.orinj.attendance.ui.components.navigator.AppNavigator
 import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.theme.AttendanceTheme
+import com.orinj.attendance.ble.BleManager
+import com.orinj.attendance.utils.Constants
+import com.orinj.attendance.utils.datastore
+import com.orinj.attendance.utils.getUUID4
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
-    private val TAG: String = MainActivity::class.simpleName ?: "MainActivity"
+    val TAG: String = MainActivity::class.simpleName ?: "MainActivity"
     private var nfcAdapter: NfcAdapter? = null
     private val nfcViewModel: NfcViewModel by viewModels()
 
@@ -35,6 +49,20 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         nfcAdapter = NfcAdapter.getDefaultAdapter(this)
         if (nfcAdapter == null) {
             Log.w(TAG, "No NFC adapter available")
+        }
+
+        // Initialize unique app ids
+        runBlocking {
+            datastore.data.map { preferences ->
+                preferences[Constants.Preferences.APP_ID]
+            }.first() ?: datastore.updateData {
+                it.toMutablePreferences().also { preferences ->
+                    preferences[Constants.Preferences.APP_ID] = getUUID4()
+                }
+            }
+
+            // Initialize BLE manager
+            BleManager.init(this@MainActivity)
         }
 
         enableEdgeToEdge()
@@ -74,6 +102,7 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
 
                 lifecycleOwner.lifecycle.addObserver(observer)
 
+                // This is the cleanup method, not `onDestroy()`
                 onDispose {
                     nfcAdapter?.disableReaderMode(this@MainActivity)
                     lifecycleOwner.lifecycle.removeObserver(observer)
@@ -88,6 +117,12 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
                 )
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+
+        BleManager.stopGattServer()
     }
 
     override fun onTagDiscovered(tag: Tag?) {
