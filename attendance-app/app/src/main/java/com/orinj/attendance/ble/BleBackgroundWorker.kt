@@ -92,10 +92,10 @@ class BleBackgroundWorker(
     private fun sendAuthenticateDevice(device: BluetoothDevice) {
         sendMessage(
             device,
-            AuthRequest( // TODO: Change hardcoded values to be fetched
-                token = "er_secure_token_2026",
+            AuthRequest(
+                token = "er_secure_token_2026", // TODO: Maybe encrypt this
                 deviceId = appId,
-                deviceName = "sex Banias x Iovinici"
+                deviceName = Build.MODEL
             )
         )
     }

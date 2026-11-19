@@ -333,7 +333,6 @@ object BleManager {
             .addServiceUuid(parcelServiceUuid)
             .build()
 
-        // TODO: Generate app uuid on first start-up and use it along the device name
         val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
             .build()
