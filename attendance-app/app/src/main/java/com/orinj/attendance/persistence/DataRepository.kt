@@ -34,6 +34,8 @@ interface DataRepository {
 
     suspend fun insertStudentAndCard(student: Student, card: Card): Long
 
+    fun getStudentsWithCardAfterTimestamp(timestamp: Long): Flow<Map<Student, List<Card>>>
+
     // Attendance methods
     suspend fun insertAttendance(attendance: Attendance): Long
 
@@ -50,6 +52,8 @@ interface DataRepository {
     suspend fun deleteAttendanceCount(attendanceCount: AttendanceCount)
 
     fun getAllAttendanceCountsByStudentId(studentId: String): Flow<List<AttendanceCount>>
+
+    fun getAttendancesAfterTimestamp(timestamp: Long): Flow<List<Attendance>>
 
     // Course methods
     suspend fun insertCourse(course: Course): Long
@@ -82,4 +86,6 @@ interface DataRepository {
     fun getAllSessions(): Flow<List<Session>>
 
     fun getSessionsForCourse(courseId: String): Flow<List<Session>>
+
+    fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>>
 }

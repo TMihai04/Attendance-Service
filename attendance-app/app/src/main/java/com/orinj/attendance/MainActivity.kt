@@ -51,13 +51,21 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
             Log.w(TAG, "No NFC adapter available")
         }
 
-        // Initialize unique app ids
+        // Initialize preferences
         runBlocking {
             datastore.data.map { preferences ->
                 preferences[Constants.Preferences.APP_ID]
             }.first() ?: datastore.updateData {
                 it.toMutablePreferences().also { preferences ->
                     preferences[Constants.Preferences.APP_ID] = getUUID4()
+                }
+            }
+
+            datastore.data.map { preferences ->
+                preferences[Constants.Preferences.SYNC_TIMESTAMP]
+            }.first() ?: datastore.updateData {
+                it.toMutablePreferences().also { preferences ->
+                    preferences[Constants.Preferences.SYNC_TIMESTAMP] = 0
                 }
             }
 

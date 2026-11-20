@@ -64,12 +64,16 @@ class OfflineDataRepository(
 
     override fun getAllStudentsWithFaculty(): Flow<Map<String, List<Student>>> = studentDao.getAllStudentsWithFaculty()
 
+    override fun getStudentsWithCardAfterTimestamp(timestamp: Long): Flow<Map<Student, List<Card>>> = studentDao.getStudentsWithCardAfterTimestamp(timestamp)
+
     // Attendance operations
     override suspend fun insertAttendance(attendance: Attendance): Long = attendanceDao.insert(attendance)
 
     override suspend fun updateAttendance(attendance: Attendance) = attendanceDao.update(attendance.copy(updatedAt = getUtcNow()))
 
     override suspend fun deleteAttendance(attendance: Attendance) = attendanceDao.delete(attendance)
+
+    override fun getAttendancesAfterTimestamp(timestamp: Long): Flow<List<Attendance>> = attendanceDao.getAttendancesAfterTimestamp(timestamp)
 
     // Attendance count operations
     override suspend fun insertAttendanceCount(attendanceCount: AttendanceCount): Long = attendanceCountDao.insert(attendanceCount)
@@ -111,4 +115,6 @@ class OfflineDataRepository(
     override fun getAllSessions(): Flow<List<Session>> = sessionDao.getAllSessions()
 
     override fun getSessionsForCourse(courseId: String): Flow<List<Session>> = sessionDao.getSessionsForCourse(courseId)
+
+    override fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>> = sessionDao.getSessionsAfterTimestamp(timestamp)
 }

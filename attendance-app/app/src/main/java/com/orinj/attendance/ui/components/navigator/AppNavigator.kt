@@ -331,6 +331,8 @@ fun AppNavigator(
             val bleConnectorViewModel: BleConnectorViewModel = viewModel(viewModelStoreOwner = activity)
             val hasPermissions by bleConnectorViewModel.hasPermissions.collectAsState()
             val bleState by bleConnectorViewModel.bleState.collectAsState()
+            val isAutoSyncEnabled by bleConnectorViewModel.isAutoSyncEnabled.collectAsState()
+            val isSyncing by bleConnectorViewModel.isSyncing.collectAsState()
 
             val permissionsRequester = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
@@ -400,7 +402,14 @@ fun AppNavigator(
                         val activateBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
                         bluetoothActivator.launch(activateBtIntent)
                     }
-                }
+                },
+                isAutoSyncEnabled = isAutoSyncEnabled,
+                onToggleAutoSync = { value ->
+                    bleConnectorViewModel.resetIsSyncing()
+                    bleConnectorViewModel.setAutoSync(value)
+                },
+                isSyncing = isSyncing,
+                onSync = { if (!isSyncing) bleConnectorViewModel.setIsSyncing(true) }
             )
         }
     }

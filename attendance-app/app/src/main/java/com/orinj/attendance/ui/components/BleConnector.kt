@@ -10,13 +10,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +44,10 @@ fun BleConnector(
     bleState: Int,
     onOpenSettings: () -> Unit,
     onAdvertise: () -> Unit,
+    isAutoSyncEnabled: Boolean,
+    onToggleAutoSync: (Boolean) -> Unit,
+    isSyncing: Boolean,
+    onSync: () -> Unit,
 ) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -66,24 +73,90 @@ fun BleConnector(
                             else -> R.drawable.ic_bt_disconnected
                         }
 
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .padding(10.dp)
                                 .fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Start
+                            verticalArrangement = Arrangement.Top,
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            OutlinedCard {
-                                Icon(
-                                    painter = painterResource(displayIconId),
-                                    contentDescription = "Bluetooth state",
-                                    modifier = Modifier
-                                        .padding(10.dp)
-                                        .size(64.dp)
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Start
+                            ) {
+                                OutlinedCard {
+                                    Icon(
+                                        painter = painterResource(displayIconId),
+                                        contentDescription = "Bluetooth state",
+                                        modifier = Modifier
+                                            .padding(10.dp)
+                                            .size(64.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(16.dp))
+                                Text("This will show the bluetooth state. Maybe add a `Row()` instead of only a `Text()` composable")
                             }
-                            Spacer(Modifier.width(16.dp))
-                            Text("This will show the bluetooth state. Maybe add a `Row()` instead of only a `Text()` composable")
+
+                            if (bleState == BleConnectorViewModel.BLE_STATE_CONNECTED) {
+                                Spacer(Modifier.height(16.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceAround
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Switch(
+                                            checked = isAutoSyncEnabled,
+                                            enabled = !isSyncing,
+                                            onCheckedChange = onToggleAutoSync,
+                                        )
+                                        Text(
+                                            text = "Auto-sync",
+                                            modifier = Modifier.padding(horizontal = 10.dp)
+                                        )
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        var targetValue by remember { mutableFloatStateOf(0f) }
+                                        val angle by animateFloatAsState(
+                                            targetValue = targetValue,
+                                            animationSpec = tween(
+                                                durationMillis = 3000,
+                                                delayMillis = 500
+                                            ),
+                                            finishedListener = { _ ->
+                                                targetValue -= 360f
+                                            }
+                                        )
+
+                                        LaunchedEffect(Unit) {
+                                            targetValue = if (isSyncing) -360f else 0f
+                                        }
+
+                                        Text(
+                                            text = "Sync",
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                onSync()
+                                                targetValue = -360f
+                                            },
+                                            enabled = !isAutoSyncEnabled,
+                                            modifier = Modifier.rotate(angle)
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_sync),
+                                                contentDescription = "Manual sync icon",
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -178,6 +251,10 @@ fun PreviewBleConnectorNoPermissions() {
             bleState = BleConnectorViewModel.BLE_STATE_DISCONNECTED,
             onOpenSettings = {},
             onAdvertise = {},
+            isAutoSyncEnabled = false,
+            isSyncing = false,
+            onToggleAutoSync = {},
+            onSync = {},
         )
     }
 }
@@ -192,6 +269,10 @@ fun PreviewBleConnectorNoAdvertising() {
             bleState = BleConnectorViewModel.BLE_STATE_DISCONNECTED,
             onOpenSettings = {},
             onAdvertise = {},
+            isAutoSyncEnabled = false,
+            isSyncing = false,
+            onToggleAutoSync = {},
+            onSync = {},
         )
     }
 }
@@ -206,6 +287,28 @@ fun PreviewBleConnectorAdvertising() {
             bleState = BleConnectorViewModel.BLE_STATE_ADVERTISE,
             onOpenSettings = {},
             onAdvertise = {},
+            isAutoSyncEnabled = false,
+            isSyncing = false,
+            onToggleAutoSync = {},
+            onSync = {},
+        )
+    }
+}
+
+
+@Preview(showBackground = false)
+@Composable
+fun PreviewBleConnectorConnected() {
+    AttendanceTheme {
+        BleConnector(
+            hasPermissions = true,
+            bleState = BleConnectorViewModel.BLE_STATE_CONNECTED,
+            onOpenSettings = {},
+            onAdvertise = {},
+            isAutoSyncEnabled = false,
+            isSyncing = false,
+            onToggleAutoSync = {},
+            onSync = {},
         )
     }
 }

@@ -29,4 +29,7 @@ interface SessionDao {
 
     @Query("select * from ${Constants.Db.SESSIONS_TABLE_NAME} where courseId = :courseId")
     fun getSessionsForCourse(courseId: String): Flow<List<Session>>
+
+    @Query("select * from ${Constants.Db.SESSIONS_TABLE_NAME} where updatedAt <= :timestamp")
+    fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>>
 }

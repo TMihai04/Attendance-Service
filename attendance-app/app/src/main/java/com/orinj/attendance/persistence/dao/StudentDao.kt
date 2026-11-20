@@ -8,6 +8,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.utils.Constants
 import kotlinx.coroutines.flow.Flow
@@ -34,4 +35,12 @@ interface StudentDao {
         order by faculty asc, serial asc
     """)
     fun getAllStudentsWithFaculty(): Flow<Map<@MapColumn(columnName = "faculty") String, List<Student>>>
+
+    @Query("""
+        select ${Constants.Db.STUDENTS_TABLE_NAME}.*, ${Constants.Db.CARDS_TABLE_NAME}.*
+        from ${Constants.Db.STUDENTS_TABLE_NAME}
+        join ${Constants.Db.CARDS_TABLE_NAME} on ${Constants.Db.STUDENTS_TABLE_NAME}.serial = ${Constants.Db.CARDS_TABLE_NAME}.studentId
+        where ${Constants.Db.STUDENTS_TABLE_NAME}.updatedAt <= :timestamp or ${Constants.Db.CARDS_TABLE_NAME}.updatedAt <= :timestamp
+    """)
+    fun getStudentsWithCardAfterTimestamp(timestamp: Long): Flow<Map<Student, List<Card>>>
 }
