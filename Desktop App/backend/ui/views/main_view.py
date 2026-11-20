@@ -232,18 +232,21 @@ class MainView(QWidget):
     """
 
     session_selected_requested = Signal(str)
+    unbind_session_requested = Signal(str)
 
     def __init__(
         self,
         session_service: SessionService,
         attendance_service: AttendanceService,
         timetable_service: TimetableService,
+        app: Optional[Any] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self.session_service = session_service
         self.attendance_service = attendance_service
         self.timetable_service = timetable_service
+        self.app = app or getattr(parent, "app", None)
         self.active_cards: List[ActiveSessionCard] = []
 
         main_layout = QVBoxLayout(self)
@@ -251,7 +254,7 @@ class MainView(QWidget):
         main_layout.setSpacing(18)
 
         # ---------------------------------------------------------------------
-        # 1. Top Currently Selected Session Banner (ID selector protects child labels)
+        # 1. Top Connected ESP Readers & Sessions Card
         # ---------------------------------------------------------------------
         self.banner_frame = QFrame()
         self.banner_frame.setObjectName("selectedSessionBanner")
@@ -263,33 +266,28 @@ class MainView(QWidget):
             }
         """)
         banner_layout = QVBoxLayout(self.banner_frame)
-        banner_layout.setContentsMargins(14, 10, 14, 10)
-        banner_layout.setSpacing(4)
+        banner_layout.setContentsMargins(14, 12, 14, 12)
+        banner_layout.setSpacing(8)
 
         top_banner_row = QHBoxLayout()
 
-        self.banner_title_label = QLabel("Currently Selected Session: None")
+        self.banner_title_label = QLabel("Connected ESP Readers & Sessions")
         self.banner_title_label.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
 
-        self.banner_countdown_label = QLabel("00h 00m")
-        self.banner_countdown_label.setStyleSheet("""
-            background-color: #2d2d2d;
-            color: #93c5fd;
-            font-size: 11px;
-            font-weight: 700;
-            padding: 3px 8px;
-            border-radius: 4px;
-            border: none;
-        """)
+        self.banner_countdown_label = QLabel(datetime.date.today().strftime("%A, %B %d, %Y"))
+        self.banner_countdown_label.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;")
 
         top_banner_row.addWidget(self.banner_title_label)
         top_banner_row.addStretch()
         top_banner_row.addWidget(self.banner_countdown_label)
         banner_layout.addLayout(top_banner_row)
 
-        self.banner_subtitle_label = QLabel(datetime.date.today().strftime("%A, %B %d, %Y"))
-        self.banner_subtitle_label.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;")
-        banner_layout.addWidget(self.banner_subtitle_label)
+        self.esp_list_container = QWidget()
+        self.esp_list_container.setStyleSheet("background: transparent;")
+        self.esp_list_layout = QVBoxLayout(self.esp_list_container)
+        self.esp_list_layout.setContentsMargins(0, 2, 0, 0)
+        self.esp_list_layout.setSpacing(6)
+        banner_layout.addWidget(self.esp_list_container)
 
         main_layout.addWidget(self.banner_frame)
 
@@ -299,7 +297,7 @@ class MainView(QWidget):
         active_header_layout = QHBoxLayout()
         active_title = QLabel("Active Sessions")
         active_title.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {COLOR_TEXT_PRIMARY};")
-        active_sub = QLabel("(Click a session to select it as the currently active one)")
+        active_sub = QLabel("(Click a session to assign it to connected ESP readers)")
         active_sub.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_MUTED}; margin-left: 8px;")
         active_header_layout.addWidget(active_title)
         active_header_layout.addWidget(active_sub)
@@ -415,61 +413,204 @@ class MainView(QWidget):
         dialog = NewSessionDialog(self.session_service, self)
         if dialog.exec() == QMessageBox.DialogCode.Accepted:
             self.refresh()
-            if self.session_service.selected_session_id:
-                self.session_selected_requested.emit(self.session_service.selected_session_id)
+            active_list = self.session_service.get_active_sessions()
+            if active_list:
+                newest = max(active_list, key=lambda s: s.get("started_at", 0))
+                self.session_selected_requested.emit(newest["session_id"])
 
     def _refresh_banner(self) -> None:
-        sel_id = self.session_service.selected_session_id
-        if sel_id:
-            title = self.session_service.get_session_display_name(sel_id)
-            self.banner_title_label.setText(f"Currently Selected Session: {title}")
-            # Target ID specifically so child labels never inherit border
-            self.banner_frame.setStyleSheet("""
-                QFrame#selectedSessionBanner {
-                    background-color: #222222;
-                    border: 1.5px solid #10b981;
-                    border-radius: 8px;
-                }
-            """)
-        else:
-            self.banner_title_label.setText("Currently Selected Session: None")
-            self.banner_countdown_label.setText("00h 00m")
-            self.banner_frame.setStyleSheet("""
-                QFrame#selectedSessionBanner {
-                    background-color: #222222;
+        # Clear previous items
+        while self.esp_list_layout.count() > 0:
+            item = self.esp_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        target_app = self.app or getattr(self.parent(), "app", None)
+        connected_esps = []
+        if target_app and hasattr(target_app, "get_connected_esps"):
+            connected_esps = target_app.get_connected_esps()
+
+        if not connected_esps:
+            empty_lbl = QLabel("No ESP devices connected. Connect an ESP reader from the sidebar.")
+            empty_lbl.setStyleSheet("color: #71717a; font-size: 11px; font-style: italic; padding: 4px 0;")
+            self.esp_list_layout.addWidget(empty_lbl)
+            return
+
+        now = int(time.time())
+        color_map: Dict[str, str] = {}
+        if self.session_service:
+            for s in self.session_service.get_active_sessions():
+                color_map[s["session_id"]] = s.get("color") or "#2563eb"
+
+        for esp in connected_esps:
+            port = esp.get("port", "Unknown")
+            disp_name = esp.get("display_name") or port
+            assigned_id = esp.get("assigned_session_id")
+            assigned_title = esp.get("assigned_session_title")
+            assigned_end = esp.get("assigned_session_end")
+
+            is_idle = True
+            if assigned_id and assigned_end and now < assigned_end:
+                is_idle = False
+            elif assigned_id and not assigned_end:
+                is_idle = False
+
+            subject_color = None
+            if not is_idle and assigned_id:
+                subject_color = color_map.get(assigned_id)
+                if not subject_color and target_app and hasattr(target_app, "session_repo") and hasattr(target_app, "class_repo"):
+                    try:
+                        sess_obj = target_app.session_repo.get_by_id(assigned_id)
+                        if sess_obj:
+                            cls_obj = target_app.class_repo.get_by_id(sess_obj.class_id)
+                            if cls_obj and cls_obj.color:
+                                subject_color = cls_obj.color
+                    except Exception:
+                        pass
+                if not subject_color:
+                    subject_color = "#2563eb"
+
+            border_left_style = f"border-left: 4px solid {subject_color};" if subject_color else "border-left: 4px solid #3f3f46;"
+
+            row = QFrame()
+            row.setStyleSheet(f"""
+                QFrame {{
+                    background-color: #1a1a1a;
                     border: 1px solid #2e2e2e;
-                    border-radius: 8px;
+                    {border_left_style}
+                    border-radius: 6px;
+                }}
+            """)
+            r_layout = QHBoxLayout(row)
+            r_layout.setContentsMargins(10, 6, 10, 6)
+            r_layout.setSpacing(10)
+
+            dev_badge = QLabel(f"ESP: {disp_name}")
+            dev_badge.setStyleSheet("""
+                background-color: #262626;
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 8px;
+                border-radius: 4px;
+                border: 1px solid #3c3c3c;
+            """)
+            r_layout.addWidget(dev_badge)
+
+            if subject_color:
+                color_dot = QFrame()
+                color_dot.setFixedSize(8, 8)
+                color_dot.setStyleSheet(f"""
+                    background-color: {subject_color};
+                    border-radius: 4px;
+                    border: none;
+                """)
+                r_layout.addWidget(color_dot)
+
+            if is_idle or not assigned_title:
+                sess_lbl = QLabel("Idle (No session assigned)")
+                sess_lbl.setStyleSheet("color: #71717a; font-size: 12px; font-style: italic;")
+            else:
+                sess_lbl = QLabel(assigned_title)
+                sess_lbl.setStyleSheet("color: #f3f4f6; font-size: 12px; font-weight: 600;")
+            r_layout.addWidget(sess_lbl)
+            r_layout.addStretch()
+
+            if not is_idle and assigned_end:
+                rem = max(0, assigned_end - now)
+                hours = rem // 3600
+                mins = (rem % 3600) // 60
+                cnt_lbl = QLabel(f"⏱ {hours:02d}h {mins:02d}m remaining")
+                cnt_lbl.setStyleSheet("""
+                    background-color: #1e3a5f;
+                    color: #93c5fd;
+                    font-size: 10px;
+                    font-weight: 600;
+                    padding: 2px 8px;
+                    border-radius: 4px;
+                    border: 1px solid #2563eb;
+                """)
+            else:
+                cnt_lbl = QLabel("IDLE")
+                cnt_lbl.setStyleSheet("""
+                    background-color: #27272a;
+                    color: #a1a1aa;
+                    font-size: 9px;
+                    font-weight: 700;
+                    padding: 2px 6px;
+                    border-radius: 3px;
+                    border: 1px solid #3f3f46;
+                """)
+            r_layout.addWidget(cnt_lbl)
+
+            unbind_btn = QPushButton("Unbind Session")
+            unbind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            unbind_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #450a0a;
+                    border: 1px solid #dc2626;
+                    border-radius: 4px;
+                    padding: 3px 8px;
+                    color: #fca5a5;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton:hover {
+                    background-color: #7f1d1d;
+                    border-color: #ef4444;
+                    color: #ffffff;
+                }
+                QPushButton:disabled {
+                    background-color: #1e1e1e;
+                    border: 1px solid #2e2e2e;
+                    color: #4b5563;
                 }
             """)
-        self._update_countdown()
+            if is_idle:
+                unbind_btn.setEnabled(False)
+            else:
+                unbind_btn.clicked.connect(lambda checked=False, p=port: self._on_unbind_session(p))
+            r_layout.addWidget(unbind_btn)
+
+            self.esp_list_layout.addWidget(row)
+
+    def _on_unbind_session(self, port: str) -> None:
+        target_app = self.app or getattr(self.parent(), "app", None)
+        if target_app and hasattr(target_app, "unbind_session_from_device"):
+            target_app.unbind_session_from_device(port)
+        self.refresh()
+        self.unbind_session_requested.emit(port)
+        if self.parent() and hasattr(self.parent(), "_refresh_all_views"):
+            self.parent()._refresh_all_views()
 
     def _update_countdown(self) -> None:
         now = int(time.time())
+        needs_refresh = False
 
-        # Update countdown on top banner
-        sel_id = self.session_service.selected_session_id
-        if not sel_id:
-            self.banner_countdown_label.setText("00h 00m")
-        else:
-            session = self.session_service.session_repo.get_by_id(sel_id)
-            if not session or not session.is_active:
-                self.banner_countdown_label.setText("Ended")
-            else:
-                rem = max(0, session.scheduled_end - now)
-                hours = rem // 3600
-                mins = (rem % 3600) // 60
-                self.banner_countdown_label.setText(f"{hours:02d}h {mins:02d}m remaining")
+        # Check connected ESP expirations and auto-unbind if expired
+        target_app = self.app or getattr(self.parent(), "app", None)
+        if target_app and hasattr(target_app, "get_connected_esps"):
+            connected = target_app.get_connected_esps()
+            for esp in connected:
+                port = esp.get("port")
+                sid = esp.get("assigned_session_id")
+                end = esp.get("assigned_session_end")
+                if sid and end and now >= end:
+                    target_app.unbind_session_from_device(port)
+                    needs_refresh = True
+                    self.unbind_session_requested.emit(port)
 
         # Update remaining time on all active cards in carousel & detect expiration
-        has_expired = False
         for card in self.active_cards:
             if card.session_data.get("scheduled_end", 0) <= now:
-                has_expired = True
+                needs_refresh = True
             else:
                 card.update_countdown(now)
 
-        if has_expired:
+        if needs_refresh:
             self.refresh()
+            if self.parent() and hasattr(self.parent(), "_refresh_all_views"):
+                self.parent()._refresh_all_views()
 
     def _refresh_active_sessions(self) -> None:
         self.active_cards = []
@@ -479,7 +620,6 @@ class MainView(QWidget):
                 item.widget().deleteLater()
 
         active_list = self.session_service.get_active_sessions()
-        sel_id = self.session_service.selected_session_id
 
         if not active_list:
             lbl = QLabel("No active sessions currently running.")
@@ -490,8 +630,8 @@ class MainView(QWidget):
         for idx, s in enumerate(active_list):
             sid = s["session_id"]
             attendances = self.attendance_service.attendance_repo.get_by_session(sid)
-            is_sel = (sid == sel_id)
-            card = ActiveSessionCard(s, is_selected=is_sel, scan_count=len(attendances))
+            # Cards in active carousel are active classes without single desktop selection
+            card = ActiveSessionCard(s, is_selected=False, scan_count=len(attendances))
             card.clicked.connect(self._on_card_clicked)
             card.stop_session_requested.connect(self._on_stop_session)
             self.active_cards.append(card)
@@ -499,27 +639,15 @@ class MainView(QWidget):
 
     def _on_card_clicked(self, session_id: str) -> None:
         self.session_selected_requested.emit(session_id)
-        if self.parent() is None:
-            self.session_service.select_session(session_id)
-            self.refresh()
 
     def _on_stop_session(self, session_id: str) -> None:
         self.session_service.end_session(session_id)
-        if self.session_service.selected_session_id:
-            self.session_selected_requested.emit(self.session_service.selected_session_id)
-        else:
-            self.session_selected_requested.emit("")
         QTimer.singleShot(0, self.refresh)
-
 
     def handle_session_ended(self, ended_session_id: str) -> None:
         """
-        Called when a session has ended. Refreshes the dashboard and updates selection banner.
+        Called when a session has ended. Refreshes the dashboard.
         """
-        if self.session_service.selected_session_id:
-            self.session_selected_requested.emit(self.session_service.selected_session_id)
-        else:
-            self.session_selected_requested.emit("")
         self.refresh()
 
 
@@ -637,5 +765,5 @@ class MainView(QWidget):
 
     def _on_start_recommended_session(self, class_id: str, duration_hours: float = 2.0) -> None:
         session = self.session_service.start_session(class_id=class_id, duration_hours=float(duration_hours))
-        self.session_selected_requested.emit(self.session_service.selected_session_id or session.session_id)
+        self.session_selected_requested.emit(session.session_id)
         self.refresh()

@@ -85,6 +85,12 @@ class TargetDevicesDialog(QDialog):
         c_layout.setSpacing(8)
 
         now = int(time.time())
+        if not self.connected_esps:
+            empty_lbl = QLabel("No ESP devices are currently connected.\nConnect an ESP reader from the sidebar first.")
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px; font-style: italic; padding: 30px 0;")
+            c_layout.addWidget(empty_lbl)
+
         for esp in self.connected_esps:
             port = esp.get("port", "Unknown")
             assigned_id = esp.get("assigned_session_id")
@@ -116,7 +122,28 @@ class TargetDevicesDialog(QDialog):
 
             cb = QCheckBox(f"ESP32 ({port})")
             cb.setCursor(Qt.CursorShape.PointingHandCursor)
-            cb.setStyleSheet("QCheckBox { font-size: 12px; font-weight: 600; color: #ffffff; }")
+            cb.setStyleSheet("""
+                QCheckBox {
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: #ffffff;
+                    spacing: 8px;
+                }
+                QCheckBox::indicator {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 4px;
+                    border: 2px solid #6b7280;
+                    background-color: transparent;
+                }
+                QCheckBox::indicator:hover {
+                    border-color: #3b82f6;
+                }
+                QCheckBox::indicator:checked {
+                    border: 2px solid #10b981;
+                    background-color: #10b981;
+                }
+            """)
             # Pre-check all devices by default
             cb.setChecked(True)
             self.checkboxes[port] = cb
@@ -230,6 +257,7 @@ class TargetDevicesDialog(QDialog):
 
         for cb in self.checkboxes.values():
             cb.toggled.connect(self._update_apply_button_state)
+        self._update_apply_button_state()
 
     def _select_all(self) -> None:
         for cb in self.checkboxes.values():

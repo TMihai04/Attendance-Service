@@ -672,6 +672,8 @@ class BLEManager:
             except Exception:
                 return
 
+            parsed["port"] = ctx.port_label
+            parsed["address"] = ctx.address
             response = self.dispatcher.dispatch(parsed)
             if response.get("status") == "AUTHENTICATED":
                 ctx.is_authenticated = True
@@ -754,6 +756,10 @@ class BLEManager:
                     elif act == "AUTO_SYNC_OFF":
                         ctx.auto_sync_enabled = False
                         logger.info(f"[BLEManager] AUTO_SYNC disabled for {ctx.port_label}")
+                    elif act == "SCAN":
+                        if not parsed_msg.get("session_id") and ctx.assigned_session_id:
+                            parsed_msg["session_id"] = ctx.assigned_session_id
+                            line = json.dumps(parsed_msg)
             except Exception:
                 pass
 

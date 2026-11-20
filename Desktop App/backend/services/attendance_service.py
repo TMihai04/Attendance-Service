@@ -198,8 +198,7 @@ class AttendanceService:
         """
         Manually checks in one or more students into a session.
         Works for both active and completed/past sessions.
-        For active sessions, scan_time = current_epoch.
-        For past sessions, scan_time = min(current_epoch, session.scheduled_end).
+        The scan_time is always set to the current time (now).
         Returns:
             Tuple of (count_added, list_of_added_serials).
         """
@@ -208,7 +207,7 @@ class AttendanceService:
             return 0, []
 
         now = get_current_epoch()
-        scan_ts = now if session.scheduled_end > now else min(now, session.scheduled_end)
+        scan_ts = now
         added_serials: List[str] = []
 
         for serial in student_serials:

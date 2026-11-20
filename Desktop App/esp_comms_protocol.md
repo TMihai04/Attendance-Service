@@ -159,6 +159,15 @@ When `active_session` is present, it contains:
 - **On `AUTHENTICATED` with `active_session: null`**: ESP32 enters **Idle Mode** (slow pulsing blue/white LED), awaiting remote session selection (`START_SESSION`).
 - **On `UNAUTHORIZED`**: ESP32 blinks red LED rapidly and enters a disconnected lock state.
 
+#### Interactive Connection Session Assignment (`ConnectEspSessionDialog`)
+When an ESP32 connects (via BLE or Serial):
+1. If one or more active sessions are currently running on the Laptop, the desktop application displays the modal **`ConnectEspSessionDialog`**:
+   - Allows the operator to assign a specific running session to the newly connected scanner, or select `"None (Connect as Idle)"`.
+   - **Full-Row Clickable**: The whole card row (background, padding, badge, or text) is selectable to choose that option, with dynamic emerald green visual border highlight (`#10b981`) and hand cursor.
+   - **Real-Time Pruning**: Includes 1-second countdown badges (`⏱ XXh YYm remaining`), automatically pruning sessions that expire or are closed elsewhere in real time.
+2. If the user assigns a session, that session is immediately provisioned in `CONN_ACK["active_session"]`.
+3. If `"None (Connect as Idle)"` is chosen (or no active sessions exist), `CONN_ACK["active_session"] = null`, and the scanner boots into Idle mode.
+
 #### Wire Example (Online with Active Session Selected)
 **Request (ESP32 $\to$ Laptop):**
 ```json
@@ -383,7 +392,10 @@ These asynchronous push commands are transmitted by the Laptop over the serial p
 ### 4.1 `START_SESSION` (Remote Session Activation & Provisioning)
 
 #### Trigger
-Emitted when an active session is started or selected on the Laptop. If multiple ESP32 devices are connected, this push is selectively delivered to the ports selected via `TargetDevicesDialog`.
+Emitted when an active session is started or selected on the Laptop.
+- **Decoupled Multi-ESP Targeting**: Each connected ESP32 reader can independently run a different session or remain Idle.
+- When $\ge 2$ ESP32 devices are connected, the desktop displays **`TargetDevicesDialog`**, allowing the operator to selectively pick which connected scanners receive and run that session.
+- When an ESP connects while active sessions exist, **`ConnectEspSessionDialog`** provisions the selected session directly on connection.
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -421,16 +433,21 @@ Emitted when an active session is started or selected on the Laptop. If multiple
 
 ---
 
-### 4.2 `END_SESSION` (Remote Session Termination)
+### 4.2 `END_SESSION` (Remote Session Termination & Device Unbinding)
 
 #### Trigger
-Emitted when a session expires or is manually closed on the Laptop. Targeted specifically to ESP32 workers assigned to that session.
+Emitted by the Laptop to an assigned ESP32 reader under any of the following conditions:
+1. **`Unbind Session` Action**: The operator clicks the `Unbind Session` button on an ESP32 card in the Main tab. The Laptop sends `END_SESSION` specifically to that individual ESP32 reader to clear the session from its local RAM memory and revert it to Idle state, without terminating or unbinding the session on other ESP readers or the desktop.
+2. **Session Expiration**: The running session reaches its `scheduled_end` timestamp.
+3. **Session Stopped / Closed**: The operator actively closes or stops the session in the desktop application (e.g. from the Main tab or Active Sessions dialog).
+
+In all cases, the assigned ESP32 reader receives `{"action": "END_SESSION", "session_id": "..."}`, resets its local RAM state, and enters Idle mode. The left sidebar and Main tab reflect this transition immediately.
 
 #### Parameters / Payload
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `action` | `string` | `"END_SESSION"` |
-| `session_id` | `string` | UUID of the ended session. |
+| `session_id` | `string` | UUID of the ended/unbound session. |
 
 #### ESP32 Client Actions Triggered
 1. Sets `last_session_id = session_id` (retains reference for any in-flight / offline taps).
@@ -705,6 +722,26 @@ sequenceDiagram
 
 ---
 
+### 5.5 Multi-ESP Session Targeting & Individual Unbind Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant ESP1 as ESP #1 (Room Scanner A)
+    participant PC as Laptop Server
+    participant ESP2 as ESP #2 (Room Scanner B)
+
+    Note over ESP1,ESP2: Both ESP readers connected; ESP1 assigned S1, ESP2 assigned S2
+    Note over PC: User clicks "Unbind Session" on ESP #1 card in Main tab
+    PC->>ESP1: {"action": "END_SESSION", "session_id": "S1"}
+    Note over ESP1: ESP #1 clears active_session & active_attendances from RAM
+    Note over ESP1: ESP #1 enters Idle state (slow pulsing blue/white LED)
+    Note over PC: Sidebar & Main tab immediately update ESP #1 status to Idle
+    Note over ESP2,PC: ESP #2 remains active on Session S2 completely unaffected
+```
+
+---
+
 ## 6. Protocol Action Summary Matrix
 
 | Action | Direction | Payload Parameters | Response Action / Status | Microcontroller / Hardware Feedback |
@@ -713,7 +750,7 @@ sequenceDiagram
 | `SCAN` | ESP32 $\to$ Laptop | `rfid`, `session_id`, `student_serial`, `scan_time`, `source: "ESP32"` | `SCAN_ACK` (`OK` / `DUPLICATE` / `LATE_REJECTED` / `UNREGISTERED` / `NO_ACTIVE_SESSION`) | `OK`: Green LED + Beep; `DUPLICATE`: Yellow LED + Double Beep; `UNREGISTERED` / `LATE`: Red LED + Error Tone |
 | `GET_COMPACT_ROSTER` | ESP32 $\to$ Laptop | None | `SUCCESS` with `roster: [{"rfid": ..., "serial": ...}]` | Reloads compact roster into RAM lookup table |
 | `START_SESSION` | Laptop $\to$ ESP32 | `session_id`, `display_title`, `scheduled_end`, `roster`, `attendances` | Fire-and-forget push command | Loads roster and attendances into RAM; Green LED ready flash; enters Active mode |
-| `END_SESSION` | Laptop $\to$ ESP32 | `session_id` | Fire-and-forget push command | Clears `active_session` and `active_attendances`; retains `last_session_id`; enters Idle mode |
+| `END_SESSION` | Laptop $\to$ ESP32 | `session_id` | Fire-and-forget push command | Clears `active_session` and `active_attendances` from RAM; retains `last_session_id`; enters Idle mode. Triggered on timeout, session close, or operator clicking `Unbind Session`. |
 | `ATTENDANCE_RECORDED` | Laptop $\to$ ESP32 | `session_id`, `student_serial`, `rfid`, `student_name`, `faculty`, `scan_time`, `source` | Fire-and-forget push command | Adds `student_serial` to local RAM `active_attendances` set (cross-scanner duplicate sync) |
 | `ATTENDANCE_REMOVED` | Laptop $\to$ ESP32 | `session_id`, `student_serial`, `attendance_id` | Fire-and-forget push command | Removes `student_serial` from local RAM `active_attendances` set (enables re-check-in) |
 | `ROSTER_UPDATED` | Laptop $\to$ ESP32 | `roster: [{"rfid": ..., "serial": ...}]` | Fire-and-forget push command | Updates in-memory `roster` hash table immediately with new student/card mappings |

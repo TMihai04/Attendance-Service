@@ -94,7 +94,7 @@ class ActiveSessionsDialog(QDialog):
         header_row.addWidget(close_btn)
         main_layout.addLayout(header_row)
 
-        subtitle = QLabel("Ordered by soonest end time. Click a card to set as target session.")
+        subtitle = QLabel("Ordered by soonest end time. Click a card to assign it to connected ESPs.")
         subtitle.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY}; margin-bottom: 4px;")
         main_layout.addWidget(subtitle)
 
@@ -169,18 +169,17 @@ class ActiveSessionsDialog(QDialog):
             self.cards_layout.addWidget(empty_lbl)
             return
 
-        selected_id = self.session_service.selected_session_id
         now = int(time.time())
 
         for s in active_sessions:
             sid = s["session_id"]
-            is_sel = (sid == selected_id)
             attendances = self.attendance_repo.get_by_session(sid)
             scan_cnt = len(attendances)
 
+            # In multi-ESP mode, sessions are independent between devices without desktop-level selection highlight
             card = ActiveSessionCard(
                 session_data=s,
-                is_selected=is_sel,
+                is_selected=False,
                 scan_count=scan_cnt,
                 width=None,
             )
