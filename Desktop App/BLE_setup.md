@@ -873,7 +873,7 @@ sequenceDiagram
     
     BLE->>Disp: dispatch(CONN_REQ)
     Disp->>App: Validate HMAC token
-    App-->>Disp: Authenticated (provisions active_session + roster for ESP32; minimal auth for Phone)
+    App-->>Disp: Authenticated (provisions active_session + roster for ESP32 via ConnectEspSessionDialog or Idle; minimal auth for Phone)
     Disp-->>BLE: CONN_ACK payload
     BLE->>Dev: Write to RX: {"action": "CONN_ACK", "status": "AUTHENTICATED", "device_type": "PHONE"}\n
 

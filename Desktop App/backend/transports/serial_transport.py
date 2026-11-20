@@ -184,6 +184,7 @@ class SerialWorker(threading.Thread):
                         continue
 
                     # Process CONN_REQ
+                    parsed["port"] = self.port
                     response = self.dispatcher.dispatch(parsed)
                     if response.get("status") == "AUTHENTICATED":
                         self.is_authenticated = True
@@ -232,6 +233,10 @@ class SerialWorker(threading.Thread):
                                 self.auto_sync_enabled = True
                             elif act == "AUTO_SYNC_OFF":
                                 self.auto_sync_enabled = False
+                            elif act == "SCAN":
+                                if not p_msg.get("session_id") and self.assigned_session_id:
+                                    p_msg["session_id"] = self.assigned_session_id
+                                    line_str = json.dumps(p_msg)
                     except Exception:
                         pass
                     response_str = self.dispatcher.dispatch_raw(line_str)

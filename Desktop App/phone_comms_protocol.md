@@ -505,8 +505,8 @@ Selects or unselects the active session target for real-time ESP32 scans.
 | `message` | `string` | E.g., `"Cannot select session '...': session is expired, closed, or does not exist."` |
 
 #### Further Requests / Next Actions Triggered
-- Laptop updates active session target and pushes `START_SESSION` with compact roster to ESP32 desk scanner(s).
-- If unselecting, Laptop emits `SessionUnselectedEvent` and transitions ESP32 desk scanners to Idle mode.
+- Laptop updates active session target and provisions connected ESP32 desk scanner(s) with `START_SESSION` and compact roster.
+- If unselecting, Laptop emits `SessionUnselectedEvent` and transitions assigned ESP32 desk scanners to Idle mode via `END_SESSION` (`{"action": "END_SESSION", "session_id": "..."}`), clearing their RAM memory.
 
 #### Wire Example (Select)
 **Request (Phone $\to$ Laptop):**
@@ -574,7 +574,8 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 | `message` | `string` | E.g., `"Session 'xyz' not found or already closed."` |
 
 #### Further Requests / Next Actions Triggered
-- Laptop broadcasts `END_SESSION` to ESP32 desk scanner(s) running that session, resetting them to Idle mode.
+- Laptop broadcasts `END_SESSION` (`{"action": "END_SESSION", "session_id": "..."}`) to all ESP32 desk scanner(s) running that session, clearing their local RAM memory and resetting them to Idle mode.
+- In the desktop application, the left sidebar and Main tab connected ESP lists immediately revert the readers' status from active to `Idle`.
 - **Fallback Selection Trigger**: If the terminated session was the currently selected target, the Laptop automatically selects the remaining active session with the **soonest scheduled end time**, or clears the selection if no sessions remain active.
 
 #### Wire Example

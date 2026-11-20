@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -114,9 +115,9 @@ class StudentHistoryDialog(QDialog):
         self.session_service = session_service
 
         self.setWindowTitle(f"Student Profile & Attendance: {student_name}")
-        self.setMinimumWidth(680)
-        self.setMinimumHeight(550)
-        self.resize(700, 580)
+        self.setMinimumWidth(740)
+        self.setMinimumHeight(600)
+        self.resize(760, 620)
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: #1e1e1e;
@@ -200,8 +201,12 @@ class StudentHistoryDialog(QDialog):
 
         layout.addWidget(info_card)
 
-        # Group attendances by Class
+        # Group attendances by Class and gather unique options
         classes_map: Dict[str, List[Any]] = {}
+        unique_subjects_set = set()
+        unique_rooms_set = set()
+        unique_years_set = set()
+
         for att in all_att:
             session = self.session_service.session_repo.get_by_id(att["session_id"])
             if session:
@@ -209,6 +214,133 @@ class StudentHistoryDialog(QDialog):
                 if cid not in classes_map:
                     classes_map[cid] = []
                 classes_map[cid].append((att, session))
+                class_obj = self.session_service.class_repo.get_by_id(cid)
+                if class_obj:
+                    if class_obj.subject_name:
+                        unique_subjects_set.add(class_obj.subject_name.strip())
+                    if class_obj.class_room:
+                        unique_rooms_set.add(class_obj.class_room.strip())
+                dt = datetime.datetime.fromtimestamp(session.started_at)
+                unique_years_set.add(dt.year)
+
+        # Dedicated Search Filters Frame
+        filter_frame = QFrame()
+        filter_frame.setObjectName("historyFilterFrame")
+        filter_frame.setStyleSheet(f"""
+            QFrame#historyFilterFrame {{
+                background-color: #222222;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+            }}
+            QLabel {{
+                background: transparent;
+                border: none;
+                color: {COLOR_TEXT_SECONDARY};
+                font-size: 11px;
+                font-weight: 600;
+                padding: 0px;
+            }}
+            QComboBox {{
+                background-color: #181818;
+                border: 1px solid #3c3c3c;
+                border-radius: 4px;
+                padding: 3px 8px;
+                color: #f1f1f1;
+                font-size: 11px;
+                min-height: 22px;
+            }}
+            QComboBox:hover {{
+                border-color: #3b82f6;
+            }}
+        """)
+        filter_layout = QVBoxLayout(filter_frame)
+        filter_layout.setContentsMargins(10, 8, 10, 8)
+        filter_layout.setSpacing(6)
+
+        # Row 1: Subject, Class Type, Room
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        row1.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        row1.addWidget(QLabel("Subject:"))
+        self.subject_combo = QComboBox()
+        self.subject_combo.addItem("All Subjects")
+        for subj in sorted(unique_subjects_set):
+            self.subject_combo.addItem(subj)
+        row1.addWidget(self.subject_combo, stretch=1)
+
+        row1.addWidget(QLabel("Type:"))
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(["All Types", "Course", "Lab", "Seminar"])
+        row1.addWidget(self.type_combo)
+
+        row1.addWidget(QLabel("Room:"))
+        self.room_combo = QComboBox()
+        self.room_combo.addItem("All Rooms")
+        for rm in sorted(unique_rooms_set):
+            self.room_combo.addItem(rm)
+        row1.addWidget(self.room_combo)
+
+        filter_layout.addLayout(row1)
+
+        # Row 2: Date (Day, Month, Year) + Reset Button
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        row2.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        row2.addWidget(QLabel("Day:"))
+        self.day_combo = QComboBox()
+        self.day_combo.addItem("All Days", None)
+        for d in range(1, 32):
+            self.day_combo.addItem(f"{d:02d}", d)
+        row2.addWidget(self.day_combo)
+
+        row2.addWidget(QLabel("Month:"))
+        self.month_combo = QComboBox()
+        self.month_combo.addItem("All Months", None)
+        months = [
+            (1, "01 - Jan"), (2, "02 - Feb"), (3, "03 - Mar"), (4, "04 - Apr"),
+            (5, "05 - May"), (6, "06 - Jun"), (7, "07 - Jul"), (8, "08 - Aug"),
+            (9, "09 - Sep"), (10, "10 - Oct"), (11, "11 - Nov"), (12, "12 - Dec"),
+        ]
+        for m_num, m_label in months:
+            self.month_combo.addItem(m_label, m_num)
+        row2.addWidget(self.month_combo)
+
+        row2.addWidget(QLabel("Year:"))
+        self.year_combo = QComboBox()
+        self.year_combo.addItem("All Years", None)
+        if not unique_years_set:
+            unique_years_set.add(datetime.datetime.now().year)
+        for yr in sorted(unique_years_set, reverse=True):
+            self.year_combo.addItem(str(yr), yr)
+        row2.addWidget(self.year_combo)
+
+        row2.addStretch()
+
+        reset_btn = QPushButton("Reset")
+        reset_btn.setFixedSize(70, 26)
+        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2d2d2d;
+                border: 1px solid #3c3c3c;
+                border-radius: 4px;
+                color: #cbd5e1;
+                font-size: 11px;
+                font-weight: 600;
+                padding: 2px 10px;
+            }
+            QPushButton:hover {
+                background-color: #383838;
+                color: #ffffff;
+            }
+        """)
+        reset_btn.clicked.connect(self._reset_filters)
+        row2.addWidget(reset_btn)
+
+        filter_layout.addLayout(row2)
+        layout.addWidget(filter_frame)
 
         # Scroll Area for Class Accordions
         scroll = QScrollArea()
@@ -222,15 +354,23 @@ class StudentHistoryDialog(QDialog):
         acc_layout.setContentsMargins(0, 0, 0, 0)
         acc_layout.setSpacing(10)
 
+        self.empty_lbl = QLabel()
+        self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-style: italic; font-size: 13px; padding: 20px;")
+        acc_layout.addWidget(self.empty_lbl)
+
+        self.card_widgets: List[Dict[str, Any]] = []
+
         if not classes_map:
-            no_att = QLabel("No attendance records found for this student.")
-            no_att.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-style: italic;")
-            acc_layout.addWidget(no_att)
+            self.empty_lbl.setText("No attendance records found for this student.")
+            self.empty_lbl.show()
         else:
+            self.empty_lbl.hide()
             for cid, att_list in classes_map.items():
                 class_obj = self.session_service.class_repo.get_by_id(cid)
-                class_name = class_obj.subject_name if class_obj else "Unknown Class"
-                class_type = class_obj.class_type.capitalize() if class_obj else ""
+                class_name = class_obj.subject_name.strip() if class_obj and class_obj.subject_name else "Unknown Class"
+                class_type = class_obj.class_type.strip() if class_obj and class_obj.class_type else ""
+                class_room = class_obj.class_room.strip() if class_obj and class_obj.class_room else "-"
 
                 accordion_card = QFrame()
                 accordion_card.setStyleSheet(f"""
@@ -244,8 +384,8 @@ class StudentHistoryDialog(QDialog):
                 card_vbox.setContentsMargins(8, 6, 8, 6)
                 card_vbox.setSpacing(4)
 
-                # Accordion Header Button
-                toggle_btn = QPushButton(f"▼ {class_name} ({class_type})  •  {len(att_list)} Sessions Attended")
+                # Accordion Header Button: Starts Collapsed (▶)
+                toggle_btn = QPushButton(f"▶ {class_name} ({class_type.capitalize()})  •  {len(att_list)} Sessions Attended")
                 toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 toggle_btn.setStyleSheet(f"""
                     QPushButton {{
@@ -262,7 +402,7 @@ class StudentHistoryDialog(QDialog):
                     }}
                 """)
 
-                # Nested Sessions Table
+                # Nested Sessions Table: Starts Hidden (Collapsed)
                 nested_table = QTableWidget()
                 nested_table.setColumnCount(3)
                 nested_table.setHorizontalHeaderLabels(["Session Date", "Room", "Scan Timestamp"])
@@ -281,43 +421,39 @@ class StudentHistoryDialog(QDialog):
                 """)
                 nested_table.verticalHeader().setVisible(False)
                 nested_table.verticalHeader().setDefaultSectionSize(38)
-                nested_table.setRowCount(len(att_list))
-                table_height = max(70, min(380, 28 + (len(att_list) * 38)))
-                nested_table.setFixedHeight(table_height)
+                nested_table.hide()  # Collapsed initially!
 
-                for r, (att_row, sess_row) in enumerate(att_list):
-                    d_str = datetime.datetime.fromtimestamp(sess_row.started_at).strftime("%b %d, %Y")
-                    time_scan = datetime.datetime.fromtimestamp(att_row["scan_time"]).strftime("%I:%M:%S %p")
-                    room_str = class_obj.class_room if class_obj else "-"
+                card_data = {
+                    "card": accordion_card,
+                    "btn": toggle_btn,
+                    "table": nested_table,
+                    "class_name": class_name,
+                    "class_type": class_type,
+                    "class_room": class_room,
+                    "att_list": att_list,
+                    "matching_count": len(att_list),
+                }
 
-                    d_item = QTableWidgetItem(d_str)
-                    d_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    r_item = QTableWidgetItem(room_str)
-                    r_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    t_item = QTableWidgetItem(time_scan)
-                    t_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-                    nested_table.setItem(r, 0, d_item)
-                    nested_table.setItem(r, 1, r_item)
-                    nested_table.setItem(r, 2, t_item)
-
-
-                # Accordion toggle action
-                def make_toggle(table, btn, name_txt, count_num):
+                def make_toggle(cd=card_data):
                     def handler():
-                        if table.isVisible():
-                            table.hide()
-                            btn.setText(f"▶ {name_txt}  •  {count_num} Sessions Attended")
+                        tbl = cd["table"]
+                        btn = cd["btn"]
+                        nm = f"{cd['class_name']} ({cd['class_type'].capitalize()})"
+                        cnt = cd["matching_count"]
+                        if not tbl.isHidden():
+                            tbl.hide()
+                            btn.setText(f"▶ {nm}  •  {cnt} Sessions Attended")
                         else:
-                            table.show()
-                            btn.setText(f"▼ {name_txt}  •  {count_num} Sessions Attended")
+                            tbl.show()
+                            btn.setText(f"▼ {nm}  •  {cnt} Sessions Attended")
                     return handler
 
-                toggle_btn.clicked.connect(make_toggle(nested_table, toggle_btn, f"{class_name} ({class_type})", len(att_list)))
+                toggle_btn.clicked.connect(make_toggle())
 
                 card_vbox.addWidget(toggle_btn)
                 card_vbox.addWidget(nested_table)
                 acc_layout.addWidget(accordion_card)
+                self.card_widgets.append(card_data)
 
         acc_layout.addStretch()
         scroll.setWidget(scroll_widget)
@@ -327,6 +463,96 @@ class StudentHistoryDialog(QDialog):
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+        # Connect filter signals
+        self.subject_combo.currentIndexChanged.connect(self._apply_filters)
+        self.type_combo.currentIndexChanged.connect(self._apply_filters)
+        self.room_combo.currentIndexChanged.connect(self._apply_filters)
+        self.day_combo.currentIndexChanged.connect(self._apply_filters)
+        self.month_combo.currentIndexChanged.connect(self._apply_filters)
+        self.year_combo.currentIndexChanged.connect(self._apply_filters)
+
+        # Initial populate of tables
+        self._apply_filters()
+
+    def _reset_filters(self) -> None:
+        self.subject_combo.setCurrentIndex(0)
+        self.type_combo.setCurrentIndex(0)
+        self.room_combo.setCurrentIndex(0)
+        self.day_combo.setCurrentIndex(0)
+        self.month_combo.setCurrentIndex(0)
+        self.year_combo.setCurrentIndex(0)
+
+    def _apply_filters(self) -> None:
+        if not self.card_widgets:
+            return
+
+        sub_q = self.subject_combo.currentText()
+        type_q = self.type_combo.currentText().lower()
+        room_q = self.room_combo.currentText()
+        day_q = self.day_combo.currentData()
+        month_q = self.month_combo.currentData()
+        year_q = self.year_combo.currentData()
+
+        any_visible = False
+        for item in self.card_widgets:
+            if sub_q != "All Subjects" and item["class_name"] != sub_q:
+                item["card"].hide()
+                continue
+            if type_q != "all types" and item["class_type"].lower() != type_q:
+                item["card"].hide()
+                continue
+            if room_q != "All Rooms" and item["class_room"] != room_q:
+                item["card"].hide()
+                continue
+
+            matching_sessions = []
+            for att_row, sess_row in item["att_list"]:
+                dt = datetime.datetime.fromtimestamp(sess_row.started_at)
+                if day_q is not None and dt.day != day_q:
+                    continue
+                if month_q is not None and dt.month != month_q:
+                    continue
+                if year_q is not None and dt.year != year_q:
+                    continue
+                matching_sessions.append((att_row, sess_row))
+
+            if not matching_sessions:
+                item["card"].hide()
+            else:
+                item["card"].show()
+                any_visible = True
+                item["matching_count"] = len(matching_sessions)
+
+                table = item["table"]
+                table.setRowCount(len(matching_sessions))
+                table_height = max(70, min(380, 28 + (len(matching_sessions) * 38)))
+                table.setFixedHeight(table_height)
+
+                for r, (att_row, sess_row) in enumerate(matching_sessions):
+                    d_str = datetime.datetime.fromtimestamp(sess_row.started_at).strftime("%b %d, %Y")
+                    time_scan = datetime.datetime.fromtimestamp(att_row["scan_time"]).strftime("%I:%M:%S %p")
+                    room_str = item["class_room"] if item["class_room"] else "-"
+
+                    d_item = QTableWidgetItem(d_str)
+                    d_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    r_item = QTableWidgetItem(room_str)
+                    r_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    t_item = QTableWidgetItem(time_scan)
+                    t_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                    table.setItem(r, 0, d_item)
+                    table.setItem(r, 1, r_item)
+                    table.setItem(r, 2, t_item)
+
+                arrow = "▼" if not table.isHidden() else "▶"
+                item["btn"].setText(f"{arrow} {item['class_name']} ({item['class_type'].capitalize()})  •  {len(matching_sessions)} Sessions Attended")
+
+        if not any_visible:
+            self.empty_lbl.setText("No attendance records match the selected filter criteria.")
+            self.empty_lbl.show()
+        else:
+            self.empty_lbl.hide()
 
 
 class EditStudentDialog(QDialog):
@@ -579,22 +805,26 @@ class StudentsView(QWidget):
         header_row.addWidget(self.remove_inactive_btn)
 
         self.add_student_btn = QPushButton("+ Add Student")
-        self.add_student_btn.setObjectName("primaryButton")
+        self.add_student_btn.setObjectName("successButton")
         self.add_student_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_student_btn.setStyleSheet("""
             QPushButton {
-                background-color: #172554;
-                border: 1px solid #1e40af;
+                background-color: #064e3b;
+                border: 1px solid #059669;
                 border-radius: 6px;
                 padding: 6px 14px;
-                color: #93c5fd;
+                color: #6ee7b7;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: #1d4ed8;
-                border-color: #3b82f6;
+                background-color: #047857;
+                border-color: #10b981;
                 color: #ffffff;
+            }
+            QPushButton:pressed {
+                background-color: #065f46;
+                color: #d1fae5;
             }
         """)
         self.add_student_btn.clicked.connect(self._on_add_student_clicked)

@@ -4,7 +4,7 @@ import logging
 import signal
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.core.config import DEFAULT_DB_PATH, ENABLE_SERIAL
 from backend.core.events import (
@@ -63,6 +63,7 @@ class AttendanceApp:
         self.scan_interval = scan_interval
         self.is_running = False
         self._provisioned_session_ports: Dict[str, List[str]] = {}
+        self._pending_esp_sessions: Dict[str, Optional[str]] = {}
 
         # 1. Database & Repositories Layer
         self.db_conn = DatabaseConnection(self.db_path)
@@ -107,6 +108,7 @@ class AttendanceApp:
             timetable_service=self.timetable_service,
             sync_service=self.sync_service,
         )
+        self.dispatcher.session_resolver = self._resolve_esp_conn_session
 
         if self.enable_serial:
             self.serial_manager: Optional[SerialManager] = SerialManager(
@@ -250,6 +252,99 @@ class AttendanceApp:
             return self.ble_manager.get_discovered_esps()
         return []
 
+    def set_pending_esp_session(self, address_or_port: str, session_id: Optional[str]) -> None:
+        """Registers the active session (or None for Idle) to assign to an ESP on connect."""
+        if address_or_port:
+            key = str(address_or_port).strip().upper()
+            self._pending_esp_sessions[key] = session_id
+            logger.info(f"[Orchestrator] Registered pending session for ESP '{key}': {session_id}")
+
+    def get_pending_esp_session(self, address_or_port: str) -> Tuple[bool, Optional[str]]:
+        """Checks if a pending session is registered for the device."""
+        if not address_or_port:
+            return False, None
+        key = str(address_or_port).strip().upper()
+        if key in self._pending_esp_sessions:
+            return True, self._pending_esp_sessions[key]
+        return False, None
+
+    def consume_pending_esp_session(self, address_or_port: str) -> Tuple[bool, Optional[str]]:
+        """Consumes and returns (has_pending, session_id) for the device."""
+        if not address_or_port:
+            return False, None
+        key = str(address_or_port).strip().upper()
+        if key in self._pending_esp_sessions:
+            sid = self._pending_esp_sessions.pop(key)
+            return True, sid
+        return False, None
+
+    def _resolve_esp_conn_session(self, payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+        """
+        Resolves which session an ESP should receive in CONN_ACK.
+        Checks pending sessions registered by address, port, or device_id.
+        Returns (has_explicit_session, session_id or None).
+        """
+        candidates = [
+            payload.get("address"),
+            payload.get("port"),
+            payload.get("device_id"),
+        ]
+        for cand in candidates:
+            if cand:
+                has_pending, sid = self.consume_pending_esp_session(str(cand))
+                if has_pending:
+                    return True, sid
+        # If no pending session was explicitly registered, default to None (Idle)
+        return True, None
+
+    def unbind_session_from_device(self, port: str) -> bool:
+        """
+        Sends END_SESSION to a specific ESP port/context and resets its tracked session to None (Idle).
+        """
+        if not self.serial_manager and not self.ble_manager:
+            return False
+
+        # Find target session currently assigned to this worker
+        target_sid = None
+        if self.serial_manager:
+            workers = getattr(self.serial_manager, "workers", {})
+            reg_lock = getattr(self.serial_manager, "_registry_lock", None)
+            if reg_lock is not None and isinstance(workers, dict):
+                with reg_lock:
+                    for p, worker in workers.items():
+                        if p == port or getattr(worker, "device_id", None) == port:
+                            target_sid = getattr(worker, "assigned_session_id", None)
+                            break
+
+        if not target_sid and self.ble_manager:
+            reg_lock = getattr(self.ble_manager, "_registry_lock", None)
+            devices = getattr(self.ble_manager, "devices", {})
+            if reg_lock is not None and isinstance(devices, dict):
+                with reg_lock:
+                    for ctx in devices.values():
+                        if port in (getattr(ctx, "port_label", None), getattr(ctx, "device_id", None), getattr(ctx, "address", None)):
+                            target_sid = getattr(ctx, "assigned_session_id", None)
+                            break
+
+        payload = {
+            "action": "END_SESSION",
+            "session_id": target_sid or "",
+        }
+
+        sent = False
+        if self.serial_manager:
+            if self.serial_manager.send_to_port(port, payload):
+                sent = True
+            self.serial_manager.assign_session_to_port(port, None, None, None)
+
+        if self.ble_manager:
+            if self.ble_manager.send_to_port(port, payload):
+                sent = True
+            self.ble_manager.assign_session_to_port(port, None, None, None)
+
+        logger.info(f"[Orchestrator] Unbound session '{target_sid}' from device {port} (sent: {sent})")
+        return True
+
     def set_current_room(self, room: str) -> None:
         """Sets the active room identifier for laptop announcements."""
         if self.ble_manager:
@@ -315,29 +410,18 @@ class AttendanceApp:
 
     def _on_session_selected(self, event: SessionSelectedEvent) -> None:
         """
-        When a session is started or selected, automatically pushes the active
-        session details, compact roster, and current attendances to ESP32 and Phone.
+        When a session is started or selected, checks if it was provisioned to specific targets.
+        Does not broadcast announcements over BLE and does not modify laptop room.
         """
         if not self.serial_manager and not self.ble_manager:
             return
-
-        # Dynamically align laptop's active room with the selected session's room
-        if event.session_id:
-            try:
-                disp_name = self.session_service.get_session_display_name(event.session_id)
-                import re
-                m = re.search(r"Room\s+([A-Za-z0-9_-]+)", disp_name)
-                if m:
-                    self.set_current_room(m.group(1))
-            except Exception:
-                pass
 
         # If already provisioned to specific target ports, consume and return
         if event.session_id in self._provisioned_session_ports:
             self._provisioned_session_ports.pop(event.session_id)
             return
 
-        # Fallback: broadcast to all connected ESP32s and update their state
+        # If not provisioned to specific ports, only send if no ESPs are currently running other sessions
         raw_att = self.attendance_repo.get_by_session(event.session_id)
         attendances = [a.student_serial_number for a in raw_att]
 
@@ -351,24 +435,16 @@ class AttendanceApp:
         }
         sent_esp = False
         if self.serial_manager:
-            sent_esp = self.serial_manager.send_to_device("ESP32", payload_esp) or sent_esp
-            reg_lock = getattr(self.serial_manager, "_registry_lock", None)
             workers = getattr(self.serial_manager, "workers", {})
-            if reg_lock is not None and isinstance(workers, dict):
-                with reg_lock:
-                    for worker in workers.values():
-                        if getattr(worker, "is_authenticated", False) and getattr(worker, "device_type", "") == "ESP32":
-                            worker.assigned_session_id = event.session_id
-                            worker.assigned_session_title = event.display_title
-                            worker.assigned_session_end = event.scheduled_end
+            has_assigned = any(getattr(w, "assigned_session_id", None) is not None for w in workers.values()) if isinstance(workers, dict) else False
+            if not has_assigned:
+                sent_esp = self.serial_manager.send_to_device("ESP32", payload_esp) or sent_esp
 
         if self.ble_manager:
-            sent_esp = self.ble_manager.send_to_device("ESP32", payload_esp) or sent_esp
-
-        if sent_esp:
-            logger.info(f"[Orchestrator] Pushed START_SESSION to ESP32: '{event.display_title}' ({len(attendances)} attendances)")
-        else:
-            logger.debug("[Orchestrator] ESP32 not connected; session push held in state.")
+            devices = getattr(self.ble_manager, "devices", {})
+            has_assigned = any(getattr(d, "assigned_session_id", None) is not None for d in devices.values()) if isinstance(devices, dict) else False
+            if not has_assigned:
+                sent_esp = self.ble_manager.send_to_device("ESP32", payload_esp) or sent_esp
 
     def _on_session_ended(self, event: SessionEndedEvent) -> None:
         """Pushes an END_SESSION command to ESP32 workers running this session."""
@@ -398,6 +474,15 @@ class AttendanceApp:
 
         if self.ble_manager:
             self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
+            reg_lock = getattr(self.ble_manager, "_registry_lock", None)
+            devices = getattr(self.ble_manager, "devices", {})
+            if reg_lock is not None and isinstance(devices, dict):
+                with reg_lock:
+                    for ctx in devices.values():
+                        if getattr(ctx, "is_authenticated", False) and getattr(ctx, "assigned_session_id", None) == event.session_id:
+                            ctx.assigned_session_id = None
+                            ctx.assigned_session_title = None
+                            ctx.assigned_session_end = None
 
         logger.info(f"[Orchestrator] Pushed END_SESSION to ESP32 for session {event.session_id}")
 

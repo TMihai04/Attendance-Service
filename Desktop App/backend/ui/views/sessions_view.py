@@ -161,7 +161,7 @@ class SessionDrawer(QFrame):
         self.student_service = student_service
         self.current_session_id: Optional[str] = None
 
-        self.setFixedWidth(360)
+        self.setFixedWidth(520)
         self.setStyleSheet(f"""
             QFrame {{
                 background-color: #222222;
@@ -334,15 +334,59 @@ class SessionDrawer(QFrame):
             return
         self.load_session(self.current_session_id, self.sub_label.text())
 
+    def get_default_export_filename(self) -> str:
+        """Constructs the default filename for session export: <subject>_<type>_<room>_<date>_<start_hour>.csv."""
+        if not self.current_session_id:
+            return "session_attendance.csv"
+
+        try:
+            sess = self.attendance_service.session_service.session_repo.get_by_id(
+                self.current_session_id, include_deleted=True
+            )
+            if sess:
+                cls = self.attendance_service.session_service.class_repo.get_by_id(
+                    sess.class_id, include_deleted=True
+                )
+                subject = cls.subject_name if cls and cls.subject_name else "Session"
+                class_type = cls.class_type if cls and cls.class_type else "class"
+                room = cls.class_room if cls and cls.class_room else "room"
+
+                dt = datetime.datetime.fromtimestamp(sess.started_at)
+                date_str = dt.strftime("%Y-%m-%d")
+
+                if cls:
+                    sched_h = int(cls.scheduled_start_hours % 24)
+                    sched_m = int(round((cls.scheduled_start_hours % 24 - sched_h) * 60))
+                    hour_str = f"{sched_h:02d}-{sched_m:02d}"
+                else:
+                    hour_str = dt.strftime("%H-%M")
+
+                def _clean(val: str) -> str:
+                    return re.sub(r'[\\/*?:"<>|]', "", str(val)).strip().replace(" ", "_")
+
+                s_subj = _clean(subject)
+                s_type = _clean(class_type)
+                s_room = _clean(room)
+                s_date = _clean(date_str)
+                s_hour = _clean(hour_str)
+
+                return f"{s_subj}_{s_type}_{s_room}_{s_date}_{s_hour}.csv"
+        except Exception:
+            pass
+
+        return f"attendance_{self.current_session_id[:8]}.csv"
+
     def _on_export_csv(self) -> None:
         if not self.current_session_id or self.table.rowCount() == 0:
             QMessageBox.information(self, "Export", "No attendance records to export.")
             return
 
+        default_filename = self.get_default_export_filename()
+
         filename, _ = QFileDialog.getSaveFileName(
             self,
             "Save Session Attendance CSV",
-            f"attendance_{self.current_session_id[:8]}.csv",
+            default_filename,
             "CSV Files (*.csv)",
         )
         if not filename:
@@ -1070,6 +1114,7 @@ class SessionCard(QFrame):
 
         # Subtitle: Room, Set Duration, and Time Remaining for active sessions, or Started - Ended for past sessions
         self.sub_lbl = QLabel()
+        self.sub_lbl.setWordWrap(True)
         self.sub_lbl.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;")
         info_layout.addWidget(self.sub_lbl)
         self.update_time_display()
@@ -1198,15 +1243,18 @@ class SessionCard(QFrame):
                 rem_str = f"{hours}h {mins:02d}m remaining"
             else:
                 rem_str = f"{mins}m remaining"
-            self.sub_lbl.setText(f"Room {self.class_obj.class_room}  •  Set Duration: {dur_text}  •  ⏳ {rem_str}")
+            line1 = f"Room {self.class_obj.class_room}  •  Set Duration: {dur_text}"
+            line2 = f"⏳ {rem_str}"
+            self.sub_lbl.setText(f"{line1}\n{line2}")
         else:
             created_ts = self.session.created_at or self.session.started_at
             created_str = datetime.datetime.fromtimestamp(created_ts).strftime("%b %d, %Y, %I:%M %p")
             started_str = datetime.datetime.fromtimestamp(self.session.started_at).strftime("%b %d, %Y, %I:%M %p")
             ended_str = datetime.datetime.fromtimestamp(self.session.scheduled_end).strftime("%b %d, %Y, %I:%M %p")
             line1 = f"Room {self.class_obj.class_room}"
-            line2 = f"Created: {created_str}  |  Last Started: {started_str}  |  Last Ended: {ended_str}"
-            self.sub_lbl.setText(f"{line1}\n{line2}")
+            line2 = f"Created: {created_str}"
+            line3 = f"Last Started: {started_str}  •  Last Ended: {ended_str}"
+            self.sub_lbl.setText(f"{line1}\n{line2}\n{line3}")
 
     def _apply_style(self) -> None:
         if self.is_selected and self.is_active:
@@ -1303,7 +1351,7 @@ class SessionsView(QWidget):
         content_layout.setContentsMargins(24, 20, 24, 20)
         content_layout.setSpacing(14)
 
-        # Header Row: Title & Subtitle on left, Erase button on right
+        # Header Row: Title & Subtitle on left, + New Session button on right
         self.header_layout = QHBoxLayout()
         header_text_box = QVBoxLayout()
         header_lbl = QLabel("Sessions Manager")
@@ -1315,6 +1363,31 @@ class SessionsView(QWidget):
         self.header_layout.addLayout(header_text_box)
 
         self.header_layout.addStretch()
+
+        self.new_session_btn = QPushButton("+ New Session")
+        self.new_session_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_session_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #064e3b;
+                border: 1px solid #059669;
+                border-radius: 6px;
+                padding: 6px 14px;
+                color: #6ee7b7;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #047857;
+                border-color: #10b981;
+                color: #ffffff;
+            }
+            QPushButton:pressed {
+                background-color: #065f46;
+                color: #d1fae5;
+            }
+        """)
+        self.new_session_btn.clicked.connect(self._open_new_session_dialog)
+        self.header_layout.addWidget(self.new_session_btn)
 
         content_layout.addLayout(self.header_layout)
 
@@ -1415,34 +1488,6 @@ class SessionsView(QWidget):
         self.sections_layout.addStretch()
         scroll.setWidget(scroll_content)
         content_layout.addWidget(scroll)
-
-        # Bottom Action Bar anchored in the bottom right corner
-        self.bottom_bar = QHBoxLayout()
-        self.bottom_bar.setContentsMargins(0, 4, 0, 0)
-        self.bottom_bar.addStretch()
-
-        self.new_session_btn = QPushButton("+ New Session")
-        self.new_session_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.new_session_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #064e3b;
-                border: 1px solid #059669;
-                border-radius: 6px;
-                padding: 6px 14px;
-                color: #6ee7b7;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #047857;
-                border-color: #10b981;
-                color: #ffffff;
-            }
-        """)
-        self.new_session_btn.clicked.connect(self._open_new_session_dialog)
-        self.bottom_bar.addWidget(self.new_session_btn)
-
-        content_layout.addLayout(self.bottom_bar)
 
         self.splitter.addWidget(content_widget)
 

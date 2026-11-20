@@ -1378,21 +1378,22 @@ class EditSubjectsDialog(QDialog):
         self.new_subject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_subject_btn.setStyleSheet("""
             QPushButton {
-                background-color: #172554;
-                border: 1px solid #1e40af;
+                background-color: #064e3b;
+                border: 1px solid #059669;
                 border-radius: 6px;
                 padding: 5px 12px;
-                color: #93c5fd;
+                color: #6ee7b7;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: #1d4ed8;
-                border-color: #3b82f6;
+                background-color: #047857;
+                border-color: #10b981;
                 color: #ffffff;
             }
             QPushButton:pressed {
-                background-color: #1e3a8a;
+                background-color: #065f46;
+                color: #d1fae5;
             }
         """)
         self.new_subject_btn.clicked.connect(self._on_new_subject_clicked)
@@ -2860,21 +2861,22 @@ class DayColumnWidget(QWidget):
         self.add_slot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_slot_btn.setStyleSheet("""
             QPushButton {
-                background-color: #1d4ed8;
-                border: 1px solid #60a5fa;
+                background-color: #064e3b;
+                border: 1px solid #059669;
                 border-radius: 6px;
                 padding: 2px 6px;
-                color: #dbeafe;
+                color: #6ee7b7;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: #2563eb;
-                border-color: #93c5fd;
+                background-color: #047857;
+                border-color: #10b981;
                 color: #ffffff;
             }
             QPushButton:pressed {
-                background-color: #1e40af;
+                background-color: #065f46;
+                color: #d1fae5;
             }
         """)
         self.add_slot_btn.clicked.connect(self._on_add_btn_clicked)
@@ -3849,20 +3851,22 @@ class TimetableView(QWidget):
         self.add_class_btn.setFixedHeight(32)
         self.add_class_btn.setStyleSheet("""
             QPushButton {
-                background-color: #1d4ed8;
-                border: 1px solid #3b82f6;
+                background-color: #064e3b;
+                border: 1px solid #059669;
                 border-radius: 6px;
                 padding: 5px 12px;
-                color: #ffffff;
+                color: #6ee7b7;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: #2563eb;
-                border-color: #60a5fa;
+                background-color: #047857;
+                border-color: #10b981;
+                color: #ffffff;
             }
             QPushButton:pressed {
-                background-color: #1e40af;
+                background-color: #065f46;
+                color: #d1fae5;
             }
         """)
         self.add_class_btn.clicked.connect(self._on_add_class_clicked)
@@ -3929,21 +3933,22 @@ class TimetableView(QWidget):
         self.add_room_btn.setFixedHeight(32)
         self.add_room_btn.setStyleSheet("""
             QPushButton {
-                background-color: #172554;
-                border: 1px solid #1e40af;
+                background-color: #064e3b;
+                border: 1px solid #059669;
                 border-radius: 6px;
                 padding: 5px 10px;
-                color: #93c5fd;
+                color: #6ee7b7;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: #1d4ed8;
-                border-color: #3b82f6;
+                background-color: #047857;
+                border-color: #10b981;
                 color: #ffffff;
             }
             QPushButton:pressed {
-                background-color: #1e3a8a;
+                background-color: #065f46;
+                color: #d1fae5;
             }
         """)
         self.add_room_btn.clicked.connect(self._on_add_room_clicked)

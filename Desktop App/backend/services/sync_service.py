@@ -108,93 +108,96 @@ class SyncService:
                     )
                     sessions_accepted += 1
 
-        # 2. Process Student Profile Edits (Name and Faculty only, serial immutable)
-        modified = payload.get("modified_entries", {})
-        for st in modified.get("students", []):
-            serial_val = st.get("student_serial_number") or st.get("student_serial")
-            if not serial_val:
-                continue
-            existing_st = self.student_repo.get_student_by_serial(serial_val, include_deleted=True)
-            if existing_st and not existing_st.pending_delete:
-                if st.get("updated_at", 0) > existing_st.updated_at:
-                    self.student_repo.update_student_profile(
-                        serial=serial_val,
-                        name=st.get("student_name", existing_st.student_name),
-                        faculty=st.get("faculty", existing_st.faculty),
-                        updated_at=st.get("updated_at", now),
-                    )
-
-        # 3. Ingest Offline New Student Registrations (First-Write-Wins on RFID)
+        # 2. Ingest Students (Unified Upsert for Registrations & Profile Edits)
         rejected_registrations = []
-        new_students = payload.get("new_students", []) or modified.get("new_students", [])
-        for st in new_students:
-            rfid = (st.get("rfid") or st.get("RFID") or "").strip()
+        if "students" in payload:
+            target_students = payload.get("students", [])
+        else:
+            # Backward-compatibility fallback for legacy payloads
+            modified = payload.get("modified_entries", {})
+            legacy_news = payload.get("new_students", []) or modified.get("new_students", [])
+            legacy_edits = modified.get("students", [])
+            target_students = legacy_news + legacy_edits
+
+        for st in target_students:
             serial = (st.get("student_serial_number") or st.get("student_serial") or "").strip()
             name = (st.get("student_name") or "").strip()
             faculty = (st.get("faculty") or "").strip()
+            st_updated = st.get("updated_at", now)
+            st_created = st.get("created_at", st_updated)
 
-            if not rfid or not serial:
+            # Normalize RFIDs: supports both 'rfids: List[str]' and fallback 'rfid: str'
+            raw_rfids = st.get("rfids")
+            if isinstance(raw_rfids, list):
+                card_list = [str(r).strip() for r in raw_rfids if str(r).strip()]
+            else:
+                single_rfid = (st.get("rfid") or st.get("RFID") or "").strip()
+                card_list = [single_rfid] if single_rfid else []
+
+            if not serial:
                 continue
 
-            # Check 1: First-Write-Wins on RFID
-            existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
-            if existing_card_owner:
-                if existing_card_owner.student_serial_number != serial:
-                    # RFID already mapped to a different student: REJECT!
-                    rejected_registrations.append({
-                        "rfid": rfid,
-                        "student_serial": serial,
-                        "student_name": name,
-                        "reason": f"RFID '{rfid}' already belongs to student {existing_card_owner.student_name} ({existing_card_owner.student_serial_number}).",
-                    })
-                    continue
-                else:
-                    # Card already assigned to this exact student
-                    continue
+            existing_st = self.student_repo.get_student_by_serial(serial, include_deleted=True)
 
-            # Check 2: Serial matches an existing student -> Attach RFID to existing serial
-            existing_student = self.student_repo.get_student_by_serial(serial, include_deleted=False)
-            if existing_student:
-                card_rec = self.student_repo.get_rfid_record(rfid, include_deleted=True)
-                if not card_rec:
-                    self.student_repo.create_rfid(
-                        RFIDModel(
-                            rfid=rfid,
-                            student_serial_number=serial,
-                            created_at=st.get("updated_at", now),
-                            updated_at=st.get("updated_at", now),
-                            pending_delete=False,
-                        )
-                    )
-                elif card_rec.pending_delete:
-                    card_rec.pending_delete = False
-                    card_rec.updated_at = now
-                    card_rec.student_serial_number = serial
-                    self.student_repo._execute(
-                        "UPDATE RFIDs SET pending_delete = 0, updated_at = ?, student_serial_number = ? WHERE RFID = ?",
-                        (now, serial, rfid),
+            # Tombstone Protection: deleted students stay deleted
+            if existing_st and existing_st.pending_delete:
+                continue
+
+            # Upsert Student Profile
+            if existing_st:
+                # Existing student: update profile if newer (LWW)
+                if st_updated > existing_st.updated_at:
+                    self.student_repo.update_student_profile(
+                        serial=serial,
+                        name=name or existing_st.student_name,
+                        faculty=faculty or existing_st.faculty,
+                        updated_at=st_updated,
                     )
             else:
-                # Check 3: Brand new student + fresh RFID
+                # Brand new student: insert record
                 if name:
                     new_st_obj = StudentModel(
                         student_serial_number=serial,
                         student_name=name,
                         faculty=faculty or "General",
-                        created_at=st.get("updated_at", now),
-                        updated_at=st.get("updated_at", now),
+                        created_at=st_created,
+                        updated_at=st_updated,
                         pending_delete=False,
                     )
                     self.student_repo.create_student(new_st_obj)
+
+            # Process and attach each card in the received list
+            for rfid in card_list:
+                existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
+                if existing_card_owner:
+                    if existing_card_owner.student_serial_number != serial:
+                        # FWW: Card belongs to another student
+                        rejected_registrations.append({
+                            "rfid": rfid,
+                            "student_serial": serial,
+                            "student_name": name or (existing_st.student_name if existing_st else ""),
+                            "reason": f"RFID '{rfid}' already belongs to student {existing_card_owner.student_name} ({existing_card_owner.student_serial_number}).",
+                        })
+                        continue
+                    else:
+                        # Already bound to this student
+                        continue
+
+                card_rec = self.student_repo.get_rfid_record(rfid, include_deleted=True)
+                if not card_rec:
+                    # Fresh new card for this student
                     self.student_repo.create_rfid(
                         RFIDModel(
                             rfid=rfid,
                             student_serial_number=serial,
-                            created_at=st.get("updated_at", now),
-                            updated_at=st.get("updated_at", now),
+                            created_at=st_created,
+                            updated_at=st_updated,
                             pending_delete=False,
                         )
                     )
+                elif card_rec.pending_delete:
+                    # Tombstone Wins: offline sync must not resurrect soft-deleted card
+                    pass
 
         # 4. Ingest Uploaded Attendances & Filter Late Scans
         attendances_in = payload.get("attendances", [])

@@ -129,6 +129,74 @@ uv run main.py --headless --debug
 
 ---
 
+### 4.5 Running Device Emulators (ESP32 & Mobile Phone)
+
+The project includes two full-featured interactive software emulators located in `emulators/` for testing without physical microcontrollers or Android devices.
+
+#### A. ESP32 Desk Scanner Emulator (`emulators/esp32_emulator.py`)
+Simulates the physical ESP32 RFID desk reader, complete with in-RAM roster caching, autonomous duplicate detection, offline FIFO buffering, and LED/tone feedback.
+
+- **Launch via Serial Loopback** (e.g. `com0com` virtual COM pair `COM_SRV_ESP` $\leftrightarrow$ `COM_EMU_ESP`):
+  ```powershell
+  uv run emulators/esp32_emulator.py --port COM_EMU_ESP --baud 115200
+  ```
+- **Launch via TCP Socket Bridge** (Default port `8888`):
+  ```powershell
+  uv run emulators/esp32_emulator.py --tcp --port 8888
+  ```
+- **Interactive Shell Commands**:
+  - `tap <rfid_uid>`: Simulates tapping a card (e.g. `tap CARD-001`). Evaluates local RAM duplicate check and transmits `SCAN` frame.
+  - `burst <count>`: Rapidly fires sequential taps to test debounce and buffer limits.
+  - `status`: Displays current in-memory active session, roster count, and present attendances count.
+  - `roster`: Lists cached compact student serials and card UIDs.
+  - `flush`: Flushes buffered offline scans across the wire to the Laptop.
+  - `quit` or `exit`: Disconnects and exits.
+
+#### B. Mobile Phone App Emulator (`emulators/phone_emulator.py`)
+Simulates the Android companion application, featuring a local SQLite mirror, offline registration and scanning, 2-phase synchronization, and remote session control.
+
+- **Launch via Serial Loopback**:
+  ```powershell
+  uv run emulators/phone_emulator.py --port COM_EMU_PHONE --baud 115200
+  ```
+- **Launch via TCP Socket Bridge** (Default port `8889`):
+  ```powershell
+  uv run emulators/phone_emulator.py --tcp --port 8889
+  ```
+- **Interactive Shell Commands**:
+  - `sync`: Initiates the full 2-phase mobile handshake (`CONN_ACK` $\to$ `SYNC_PUSH` $\to$ `SYNC_REPLY` $\to$ `DELETE_ACK`).
+  - `register <serial> <name> <faculty> <rfid>`: Registers a student offline into the phone mirror.
+  - `scan <rfid>`: Records an attendance check-in locally into the phone mirror.
+  - `start <class_id> [duration_hours]`: Remotely starts an active session on the Laptop.
+  - `select <session_id>`: Remotely selects an active session on the Laptop.
+  - `close <session_id>`: Remotely stops an active session on the Laptop.
+  - `status`: Displays local mirror sync timestamps, offline buffer sizes, and active session state.
+  - `classes`: Queries and displays timetable classes.
+  - `help`: Lists all interactive commands.
+
+---
+
+### 4.6 Multi-ESP Scanner Provisioning & Session Unbinding
+
+The system decouples hardware readers from a single global target session, allowing each connected scanner to operate independently:
+
+1. **`ConnectEspSessionDialog` (On-Connect Session Assignment)**:
+   - When an ESP32 connects while active sessions are running, the dialog prompts the operator to assign a running session to that reader or select `None (Connect as Idle)`.
+   - **Full-Row Selection**: The whole row (card container, padding, badges, and text) is clickable to select the option, with an emerald green highlight (`border: 1.5px solid #10b981;`).
+   - **Live Countdowns**: Displays dynamic remaining times (`⏱ XXh YYm remaining`) that tick every second and auto-prune expired sessions.
+2. **`TargetDevicesDialog` (Selective Multi-Device Provisioning)**:
+   - When $\ge 2$ ESP readers are connected, starting or selecting a session displays `TargetDevicesDialog`, letting the operator choose which readers receive the session.
+3. **`Unbind Session` Action**:
+   - Each ESP card in the Main tab features an `Unbind Session` button.
+   - Clicking it sends `{"action": "END_SESSION", "session_id": "..."}` specifically to that individual ESP reader, clearing its RAM and reverting it to Idle mode without ending the session on other devices or the desktop.
+   - The same packet is sent when a session ends due to timeout or when stopped by the user.
+4. **Reactive Real-Time UI Updates**:
+   - The left sidebar ESP list dynamically displays real-time countdowns `(XXh YYm remaining)` and immediately resets to `Idle` upon unbind.
+   - Main tab ESP cards display the assigned session's subject theme color via an accent left border and color swatch dot.
+   - The Main tab ESP list automatically refreshes when readers connect or disconnect.
+
+---
+
 ## 5. Troubleshooting & FAQs
 
 ### Q: What BLE UUIDs does the desktop application expect?

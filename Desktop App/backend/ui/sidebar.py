@@ -116,11 +116,11 @@ class SidebarWidget(QWidget):
         target_layout.setContentsMargins(8, 6, 8, 6)
         target_layout.setSpacing(6)
 
-        target_title = QLabel("TARGET SESSION")
+        target_title = QLabel("ACTIVE SESSIONS")
         target_title.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {COLOR_TEXT_MUTED}; border: none; background: transparent;")
         target_layout.addWidget(target_title)
 
-        # Target Session Button (clickable card opening active sessions dialog)
+        # Active Sessions Button (clickable card opening active sessions dialog)
         self.session_button = QPushButton("No Active Sessions")
         self.session_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.session_button.setStyleSheet(f"""
@@ -148,7 +148,7 @@ class SidebarWidget(QWidget):
         self.session_button.clicked.connect(self.open_active_sessions_requested.emit)
         target_layout.addWidget(self.session_button)
 
-        # Stop Current Session Button
+        # Stop Current Session Button (kept for API compatibility, hidden in multi-ESP mode)
         self.stop_session_button = QPushButton("Stop Current Session")
         self.stop_session_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_session_button.setStyleSheet("""
@@ -175,6 +175,7 @@ class SidebarWidget(QWidget):
         """)
         self.stop_session_button.setEnabled(False)
         self.stop_session_button.clicked.connect(self.stop_current_session_requested.emit)
+        self.stop_session_button.hide()
         target_layout.addWidget(self.stop_session_button)
 
         main_layout.addWidget(self.target_card)
@@ -228,6 +229,7 @@ class SidebarWidget(QWidget):
         status_layout.addWidget(self.phone_container)
 
         # Initial render of empty device lists
+        self._esp_countdown_labels: Dict[str, Any] = {}
         self.update_esp_devices([])
         self.update_phone_devices([])
 
@@ -314,10 +316,10 @@ class SidebarWidget(QWidget):
     def update_active_sessions(
         self,
         active_sessions: List[Dict[str, Any]],
-        selected_session_id: Optional[str],
+        selected_session_id: Optional[str] = None,
         selected_session_name: Optional[str] = None,
     ) -> None:
-        """Refreshes the target session button and stop button states."""
+        """Refreshes the active sessions button state."""
         if not active_sessions:
             self.session_button.setText("No Active Sessions")
             self.session_button.setIcon(QIcon())
@@ -327,36 +329,12 @@ class SidebarWidget(QWidget):
             self.stop_session_button.setToolTip("No active session to stop.")
             return
 
-        # Active sessions exist -> Session button is enabled
+        # Active sessions exist -> Session button is enabled with neutral styling
         self.session_button.setEnabled(True)
-        self.session_button.setToolTip(f"{len(active_sessions)} active session(s). Click to switch target.")
-
-        # Find selected session details
-        selected_sess = None
-        for s in active_sessions:
-            if s.get("session_id") == selected_session_id:
-                selected_sess = s
-                break
-
-        if selected_sess:
-            sub_name = selected_sess.get("subject_name")
-            room = selected_sess.get("class_room")
-            set_h = selected_sess.get("set_hours")
-            if sub_name and room and set_h:
-                title = f"{sub_name} ({room}, {set_h}h)"
-            else:
-                title = selected_sess.get("display_title", "Session")
-            color = selected_sess.get("color") or "#2563eb"
-            icon = self._create_color_icon(color)
-            self.session_button.setText(title)
-            self.session_button.setIcon(icon)
-            self.stop_session_button.setEnabled(True)
-            self.stop_session_button.setToolTip(f"Stop current session: {title}")
-        else:
-            self.session_button.setText("Select Target Session")
-            self.session_button.setIcon(QIcon())
-            self.stop_session_button.setEnabled(False)
-            self.stop_session_button.setToolTip("No session currently selected.")
+        count = len(active_sessions)
+        self.session_button.setText(f"{count} Active Session{'s' if count != 1 else ''}")
+        self.session_button.setToolTip(f"{count} active session(s) running. Click to view or assign.")
+        self.session_button.setIcon(QIcon())
 
     def _session_box_style(self, is_idle: bool) -> str:
         if is_idle:
@@ -384,17 +362,26 @@ class SidebarWidget(QWidget):
         """
 
     def _check_esp_expiry(self) -> None:
-        """Periodic tick checking if any assigned session has passed its scheduled_end."""
+        """Periodic tick checking if any assigned session has passed its scheduled_end or updating countdowns."""
         if self._esps_info:
             now = int(time.time())
             needs_update = False
             for esp in self._esps_info:
                 end = esp.get("assigned_session_end")
-                if end and now > end and esp.get("assigned_session_title") != "Idle":
+                if end and now >= end and esp.get("assigned_session_title") != "Idle":
                     needs_update = True
                     break
             if needs_update:
                 self.update_esp_devices(self._esps_info)
+            else:
+                for target_id, (lbl, clean_title, end) in list(self._esp_countdown_labels.items()):
+                    rem = max(0, end - now)
+                    hours = rem // 3600
+                    mins = (rem % 3600) // 60
+                    cnt_str = f"({hours:02d}h {mins:02d}m remaining)" if hours > 0 else f"({mins:02d}m remaining)"
+                    txt = f"{clean_title} {cnt_str}"
+                    lbl.setText(txt)
+                    lbl.setToolTip(txt)
 
     def update_discovered_esps(self, discovered: List[Dict[str, Any]]) -> None:
         """Updates list of passively discovered nearby ESPs and refreshes the container."""
@@ -447,6 +434,7 @@ class SidebarWidget(QWidget):
         3. Discovered Busy ESPs (🔴 Red with 🔒 Busy indicator)
         """
         self._esps_info = list(esps_info)
+        self._esp_countdown_labels.clear()
         now = int(time.time())
 
         # Clear existing widgets and layouts from esp_layout into hidden sink to detach cleanly without top-level window flashing
@@ -494,12 +482,18 @@ class SidebarWidget(QWidget):
             assigned_end = esp.get("assigned_session_end")
 
             is_expired = bool(assigned_end and now > assigned_end)
+            clean_title = ""
             if not assigned_title or is_expired:
                 session_text = "Idle"
                 is_idle = True
             else:
-                session_text = assigned_title
                 is_idle = False
+                clean_title = re.sub(r"\s*\(\d+\s+hours?\s+set\s+duration\)", "", assigned_title).strip()
+                rem = max(0, assigned_end - now) if assigned_end else 0
+                hours = rem // 3600
+                mins = (rem % 3600) // 60
+                cnt_str = f"({hours:02d}h {mins:02d}m remaining)" if hours > 0 else f"({mins:02d}m remaining)"
+                session_text = f"{clean_title} {cnt_str}"
 
             label_text = esp_labels[idx]
             target_id = port or dev_id or ""
@@ -571,6 +565,8 @@ class SidebarWidget(QWidget):
                     }
                 """)
             text_layout.addWidget(session_lbl)
+            if not is_idle and assigned_end:
+                self._esp_countdown_labels[target_id] = (session_lbl, clean_title, assigned_end)
 
             card_layout.addWidget(text_container)
             card_layout.addStretch()

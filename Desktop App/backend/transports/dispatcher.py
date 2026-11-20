@@ -32,6 +32,7 @@ class ActionDispatcher:
         self.student_service = student_service
         self.timetable_service = timetable_service
         self.sync_service = sync_service
+        self.session_resolver: Optional[Callable[[Dict[str, Any]], Any]] = None
 
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "CONN_REQ": self._handle_conn_req,
@@ -141,17 +142,31 @@ class ActionDispatcher:
         }
 
         if device_type == "ESP32":
-            curr_id = self.session_service.selected_session_id
-            if curr_id:
-                session = self.session_service.session_repo.get_by_id(curr_id)
+            resolved_sid = None
+            has_resolved = False
+            if hasattr(self, "session_resolver") and callable(self.session_resolver):
+                try:
+                    res_tuple = self.session_resolver(payload)
+                    if isinstance(res_tuple, tuple):
+                        has_resolved, resolved_sid = res_tuple
+                    else:
+                        has_resolved, resolved_sid = True, res_tuple
+                except Exception as res_err:
+                    logger.warning(f"[Dispatcher] Error resolving ESP session: {res_err}")
+
+            if not has_resolved:
+                resolved_sid = self.session_service.selected_session_id
+
+            if resolved_sid:
+                session = self.session_service.session_repo.get_by_id(resolved_sid)
                 if session and session.is_active:
                     attendances = []
                     if self.attendance_service:
-                        raw_att = self.attendance_service.attendance_repo.get_by_session(curr_id)
+                        raw_att = self.attendance_service.attendance_repo.get_by_session(resolved_sid)
                         attendances = [a.student_serial_number for a in raw_att]
                     response["active_session"] = {
                         "session_id": session.session_id,
-                        "display_title": self.session_service.get_session_display_name(curr_id),
+                        "display_title": self.session_service.get_session_display_name(resolved_sid),
                         "scheduled_end": session.scheduled_end,
                         "roster": self.student_service.student_repo.get_compact_roster(),
                         "attendances": attendances,

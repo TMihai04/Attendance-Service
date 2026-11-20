@@ -52,7 +52,7 @@ EXPECTED_TABLE_COLUMNS = {
     },
     "Students": {"student_serial_number", "student_name", "faculty"},
     "RFIDs": {"rfid", "student_serial_number"},
-    "ClassSessions": {"session_id", "class_id", "is_active"},
+    "ClassSessions": {"session_id", "class_id", "started_at", "scheduled_end"},
     "Attendances": {"attendance_id", "session_id", "student_serial_number"},
 }
 
@@ -497,10 +497,11 @@ class AdvancedView(QWidget):
                     conn.close()
                     return False, f"Missing required table: '{expected_tbl}'."
 
-                # Column check
+                # Case-insensitive column check
                 cursor.execute(f"PRAGMA table_info({expected_tbl});")
-                cols = {row["name"] for row in cursor.fetchall()}
-                missing_cols = expected_cols - cols
+                cols_lower = {row["name"].lower() for row in cursor.fetchall()}
+                expected_lower = {c.lower() for c in expected_cols}
+                missing_cols = expected_lower - cols_lower
                 if missing_cols:
                     conn.close()
                     return False, f"Table '{expected_tbl}' is missing required columns: {', '.join(missing_cols)}."
@@ -543,6 +544,10 @@ class AdvancedView(QWidget):
             return
 
         try:
+            # If currently in read-only visualization mode, exit it first to restore active database connection
+            if getattr(self.app, "is_read_only", False):
+                self.app.exit_read_only_mode()
+
             # Safely copy into active connection
             src_conn = sqlite3.connect(file_path)
             target_conn = self.app.db_conn.get_connection()
