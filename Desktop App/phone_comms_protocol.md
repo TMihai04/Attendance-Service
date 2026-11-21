@@ -405,7 +405,7 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 | :--- | :--- | :--- | :--- | :--- |
 | `action` | `string` | **Yes** | `"DELETE_ACK"` | Must be exactly `"DELETE_ACK"`. |
 | `device_id` | `string` | No | Hardware address / Port | Client device identifier for multi-device sync and tombstone tracking. |
-| `deleted_confirmed` | `object` \| `array[string]` | **Yes** | — | Confirmed purged IDs: structured dict (`{"students": [...], "rfids": [...], "classes": [...], "sessions": [...], "attendances": [...]}`) or a flat list of ID strings. |
+| `deleted_confirmed` | `object` \| `array[string]` | **Yes** | — | Confirmed purged IDs: structured dict (`{"students": [...], "rfids": [...], "classes": [...]}`) or a flat list of ID strings. *Note: `sessions` and `attendances` are not included as they are not mirrored entities.* |
 
 #### Accepted Responses (`action: "DELETE_ACK"`)
 | Field | Type | Description |
@@ -428,9 +428,7 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
   "deleted_confirmed": {
     "classes": ["c7a10001-0000-0000-0000-000000000099"],
     "students": ["100999"],
-    "rfids": ["CARD-999"],
-    "sessions": ["9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"],
-    "attendances": ["att-old-01"]
+    "rfids": ["CARD-999"]
   }
 }
 ```

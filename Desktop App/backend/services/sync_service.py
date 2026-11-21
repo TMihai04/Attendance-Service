@@ -358,10 +358,9 @@ class SyncService:
                 purged_count += self.subject_repo.purge_tombstones_before(min_sync)
             purged_count += self.class_repo.purge_tombstones_before(min_sync)
             purged_count += self.student_repo.purge_tombstones_before(min_sync)
-            purged_count += self.session_repo.purge_tombstones_before(min_sync)
-            purged_count += self.attendance_repo.purge_tombstones_before(min_sync)
         else:
             # Fallback to immediate purge of confirmed items if device tracking is not active
+            # Confirmed tombstones only cover reference entities: students, rfids, classes
             if isinstance(confirmed, dict):
                 for item in confirmed.get("students", []):
                     if self.student_repo.hard_delete(item):
@@ -377,12 +376,6 @@ class SyncService:
                 for sname in confirmed.get("subjects", []):
                     if self.subject_repo and self.subject_repo.hard_delete(sname):
                         purged_count += 1
-                for sid in confirmed.get("sessions", []):
-                    if self.session_repo.hard_delete(sid):
-                        purged_count += 1
-                for aid in confirmed.get("attendances", []):
-                    if self.attendance_repo.hard_delete(aid):
-                        purged_count += 1
             elif isinstance(confirmed, list):
                 for item_id in confirmed:
                     if self.student_repo.hard_delete(item_id):
@@ -392,10 +385,6 @@ class SyncService:
                     elif self.class_repo.hard_delete(item_id):
                         purged_count += 1
                     elif self.subject_repo and self.subject_repo.hard_delete(item_id):
-                        purged_count += 1
-                    elif self.session_repo.hard_delete(item_id):
-                        purged_count += 1
-                    elif self.attendance_repo.hard_delete(item_id):
                         purged_count += 1
 
         logger.debug("[SyncService] Phase 2 DELETE_ACK completed: %d tombstones purged (min_sync=%s)", purged_count, min_sync)
