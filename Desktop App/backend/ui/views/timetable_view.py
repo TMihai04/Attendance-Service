@@ -1296,7 +1296,7 @@ class SubjectRowWidget(QWidget):
         msg.exec()
         if msg.clickedButton() == del_btn:
             try:
-                self.timetable_service.delete_subject(self.subject.subject_name, complete_wipe=True)
+                self.timetable_service.delete_subject(self.subject.subject_name, complete_wipe=False)
                 self.subject_deleted.emit(self.subject.subject_name)
             except Exception as e:
                 self.error_lbl.setText(str(e))
@@ -3835,14 +3835,11 @@ class TimetableView(QWidget):
 
         # Header
         header_row = QHBoxLayout()
-        title_box = QVBoxLayout()
+        header_row.setSpacing(6)
+
         title_lbl = QLabel("Classes & Schedule")
         title_lbl.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {COLOR_TEXT_PRIMARY};")
-        self.sub_lbl = QLabel("Weekly Timetable (8:00 AM - 8:00 PM). Use '+ Add Class' or select a room to schedule classes.")
-        self.sub_lbl.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};")
-        title_box.addWidget(title_lbl)
-        title_box.addWidget(self.sub_lbl)
-        header_row.addLayout(title_box)
+        header_row.addWidget(title_lbl)
         header_row.addStretch()
 
         # Add Class Button
@@ -3871,7 +3868,6 @@ class TimetableView(QWidget):
         """)
         self.add_class_btn.clicked.connect(self._on_add_class_clicked)
         header_row.addWidget(self.add_class_btn)
-        header_row.addSpacing(6)
 
         # View Subjects Button (combines adding, editing, and managing subjects)
         self.view_subjects_btn = QPushButton("View Subjects")
@@ -3898,14 +3894,12 @@ class TimetableView(QWidget):
         """)
         self.view_subjects_btn.clicked.connect(self._on_view_subjects_clicked)
         header_row.addWidget(self.view_subjects_btn)
-        header_row.addSpacing(10)
+        header_row.addSpacing(6)
 
         # Room Filter Dropdown + New Room Button
-        room_filter_box = QHBoxLayout()
-        room_filter_box.setSpacing(6)
         room_lbl = QLabel("Room:")
         room_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {COLOR_TEXT_SECONDARY};")
-        room_filter_box.addWidget(room_lbl)
+        header_row.addWidget(room_lbl)
 
         self.room_combo = QComboBox()
         self.room_combo.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3925,7 +3919,8 @@ class TimetableView(QWidget):
         """)
         self.room_combo.addItem("All Rooms")
         self.room_combo.currentIndexChanged.connect(self._on_room_filter_changed)
-        room_filter_box.addWidget(self.room_combo)
+        header_row.addWidget(self.room_combo)
+        header_row.addSpacing(6)
 
         self.add_room_btn = QPushButton("+ New Room")
         self.add_room_btn.setToolTip("Create a new classroom / lab")
@@ -3952,10 +3947,41 @@ class TimetableView(QWidget):
             }
         """)
         self.add_room_btn.clicked.connect(self._on_add_room_clicked)
-        room_filter_box.addWidget(self.add_room_btn)
+        header_row.addWidget(self.add_room_btn)
 
-        header_row.addLayout(room_filter_box)
+        self.delete_room_btn = QPushButton("Delete Room")
+        self.delete_room_btn.setToolTip("Delete the currently selected room and all its classes")
+        self.delete_room_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.delete_room_btn.setFixedHeight(32)
+        self.delete_room_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #450a0a;
+                border: 1px solid #dc2626;
+                border-radius: 6px;
+                padding: 5px 10px;
+                color: #fca5a5;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #991b1b;
+                border-color: #ef4444;
+                color: #ffffff;
+            }
+            QPushButton:pressed {
+                background-color: #7f1d1d;
+                color: #fee2e2;
+            }
+        """)
+        self.delete_room_btn.clicked.connect(self._on_delete_room_clicked)
+        self.delete_room_btn.setVisible(False)
+        header_row.addWidget(self.delete_room_btn)
+
         layout.addLayout(header_row)
+
+        self.sub_lbl = QLabel("Weekly Timetable (8:00 AM - 8:00 PM). Use '+ Add Class' or select a room to schedule classes.")
+        self.sub_lbl.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};")
+        layout.addWidget(self.sub_lbl)
 
         # Weekly Table Grid
         self.table = TimetableGrid(TOTAL_HOURS, len(DAYS), self)
@@ -4002,6 +4028,7 @@ class TimetableView(QWidget):
         all_classes = self.timetable_service.class_repo.get_all(include_deleted=False)
 
         is_all_rooms = (selected_room.lower() == "all rooms")
+        self.delete_room_btn.setVisible(not is_all_rooms)
         if is_all_rooms:
             self.sub_lbl.setText("Weekly Timetable (8:00 AM - 8:00 PM). Use '+ Add Class' or select a room to schedule classes.")
             classes = all_classes
@@ -4027,6 +4054,7 @@ class TimetableView(QWidget):
         if idx >= 0:
             self.room_combo.setCurrentIndex(idx)
         self.room_combo.blockSignals(False)
+        self.delete_room_btn.setVisible(True)
 
         self.sub_lbl.setText(f"Weekly Timetable for Room {clean_room} (8:00 AM - 8:00 PM). Click or drag within a day's column to add a class.")
 
@@ -4050,6 +4078,7 @@ class TimetableView(QWidget):
 
         all_classes = self.timetable_service.class_repo.get_all(include_deleted=False)
         is_all = (clean_name.lower() == "all rooms")
+        self.delete_room_btn.setVisible(not is_all)
         if not is_all:
             classes = [c for c in all_classes if c.class_room.strip().lower() == clean_name.lower()]
             self.sub_lbl.setText(f"Weekly Timetable for Room {clean_name} (8:00 AM - 8:00 PM). Click or drag within a day's column to add a class.")
@@ -4070,6 +4099,49 @@ class TimetableView(QWidget):
                 idx = self.room_combo.findText(dlg.created_room_name)
                 if idx >= 0:
                     self.room_combo.setCurrentIndex(idx)
+
+    def _on_delete_room_clicked(self) -> None:
+        selected_room = self.room_combo.currentText().strip()
+        if not selected_room or selected_room.lower() == "all rooms":
+            return
+
+        all_classes = self.timetable_service.class_repo.get_all(include_deleted=False)
+        room_classes = [c for c in all_classes if c.class_room.strip().lower() == selected_room.lower()]
+        count = len(room_classes)
+        class_warning = f"\n\nThis will also delete {count} scheduled class{'es' if count != 1 else ''} in this room." if count > 0 else ""
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Delete Room")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"Are you sure you want to delete room '{selected_room}'?{class_warning}")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setStyleSheet("""
+            QMessageBox {
+                background-color: #1e293b;
+            }
+            QLabel {
+                color: #f8fafc;
+                font-size: 13px;
+            }
+            QPushButton {
+                background-color: #334155;
+                color: #f8fafc;
+                border: 1px solid #475569;
+                border-radius: 4px;
+                padding: 6px 14px;
+                font-size: 12px;
+                min-width: 60px;
+            }
+            QPushButton:hover {
+                background-color: #475569;
+            }
+        """)
+        if box.exec() == QMessageBox.StandardButton.Yes:
+            self.timetable_service.delete_room(selected_room, complete_wipe=False)
+            self.room_combo.setCurrentIndex(0)
+            self.refresh()
+            self.class_changed.emit()
 
     def _on_add_class_clicked(self) -> None:
         """Triggered by the '+ Add Class' button in header (especially useful in All Rooms view)."""
@@ -4113,6 +4185,7 @@ class TimetableView(QWidget):
         all_classes = self.timetable_service.class_repo.get_all(include_deleted=False)
 
         is_all_rooms = (selected_room.lower() == "all rooms")
+        self.delete_room_btn.setVisible(not is_all_rooms)
         if is_all_rooms:
             self.sub_lbl.setText("Weekly Timetable (8:00 AM - 8:00 PM). Use '+ Add Class' or select a room to schedule classes.")
             classes = all_classes

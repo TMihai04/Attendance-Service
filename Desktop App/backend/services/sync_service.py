@@ -60,6 +60,69 @@ class SyncService:
     def process_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Processes Step 1 of the synchronization handshake."""
         now = get_current_epoch()
+        last_sync = payload.get("last_sync_timestamp", 0)
+        device_id = payload.get("device_id")
+        device_name = payload.get("device_name")
+
+        # 0. Check Multi-Device Tracking & 30-day eviction for full_resync_required upfront
+        active_cutoff = now - (30 * 86400)
+        full_resync_required = False
+
+        if self.device_repo and device_id:
+            dev = self.device_repo.get_device(device_id)
+            if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
+                full_resync_required = True
+            elif last_sync > 0 and last_sync < active_cutoff:
+                full_resync_required = True
+        elif last_sync > 0 and last_sync < active_cutoff:
+            full_resync_required = True
+
+        if self.device_repo and device_id:
+            self.device_repo.upsert_device_sync(
+                device_id=device_id,
+                device_name=device_name,
+                last_sync_timestamp=now,
+            )
+
+        # When a full resync is required, query with effective timestamp 0 to dump the complete active master DB
+        effective_sync_ts = 0 if full_resync_required else last_sync
+
+        def _strip_pending_delete(d: Dict[str, Any]) -> Dict[str, Any]:
+            res = dict(d)
+            res.pop("pending_delete", None)
+            return res
+
+        # Snapshot server delta updates & active tombstones BEFORE applying phone's inbound modifications
+        # (Prevents echoing inbound students, classes, or RFIDs back in server_updates, omits subjects,
+        # completely strips pending_delete field, and strictly excludes soft-deleted items from updates)
+        updated_classes = [
+            _strip_pending_delete(c.to_dict())
+            for c in self.class_repo.get_modified_since(effective_sync_ts)
+            if not c.pending_delete
+        ]
+        updated_students = [
+            _strip_pending_delete(s.to_dict())
+            for s in self.student_repo.get_modified_since(effective_sync_ts)
+            if not s.pending_delete
+        ]
+        updated_rfids = [
+            _strip_pending_delete(r.to_dict())
+            for r in self.student_repo.get_modified_rfids_since(effective_sync_ts)
+            if not r.pending_delete
+        ]
+
+        if full_resync_required:
+            tombstones_to_delete = {
+                "classes": [],
+                "students": [],
+                "rfids": [],
+            }
+        else:
+            tombstones_to_delete = {
+                "classes": self.class_repo.get_pending_deletion_ids(),
+                "students": self.student_repo.get_pending_deletion_serials(),
+                "rfids": self.student_repo.get_pending_deletion_rfids(),
+            }
 
         # 1. Ingest Offline Sessions Uploaded by Phone
         sessions_in = payload.get("sessions", [])
@@ -171,13 +234,9 @@ class SyncService:
                 existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
                 if existing_card_owner:
                     if existing_card_owner.student_serial_number != serial:
-                        # FWW: Card belongs to another student
-                        rejected_registrations.append({
-                            "rfid": rfid,
-                            "student_serial": serial,
-                            "student_name": name or (existing_st.student_name if existing_st else ""),
-                            "reason": f"RFID '{rfid}' already belongs to student {existing_card_owner.student_name} ({existing_card_owner.student_serial_number}).",
-                        })
+                        # FWW: Card belongs to another student (record RFID string in rejected_registrations)
+                        if rfid not in rejected_registrations:
+                            rejected_registrations.append(rfid)
                         continue
                     else:
                         # Already bound to this student
@@ -205,10 +264,14 @@ class SyncService:
         dropped_attendances = []
 
         for scan in attendances_in:
+            att_id = scan.get("attendance_id") or scan.get("id")
             sid = scan.get("session_id")
             scan_ts = scan.get("scan_time")
             rfid = scan.get("scanned_rfid") or scan.get("rfid")
             serial = scan.get("student_serial_number") or scan.get("student_serial")
+
+            # Fallback to RFID / serial string identifier only if phone omitted attendance_id
+            drop_id = str(att_id) if att_id is not None else (str(rfid) if rfid else str(serial))
 
             if not rfid and serial:
                 rfid_cards = self.student_repo.get_by_serial(serial)
@@ -219,20 +282,10 @@ class SyncService:
 
             session = self.session_repo.get_by_id(sid, include_deleted=True)
             if not session:
-                dropped_attendances.append({
-                    "student_serial": serial,
-                    "rfid": rfid,
-                    "scan_time": scan_ts,
-                    "reason": f"Session '{sid}' does not exist on server.",
-                })
+                dropped_attendances.append(drop_id)
             elif scan_ts > session.scheduled_end:
                 # Late Scan Dropper
-                dropped_attendances.append({
-                    "student_serial": serial,
-                    "rfid": rfid,
-                    "scan_time": scan_ts,
-                    "reason": f"Scan occurred at {scan_ts}, after session ended at {session.scheduled_end}.",
-                })
+                dropped_attendances.append(drop_id)
             else:
                 result = self.attendance_service.record_scan(
                     session_id=sid,
@@ -243,41 +296,10 @@ class SyncService:
                 )
                 if result.get("status") == "OK":
                     accepted_count += 1
+                else:
+                    dropped_attendances.append(drop_id)
 
-        # 5. Compile Server Updates & Active Tombstones (NO sessions/attendances sent to phone)
-        last_sync = payload.get("last_sync_timestamp", 0)
-        updated_subjects = [s.to_dict() for s in self.subject_repo.get_modified_since(last_sync) if not s.pending_delete] if self.subject_repo else []
-        updated_classes = [c.to_dict() for c in self.class_repo.get_modified_since(last_sync) if not c.pending_delete]
-        updated_students = [s.to_dict() for s in self.student_repo.get_modified_since(last_sync) if not s.pending_delete]
-        updated_rfids = [r.to_dict() for r in self.student_repo.get_modified_rfids_since(last_sync) if not r.pending_delete]
-
-        tombstones_to_delete = {
-            "subjects": self.subject_repo.get_pending_deletion_names() if self.subject_repo else [],
-            "classes": self.class_repo.get_pending_deletion_ids(),
-            "students": self.student_repo.get_pending_deletion_serials(),
-            "rfids": self.student_repo.get_pending_deletion_rfids(),
-        }
-
-        # 6. Multi-Device Tracking: Record device sync & check 30-day eviction
-        device_id = payload.get("device_id")
-        device_name = payload.get("device_name")
-        full_resync_required = False
-        active_cutoff = now - (30 * 86400)
-
-        if self.device_repo and device_id:
-            dev = self.device_repo.get_device(device_id)
-            if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
-                full_resync_required = True
-            elif last_sync > 0 and last_sync < active_cutoff:
-                full_resync_required = True
-
-            self.device_repo.upsert_device_sync(
-                device_id=device_id,
-                device_name=device_name,
-                last_sync_timestamp=now,
-            )
-
-        # 7. Calculate Student Attendance Metrics (Option A)
+        # 5. Calculate Student Attendance Metrics (Option A)
         attendance_metrics = self.attendance_repo.get_all_student_attendance_metrics()
 
         logger.debug(
@@ -288,6 +310,17 @@ class SyncService:
             len(rejected_registrations),
         )
 
+        # Publish SyncCompletedEvent so desktop UI views refresh live on SYNC_PUSH
+        if self.event_bus:
+            self.event_bus.publish(
+                SyncCompletedEvent(
+                    attendances_added=accepted_count,
+                    dropped_count=len(dropped_attendances),
+                    records_purged=0,
+                    timestamp=now,
+                )
+            )
+
         return {
             "status": "SUCCESS",
             "server_timestamp": now,
@@ -296,7 +329,6 @@ class SyncService:
             "dropped_attendances": dropped_attendances,
             "rejected_registrations": rejected_registrations,
             "server_updates": {
-                "subjects": updated_subjects,
                 "classes": updated_classes,
                 "students": updated_students,
                 "rfids": updated_rfids,

@@ -559,6 +559,24 @@ class BLEManager:
             ctx.tx_char = tx_char
             ctx.rx_char = rx_char
 
+            # Automatically resolve write_response mode based on rx_char properties
+            rx_obj = None
+            for s in client.services:
+                for c in s.characteristics:
+                    if str(c.uuid).lower() == str(rx_char).lower():
+                        rx_obj = c
+                        break
+                if rx_obj:
+                    break
+
+            if rx_obj:
+                if "write-without-response" in rx_obj.properties:
+                    ctx.write_response = False
+                    logger.info(f"[BLEManager] Configured write-without-response (no ACK) for {port_label} on {rx_char}")
+                elif "write" in rx_obj.properties:
+                    ctx.write_response = True
+                    logger.info(f"[BLEManager] Configured write-with-response (ACK required) for {port_label} on {rx_char}")
+
             # Subscribe to inbound notifications on TX characteristic
             try:
                 await client.start_notify(
@@ -775,7 +793,23 @@ class BLEManager:
 
         async def _do_write():
             try:
-                await ctx.client.write_gatt_char(ctx.rx_char, payload, response=ctx.write_response)
+                # BLE ATT MTU chunking:
+                # Typically MTU is 247 on Windows/Android, payload size max is MTU - 3.
+                # If mtu_size is not available or large, clamp chunk size to max 240 bytes.
+                mtu_val = getattr(ctx.client, "mtu_size", 247)
+                if not isinstance(mtu_val, int):
+                    mtu_val = 247
+                chunk_size = max(20, min(mtu_val - 3, 240))
+
+                for offset in range(0, len(payload), chunk_size):
+                    chunk = payload[offset : offset + chunk_size]
+                    await asyncio.wait_for(
+                        ctx.client.write_gatt_char(ctx.rx_char, chunk, response=ctx.write_response),
+                        timeout=5.0,
+                    )
+                    if offset + chunk_size < len(payload):
+                        await asyncio.sleep(0.005)
+
                 ctx.consecutive_write_failures = 0
             except Exception as e:
                 ctx.consecutive_write_failures += 1
