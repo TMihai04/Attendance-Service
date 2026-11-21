@@ -281,6 +281,9 @@ class TimetableService:
         if not self.subject_repo:
             return False
         clean_name = subject_name.strip()
+        # Find active classes associated with this subject before deletion
+        affected_classes = self.class_repo.get_by_subject(clean_name, include_deleted=False) if self.class_repo else []
+
         # Explicit cascade deletion of all classes associated with this subject
         if self.class_repo:
             self.class_repo.delete_by_subject(clean_name, complete_wipe=complete_wipe)
@@ -290,33 +293,60 @@ class TimetableService:
         else:
             ok = self.subject_repo.soft_delete(clean_name)
         if ok and self.event_bus:
+            for c in affected_classes:
+                self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
             self.event_bus.publish(SubjectDeletedEvent(subject_name=clean_name))
         return ok
 
     def erase_subjects(self, complete_wipe: bool = False) -> int:
-        """Erases all subjects from the database."""
+        """Erases all subjects from the database and cascades to classes."""
         if not self.subject_repo:
             return 0
+        all_classes = self.class_repo.get_all(include_deleted=False) if self.class_repo else []
+        if self.class_repo:
+            self.erase_classes(complete_wipe=complete_wipe)
         if complete_wipe:
             count = self.subject_repo.hard_erase_all()
         else:
             count = self.subject_repo.soft_erase_all()
         if self.event_bus:
+            for c in all_classes:
+                self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
             self.event_bus.publish(SubjectDeletedEvent(subject_name="*"))
         return count
 
     def update_subject_color(self, subject_name: str, color: str) -> bool:
-        """Updates the theme color for an entire subject and publishes SubjectUpdatedEvent."""
+        """Updates the theme color for an entire subject, propagates to classes, and publishes events."""
         if not self.subject_repo:
             return False
         clean_name = subject_name.strip()
+        color_clean = color.strip() if color else "#2563eb"
         existing = self.subject_repo.get_by_name(clean_name, include_deleted=True)
-        if existing and existing.color == color and not existing.pending_delete:
+        if existing and existing.color == color_clean and not existing.pending_delete:
             return True
         now = get_current_epoch()
-        ok = self.subject_repo.update_subject_color(clean_name, color, updated_at=now)
-        if ok and self.event_bus:
-            self.event_bus.publish(SubjectUpdatedEvent(subject_name=clean_name, color=color))
+        ok = self.subject_repo.update_subject_color(clean_name, color_clean, updated_at=now)
+        if ok:
+            # Propagate color change to all non-deleted classes belonging to this subject
+            if self.class_repo:
+                self.class_repo.update_timestamp_by_subject(clean_name, updated_at=now)
+                affected_classes = self.class_repo.get_by_subject(clean_name, include_deleted=False)
+                if self.event_bus:
+                    for c in affected_classes:
+                        self.event_bus.publish(
+                            ClassUpdatedEvent(
+                                class_id=c.class_id,
+                                subject_name=c.subject_name,
+                                class_type=c.class_type,
+                                class_room=c.class_room,
+                                scheduled_start_hours=c.scheduled_start_hours,
+                                standard_duration_hours=c.standard_duration_hours,
+                                week_parity=c.week_parity,
+                                color=color_clean,
+                            )
+                        )
+            if self.event_bus:
+                self.event_bus.publish(SubjectUpdatedEvent(subject_name=clean_name, color=color_clean))
         return ok
 
     def rename_subject(self, old_name: str, new_name: str, color: Optional[str] = None) -> bool:
@@ -342,6 +372,24 @@ class TimetableService:
             return False, f"Room '{clean}' already exists."
         ok = self.class_repo.create_room(clean)
         return ok, ""
+
+    def delete_room(self, room_name: str, complete_wipe: bool = False) -> bool:
+        """Deletes a classroom and cascades deletion/tombstone to its classes, sessions, and attendances."""
+        clean = room_name.strip()
+        if not clean:
+            return False
+        # Find active classes in this room before deletion
+        affected_classes = self.class_repo.get_classes_in_room(clean, include_deleted=False) if self.class_repo else []
+
+        # Cascade deletion/tombstone of all classes, sessions, and attendances in this room
+        if self.class_repo:
+            self.class_repo.delete_by_room(clean, complete_wipe=complete_wipe)
+            self.class_repo.delete_room(clean)
+
+        if self.event_bus:
+            for c in affected_classes:
+                self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
+        return True
 
     def get_all_subjects(self) -> List[SubjectModel]:
         """Returns all registered academic subjects."""

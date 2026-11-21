@@ -185,11 +185,17 @@ class SessionRepository(BaseRepository):
 
     def mark_pending_delete(self, session_id: str, updated_at: Optional[int] = None) -> bool:
         updated_at = updated_at or int(time.time())
+        # Cascade tombstone to all attendances in this session
+        self._execute(
+            "UPDATE Attendances SET pending_delete = 1, updated_at = ? WHERE session_id = ? AND pending_delete = 0",
+            (updated_at, session_id),
+        )
         query = "UPDATE ClassSessions SET pending_delete = 1, updated_at = ? WHERE session_id = ?"
         cursor = self._execute(query, (updated_at, session_id))
         return cursor.rowcount > 0
 
     def hard_delete(self, session_id: str) -> bool:
+        self._execute("DELETE FROM Attendances WHERE session_id = ?", (session_id,))
         query = "DELETE FROM ClassSessions WHERE session_id = ?"
         cursor = self._execute(query, (session_id,))
         return cursor.rowcount > 0

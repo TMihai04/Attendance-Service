@@ -201,7 +201,7 @@ Initiates device authentication upon opening the connection port. Gated by the L
 ### 3.2 `SYNC_PUSH` (2-Phase Synchronization - Phase 1)
 
 #### Description
-Sends all buffered offline closed sessions, attendances, and student records (unified array for both new offline student registrations and profile updates with multi-card association) from the Phone to the Laptop. In return, receives master server reference entity deltas (`Subjects`, `Classes`, `Students`, `RFIDs`), tombstones to delete, and aggregated student attendance metrics. Note that Laptop sessions and raw attendances are **never** pushed to the Phone.
+Sends all buffered offline closed sessions, attendances, and student records (unified array for both new offline student registrations and profile updates with multi-card association) from the Phone to the Laptop. In return, receives master server reference entity deltas (`Classes`, `Students`, `RFIDs`), tombstones to delete, and aggregated student attendance metrics. Note that Laptop sessions and raw attendances are **never** pushed to the Phone. The Phone does not maintain `Subjects` or `Rooms` tables.
 
 #### Parameters
 | Parameter | Type | Required | Default | Description |
@@ -225,17 +225,17 @@ Sends all buffered offline closed sessions, attendances, and student records (un
 | `server_timestamp` | `integer` | Current Unix epoch on the Laptop. Used by Phone as its next `last_sync_timestamp`. |
 | `sessions_accepted` | `integer` | Count of offline sessions successfully ingested into master database. |
 | `attendances_accepted` | `integer` | Count of offline scans successfully stored in master database. |
-| `rejected_registrations` | `array[object]` | Registrations rejected because RFID already belonged to another student: `[{"rfid": "...", "student_serial": "...", "reason": "..."}]`. |
-| `dropped_attendances` | `array[object]` | Scans dropped due to late scan rejection (`scan_time > scheduled_end`) or invalid session ID. |
-| `server_updates` | `object` | Contains reference entities modified on server: `subjects`, `classes`, `students`, `rfids`. |
-| `tombstones_to_delete` | `object` | IDs flagged as `pending_delete`: `{"subjects": [...], "classes": [...], "students": [...], "rfids": [...]}`. |
+| `rejected_registrations` | `array[string]` | Flat list of RFID strings rejected because the RFID already belonged to another student: `["CARD-CONFLICT-01"]`. |
+| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to late scan rejection (`scan_time > scheduled_end`) or non-existent session ID: `["att-uuid-late-001"]`. |
+| `server_updates` | `object` | Contains reference entities modified on server: `classes`, `students`, `rfids` (Phone does not maintain a `Subjects` or `Rooms` table; subject changes propagate to `classes`). Computed as a pre-modification snapshot prior to applying inbound push data to prevent echoing. The `pending_delete` field is omitted from all objects, and soft-deleted entities are strictly excluded. When `full_resync_required` is `true`, this contains the complete active master database. |
+| `tombstones_to_delete` | `object` | IDs flagged as `pending_delete`: `{"classes": [...], "students": [...], "rfids": [...]}`. Sent as empty arrays when `full_resync_required` is `true`. |
 | `attendance_metrics` | `object` | Student attendance counts per subject and class type: `{"<serial>": {"<subject>": {"course": X, "lab": Y, "seminar": Z}}}`. |
-| `full_resync_required` | `boolean` | *Optional.* Flagged `true` if device has not synced in $> 30$ days (or is unknown). Indicates older tombstones were purged; phone should clear its mirror and re-populate. |
+| `full_resync_required` | `boolean` | *Optional.* Flagged `true` if device has not synced in $> 30$ days (or `last_sync_timestamp == 0`). When `true`, `server_updates` delivers the complete master database so the phone resets its mirror and immediately completes sync without needing a secondary request. |
 
 #### Further Requests / Next Actions Triggered
 - Upon receiving `SYNC_REPLY`, the Phone:
   1. If `full_resync_required` is `true`, clears local reference mirror tables.
-  2. Applies `server_updates` (`Subjects`, `Classes`, `Students`, `RFIDs`) to its local SQLite database.
+  2. Applies `server_updates` (`Classes`, `Students`, `RFIDs`) to its local SQLite database.
   3. Stores `attendance_metrics` locally to show student attendance progress offline.
   4. **Purges synced closed sessions and attendances** from its local database (active sessions stay open).
   5. Displays any `rejected_registrations` warnings to the user.
@@ -303,31 +303,12 @@ Sends all buffered offline closed sessions, attendances, and student records (un
   "sessions_accepted": 1,
   "attendances_accepted": 2,
   "dropped_attendances": [
-    {
-      "student_serial": "202499",
-      "rfid": "CARD-LATE-99",
-      "scan_time": 1700008000,
-      "reason": "Scan occurred at 1700008000, after session ended at 1700007200."
-    }
+    "att-local-402"
   ],
   "rejected_registrations": [
-    {
-      "rfid": "CARD-CONFLICT-01",
-      "student_serial": "100777",
-      "student_name": "Elena Radu",
-      "reason": "RFID 'CARD-CONFLICT-01' already belongs to student Mihai Ionescu (100123)."
-    }
+    "CARD-CONFLICT-01"
   ],
   "server_updates": {
-    "subjects": [
-      {
-        "subject_name": "Distributed Systems",
-        "color": "#3b82f6",
-        "created_at": 1700000000,
-        "updated_at": 1700003800,
-        "pending_delete": false
-      }
-    ],
     "classes": [
       {
         "class_id": "c7a10001-0000-0000-0000-000000000002",
@@ -339,8 +320,7 @@ Sends all buffered offline closed sessions, attendances, and student records (un
         "week_parity": "all",
         "color": "#3b82f6",
         "created_at": 1700000000,
-        "updated_at": 1700003800,
-        "pending_delete": false
+        "updated_at": 1700003800
       }
     ],
     "students": [
@@ -349,8 +329,7 @@ Sends all buffered offline closed sessions, attendances, and student records (un
         "student_name": "Mihai Ionescu",
         "faculty": "AC",
         "created_at": 1700000000,
-        "updated_at": 1700003800,
-        "pending_delete": false
+        "updated_at": 1700003800
       }
     ],
     "rfids": [
@@ -358,15 +337,11 @@ Sends all buffered offline closed sessions, attendances, and student records (un
         "rfid": "CARD-CONFLICT-01",
         "student_serial_number": "100123",
         "created_at": 1700000000,
-        "updated_at": 1700003800,
-        "pending_delete": false
+        "updated_at": 1700003800
       }
     ]
   },
   "tombstones_to_delete": {
-    "subjects": [
-      "Legacy Algorithms"
-    ],
     "classes": [
       "c7a10001-0000-0000-0000-000000000099"
     ],
@@ -396,9 +371,6 @@ Sends all buffered offline closed sessions, attendances, and student records (un
   "action": "DELETE_ACK",
   "device_id": "Pixel-8-Pro",
   "deleted_confirmed": {
-    "subjects": [
-      "Legacy Algorithms"
-    ],
     "classes": [
       "c7a10001-0000-0000-0000-000000000099"
     ],
@@ -457,7 +429,6 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
   "action": "DELETE_ACK",
   "device_id": "Pixel-8-Pro",
   "deleted_confirmed": {
-    "subjects": ["Legacy Algorithms"],
     "classes": ["c7a10001-0000-0000-0000-000000000099"],
     "students": ["100999"],
     "rfids": ["CARD-999"],
@@ -472,8 +443,8 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 {
   "action": "DELETE_ACK",
   "status": "SUCCESS",
-  "message": "Successfully purged 6 confirmed tombstone(s).",
-  "purged_count": 6
+  "message": "Successfully purged 5 confirmed tombstone(s).",
+  "purged_count": 5
 }
 ```
 
@@ -482,7 +453,7 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 ### 3.4 `AUTO_SYNC_ON` & `AUTO_SYNC_OFF` (Live Broadcast Subscription)
 
 #### Description
-Subscribes or unsubscribes the Mobile Phone from unsolicited real-time live event broadcasts published by the Laptop (`ATTENDANCE_RECORDED`, `ATTENDANCE_REMOVED`, `STUDENT_UPDATED`, `SUBJECT_UPDATED`, `SUBJECT_DELETED`, `CLASS_UPDATED`, `CLASS_DELETED`).
+Subscribes or unsubscribes the Mobile Phone from unsolicited real-time live event broadcasts published by the Laptop (`ATTENDANCE_RECORDED`, `ATTENDANCE_REMOVED`, `STUDENT_UPDATED`, `CLASS_UPDATED`, `CLASS_DELETED`).
 
 * **Initial Connection State**: `auto_sync_enabled = False` (quiet mode).
 * **Behavior when `AUTO_SYNC_OFF`**: The Laptop **suppresses all unsolicited live event pushes** to that phone. The connection remains alive and the Laptop continues answering all direct phone requests (`SYNC_PUSH`, `START_SESSION`, `SELECT_SESSION`, etc.).
@@ -1394,61 +1365,27 @@ Emitted when a timetable class is deleted on the Laptop.
 
 ---
 
-### 4.6 `SUBJECT_UPDATED` (Live Subject Color Updated Broadcast)
+### 4.6 Subject Color & Deletion Propagation (No `Subjects` Table on Phone)
 
-#### Trigger
-Emitted when a subject's theme color is updated on the Laptop.
-
-#### Parameters / Payload
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"SUBJECT_UPDATED"` |
-| `subject_name` | `string` | Subject name. |
-| `color` | `string` | New hex theme color code. |
-
-#### Accepted Responses
-- Fire-and-forget push; no wire response required.
-
-#### Phone Client Actions Triggered
-- Updates the subject color in `Phone_Subjects` and cascades the new color to all matching classes in `Phone_Classes`.
-
-#### Wire Example
-**Laptop Push Broadcast $\to$ Phone:**
-```json
-{
-  "action": "SUBJECT_UPDATED",
-  "subject_name": "Distributed Systems",
-  "color": "#10b981"
-}
-```
+The mobile phone application does not maintain an independent `Subjects` database table. Instead, subject visual themes and lifecycle events are propagated through the timetable classes:
+1. **Color Updates**: When a subject's theme color is updated on the Laptop, the Laptop bumps `updated_at` on all associated `Classes` in the database and broadcasts `CLASS_UPDATED` (with the new `color` attribute) for every affected class (see [Section 4.4](#44-class_updated-live-timetable-class-updated-broadcast)).
+2. **Subject Deletion**: When a subject is deleted from the Laptop, all associated classes are soft-deleted and the Laptop broadcasts `CLASS_DELETED` for every affected class (see [Section 4.5](#45-class_deleted-live-timetable-class-deletion-broadcast)).
+3. Standalone `SUBJECT_UPDATED` and `SUBJECT_DELETED` packets are not transmitted over the wire to the Phone.
 
 ---
 
-### 4.7 `SUBJECT_DELETED` (Live Subject Deletion Broadcast)
+### 4.7 Rooms and Cascading Deletion / Tombstones (No `Rooms` Table on Phone)
 
-#### Trigger
-Emitted when a subject is deleted from the Laptop (cascade deleting its associated classes).
-
-#### Parameters / Payload
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"SUBJECT_DELETED"` |
-| `subject_name` | `string` | Deleted subject name. |
-
-#### Accepted Responses
-- Fire-and-forget push; no wire response required.
-
-#### Phone Client Actions Triggered
-- Deletes the subject from `Phone_Subjects` and cascade deletes associated classes from `Phone_Classes`.
-
-#### Wire Example
-**Laptop Push Broadcast $\to$ Phone:**
-```json
-{
-  "action": "SUBJECT_DELETED",
-  "subject_name": "Distributed Systems"
-}
-```
+The mobile phone application does not maintain an independent `Rooms` database table.
+1. **Room Changes**: When a class changes rooms on the Laptop, `CLASS_UPDATED` is broadcast with the new `class_room` value.
+2. **Room Deletion**: When a room is deleted on the Laptop, all classes scheduled in that room are soft-deleted (tombstoned), and the Laptop broadcasts `CLASS_DELETED` for every affected class.
+3. Neither `ROOM_UPDATED` nor `ROOM_DELETED` packets are transmitted to the Phone. Neither `Rooms` nor `Subjects` are sent in `server_updates` or `tombstones_to_delete`.
+4. **Cascading Tombstones on Deletion**:
+   - Deleting a **Subject** cascades tombstones (`pending_delete = 1`, bumped `updated_at`) down to all associated `Classes`, all `ClassSessions` for those classes, and all `Attendances` for those sessions.
+   - Deleting a **Room** cascades tombstones down to all `Classes` scheduled in that room, all `ClassSessions` for those classes, and all `Attendances` for those sessions (and deletes the room record from `Rooms`).
+   - Deleting a **Class** cascades tombstones down to all `ClassSessions` for that class, and all `Attendances` for those sessions.
+   - Deleting a **Session** cascades tombstones down to all `Attendances` for that session.
+   - If active or selected sessions exist for deleted classes, rooms, or subjects, they are cleanly ended/closed, ESP unbinding is performed, and fallback selection is applied.
 
 ---
 
@@ -1546,31 +1483,12 @@ sequenceDiagram
      "sessions_accepted": 1,
      "attendances_accepted": 1,
      "dropped_attendances": [
-       {
-         "student_serial": "202499",
-         "rfid": "CARD-LATE",
-         "scan_time": 1700008000,
-         "reason": "Scan occurred after session ended."
-       }
+       "att-late-99"
      ],
      "rejected_registrations": [
-       {
-         "rfid": "CARD-CONFLICT",
-         "student_serial": "202488",
-         "student_name": "Bob",
-         "reason": "RFID already assigned."
-       }
+       "CARD-CONFLICT"
      ],
      "server_updates": {
-       "subjects": [
-         {
-           "subject_name": "Networks",
-           "color": "#10b981",
-           "created_at": 1700000000,
-           "updated_at": 1700001000,
-           "pending_delete": false
-         }
-       ],
        "classes": [
          {
            "class_id": "C1",
@@ -1582,8 +1500,7 @@ sequenceDiagram
            "week_parity": "all",
            "color": "#10b981",
            "created_at": 1700000000,
-           "updated_at": 1700001000,
-           "pending_delete": false
+           "updated_at": 1700001000
          }
        ],
        "students": [
@@ -1592,8 +1509,7 @@ sequenceDiagram
            "student_name": "Alice Cooper",
            "faculty": "AC",
            "created_at": 1700000000,
-           "updated_at": 1700001000,
-           "pending_delete": false
+           "updated_at": 1700001000
          }
        ],
        "rfids": [
@@ -1601,13 +1517,11 @@ sequenceDiagram
            "rfid": "CARD-01",
            "student_serial_number": "202401",
            "created_at": 1700000000,
-           "updated_at": 1700001000,
-           "pending_delete": false
+           "updated_at": 1700001000
          }
        ]
      },
      "tombstones_to_delete": {
-       "subjects": ["Old Subject"],
        "classes": ["C-OLD"],
        "students": ["9999"],
        "rfids": ["CARD-OLD"]
@@ -1626,7 +1540,6 @@ sequenceDiagram
      "action": "DELETE_ACK",
      "device_id": "Pixel-8",
      "deleted_confirmed": {
-       "subjects": ["Old Subject"],
        "classes": ["C-OLD"],
        "students": ["9999"],
        "rfids": ["CARD-OLD"],
@@ -1638,9 +1551,10 @@ sequenceDiagram
 7. **Laptop checks active 30-day minimum sync timestamp, purges eligible tombstones, and confirms**:
    ```json
    {
+     "action": "DELETE_ACK",
      "status": "SUCCESS",
-     "message": "Successfully purged 6 confirmed tombstone(s).",
-     "purged_count": 6
+     "message": "Successfully purged 5 confirmed tombstone(s).",
+     "purged_count": 5
    }
    ```
 
@@ -1687,14 +1601,11 @@ When the Phone is disconnected from the Laptop:
 4. Upon reconnecting, the Phone transmits queued scans in `SYNC_PUSH`.
 5. **Laptop Late Scan Filter**:
    - If a scan occurred at $T_{\text{scan}} \le T_{\text{scheduled\_end}}$, the Laptop records the scan and returns `attendances_accepted += 1`.
-   - If $T_{\text{scan}} > T_{\text{scheduled\_end}}$, the scan is **dropped**, and reported in `dropped_attendances`:
+   - If $T_{\text{scan}} > T_{\text{scheduled\_end}}$, the scan is **dropped**, and its attendance ID is reported in `dropped_attendances`:
      ```json
-     {
-       "student_serial": "202499",
-       "rfid": "CARD-99",
-       "scan_time": 1700008000,
-       "reason": "Scan occurred at 1700008000, after session ended at 1700007200."
-     }
+     [
+       "att-uuid-late-99"
+     ]
      ```
 
 ---
@@ -1722,7 +1633,5 @@ When the Phone is disconnected from the Laptop:
 | `ATTENDANCE_RECORDED`| Laptop $\to$ Phone & ESP32 | `session_id`, `student_serial`, `rfid`, `student_name`, `faculty`, `scan_time`, `source` | None (Broadcast push) | Upserts record into `Phone_Attendances` / ESP32 RAM |
 | `ATTENDANCE_REMOVED` | Laptop $\to$ Phone & ESP32 | `session_id`, `student_serial`, `attendance_id` | None (Broadcast push) | Removes attendance record in local mirror / ESP32 RAM |
 | `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfid`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & `RFIDs` |
-| `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror |
-| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror |
-| `SUBJECT_UPDATED` | Laptop $\to$ Phone | `subject_name`, `color` | None (Broadcast push) | Updates subject color in `Phone_Subjects` & cascades to classes |
-| `SUBJECT_DELETED` | Laptop $\to$ Phone | `subject_name` | None (Broadcast push) | Deletes subject and cascade deletes classes in `Phone_Classes` |
+| `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror (also triggered by subject color changes) |
+| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions) |

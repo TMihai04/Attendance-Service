@@ -620,9 +620,9 @@ class AttendanceApp:
     def _on_class_deleted(self, event: ClassDeletedEvent) -> None:
         """Pushes a CLASS_DELETED broadcast to Phone when a class is deleted."""
         if self.session_service:
-            active_s = self.session_repo.get_by_class_id(event.class_id)
+            active_s = self.session_repo.get_by_class_id(event.class_id, include_deleted=True)
             for s in active_s:
-                if s.is_active:
+                if s.is_active or s.session_id == self.session_service.selected_session_id:
                     self.session_service.delete_session(s.session_id)
 
         if not self.serial_manager and not self.ble_manager:
@@ -638,33 +638,12 @@ class AttendanceApp:
         logger.info(f"[Orchestrator] Pushed CLASS_DELETED to Phone for class {event.class_id}")
 
     def _on_subject_updated(self, event: SubjectUpdatedEvent) -> None:
-        """Pushes a SUBJECT_UPDATED broadcast to Phone when a subject color changes."""
-        if not self.serial_manager and not self.ble_manager:
-            return
-        payload = {
-            "action": "SUBJECT_UPDATED",
-            "subject_name": event.subject_name,
-            "color": event.color,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload)
-        logger.info(f"[Orchestrator] Pushed SUBJECT_UPDATED to Phone for subject '{event.subject_name}'")
+        """Internal handler when a subject is updated. (Phone does not use Subjects table; updates propagate via CLASS_UPDATED)."""
+        logger.debug(f"[Orchestrator] Subject '{event.subject_name}' updated (color: {event.color})")
 
     def _on_subject_deleted(self, event: SubjectDeletedEvent) -> None:
-        """Pushes a SUBJECT_DELETED broadcast to Phone when a subject is deleted."""
-        if not self.serial_manager and not self.ble_manager:
-            return
-        payload = {
-            "action": "SUBJECT_DELETED",
-            "subject_name": event.subject_name,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload)
-        logger.info(f"[Orchestrator] Pushed SUBJECT_DELETED to Phone for subject '{event.subject_name}'")
+        """Internal handler when a subject is deleted. (Phone does not use Subjects table; deletions propagate via CLASS_DELETED)."""
+        logger.debug(f"[Orchestrator] Subject '{event.subject_name}' deleted")
 
     def erase_all_tables(self, complete_wipe: bool = False) -> None:
         """Erases all application tables (Subjects, Classes, Students, RFIDs, Sessions, Attendances)."""
