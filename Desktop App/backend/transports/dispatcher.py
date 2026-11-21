@@ -271,23 +271,23 @@ class ActionDispatcher:
         return {"action": "REOPEN_SESSION", "status": "ERROR", "message": "Reopening sessions is permanently disabled."}
 
     def _handle_scan(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        rfid = payload.get("rfid")
-        if not rfid:
+        rfid = (payload.get("rfid") or payload.get("scanned_rfid") or "").strip()
+        student_serial = (payload.get("student_serial") or payload.get("student_serial_number") or "").strip()
+        if not rfid and not student_serial:
             return {
                 "action": "SCAN_ACK",
                 "status": "ERROR",
-                "message": "Missing 'rfid' in SCAN request.",
+                "message": "Missing 'student_serial' or 'rfid' in SCAN request.",
             }
 
         session_id = payload.get("session_id")
-        student_serial = payload.get("student_serial")
         scan_time = payload.get("scan_time")
-        source = payload.get("source", "ESP32")
+        source = payload.get("source", "ESP32" if rfid else "PHONE")
 
         res = self.attendance_service.record_scan(
             session_id=session_id,
             rfid=rfid,
-            student_serial=student_serial,
+            student_serial=student_serial or None,
             scan_time=scan_time,
             source=source,
         )
