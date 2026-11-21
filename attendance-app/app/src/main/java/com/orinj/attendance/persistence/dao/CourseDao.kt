@@ -7,6 +7,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import com.orinj.attendance.persistence.entity.Course
 import com.orinj.attendance.persistence.entity.CourseWithSessions
 import com.orinj.attendance.persistence.entity.Session
@@ -21,8 +22,14 @@ interface CourseDao {
     @Update
     suspend fun update(course: Course)
 
+    @Upsert
+    suspend fun upsert(course: Course)
+
     @Delete
     suspend fun delete(course: Course)
+
+    @Query("delete from ${Constants.Db.COURSES_TABLE_NAME}")
+    suspend fun deleteAllCourses()
 
     @Query("select * from ${Constants.Db.COURSES_TABLE_NAME} where id = :id")
     fun getCourse(id: String): Flow<Course>

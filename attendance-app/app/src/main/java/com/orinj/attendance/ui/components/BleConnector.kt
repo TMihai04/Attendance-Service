@@ -35,6 +35,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.orinj.attendance.R
+import com.orinj.attendance.ble.BleManager
 import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
 import com.orinj.attendance.ui.theme.AttendanceTheme
 
@@ -69,6 +70,7 @@ fun BleConnector(
                         val displayIconId = when (bleState) {
                             BleConnectorViewModel.BLE_STATE_DISCONNECTED -> R.drawable.ic_bt_disconnected
                             BleConnectorViewModel.BLE_STATE_ADVERTISE -> R.drawable.ic_bt_searching
+                            BleConnectorViewModel.BLE_STATE_CONNECTING -> R.drawable.ic_bt_searching
                             BleConnectorViewModel.BLE_STATE_CONNECTED -> R.drawable.ic_bt_connected
                             else -> R.drawable.ic_bt_disconnected
                         }
@@ -127,10 +129,9 @@ fun BleConnector(
                                             targetValue = targetValue,
                                             animationSpec = tween(
                                                 durationMillis = 3000,
-                                                delayMillis = 500
                                             ),
                                             finishedListener = { _ ->
-                                                targetValue -= 360f
+                                                targetValue -= if (isSyncing) 360f else 0f
                                             }
                                         )
 
@@ -146,7 +147,7 @@ fun BleConnector(
                                                 onSync()
                                                 targetValue = -360f
                                             },
-                                            enabled = !isAutoSyncEnabled,
+                                            enabled = !isAutoSyncEnabled && !isSyncing,
                                             modifier = Modifier.rotate(angle)
                                         ) {
                                             Icon(
@@ -162,11 +163,13 @@ fun BleConnector(
 
                     Button(
                         onClick = onAdvertise,
+                        enabled = bleState != BleConnectorViewModel.BLE_STATE_CONNECTING
                     ) {
                         Text(
                             text = when (bleState) {
                                 BleConnectorViewModel.BLE_STATE_DISCONNECTED -> "Advertise"
                                 BleConnectorViewModel.BLE_STATE_ADVERTISE -> "Cancel"
+                                BleConnectorViewModel.BLE_STATE_CONNECTING -> "Connecting"
                                 BleConnectorViewModel.BLE_STATE_CONNECTED -> "Disconnect"
                                 else -> "Oops"
                             }

@@ -257,10 +257,24 @@ private fun StudentDialog(
                                     }
 
                                     itemsIndexed(attendanceCounts) { index, attendanceCount ->
-                                        TextRowWide(
-                                            leftText = attendanceCount.type,
-                                            rightText = attendanceCount.count.toString()
-                                        )
+                                        if (attendanceCount.courseCount > 0) {
+                                            TextRowWide(
+                                                leftText = "Course",
+                                                rightText = attendanceCount.courseCount.toString()
+                                            )
+                                        }
+                                        if (attendanceCount.labCount > 0) {
+                                            TextRowWide(
+                                                leftText = "Lab",
+                                                rightText = attendanceCount.labCount.toString()
+                                            )
+                                        }
+                                        if (attendanceCount.seminarCount > 0) {
+                                            TextRowWide(
+                                                leftText = "Seminar",
+                                                rightText = attendanceCount.seminarCount.toString()
+                                            )
+                                        }
                                         if (index == attendanceCounts.lastIndex && subject != lastSubject) {
                                             HorizontalDivider(
                                                 modifier = Modifier
@@ -493,46 +507,25 @@ fun PreviewStudentMenuDialogWithAttendances() {
             studentsByFaculty = emptyMap(),
             studentAttendanceCounts = listOf(
                 AttendanceCount(
-                    id = "deadbeef0",
                     studentId = "deadbeef",
                     subject = "ER",
-                    type = "Lab",
-                    count = 3
+                    courseCount = 0,
+                    labCount = 3,
+                    seminarCount = 0
                 ),
                 AttendanceCount(
-                    id = "deadbeef1",
-                    studentId = "deadbeef",
-                    subject = "ER",
-                    type = "Course",
-                    count = 1
-                ),
-                AttendanceCount(
-                    id = "deadbeef2",
                     studentId = "deadbeef",
                     subject = "ASO",
-                    type = "Lab",
-                    count = 2
+                    courseCount = 5,
+                    labCount = 2,
+                    seminarCount = 0
                 ),
                 AttendanceCount(
-                    id = "deadbeef3",
                     studentId = "deadbeef",
                     subject = "MM",
-                    type = "Course",
-                    count = 1
-                ),
-                AttendanceCount(
-                    id = "deadbeef3",
-                    studentId = "deadbeef",
-                    subject = "MM",
-                    type = "Lab",
-                    count = 5
-                ),
-                AttendanceCount(
-                    id = "deadbeef3",
-                    studentId = "deadbeef",
-                    subject = "MM",
-                    type = "Seminar",
-                    count = 7
+                    courseCount = 2,
+                    labCount = 0,
+                    seminarCount = 5
                 ),
             ),
             onAddStudents = {},

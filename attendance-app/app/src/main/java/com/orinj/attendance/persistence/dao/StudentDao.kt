@@ -8,6 +8,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.utils.Constants
@@ -21,8 +22,14 @@ interface StudentDao {
     @Update
     suspend fun update(student: Student)
 
+    @Upsert
+    suspend fun upsert(student: Student)
+
     @Delete
     suspend fun delete(student: Student)
+
+    @Query("delete from ${Constants.Db.STUDENTS_TABLE_NAME}")
+    suspend fun deleteAllStudents()
 
     @Query("select * from ${Constants.Db.STUDENTS_TABLE_NAME} where serial = :serial")
     fun getStudentById(serial: String): Flow<Student>

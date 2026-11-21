@@ -1,15 +1,20 @@
 package com.orinj.attendance.ui.components.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.orinj.attendance.ble.BleManager
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 
 class BleConnectorViewModel: ViewModel() {
     companion object {
         const val DEFAULT_HAS_PERMISSIONS: Boolean = false
         const val BLE_STATE_DISCONNECTED: Int = 0
         const val BLE_STATE_ADVERTISE: Int = 1
-        const val BLE_STATE_CONNECTED: Int = 2
+        const val BLE_STATE_CONNECTING: Int = 2
+        const val BLE_STATE_CONNECTED: Int = 3
         const val DEFAULT_BLE_STATE: Int = BLE_STATE_DISCONNECTED
         const val DEFAULT_AUTO_SYNC: Boolean = false
         const val DEFAULT_IS_SYNCING: Boolean = false
@@ -18,20 +23,26 @@ class BleConnectorViewModel: ViewModel() {
     private val _hasPermissions = MutableStateFlow(DEFAULT_HAS_PERMISSIONS)
     val hasPermissions = _hasPermissions.asStateFlow()
 
-    private val _bleState = MutableStateFlow(DEFAULT_BLE_STATE)
-    val bleState = _bleState.asStateFlow()
+    val bleState = BleManager.bleState.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = BleManager.bleState.value
+    )
 
-    private val _isAutoSyncEnabled = MutableStateFlow(DEFAULT_AUTO_SYNC)
-    val isAutoSyncEnabled = _isAutoSyncEnabled.asStateFlow()
+    val isAutoSyncEnabled = BleManager.isAutoSyncEnabled.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = BleManager.isAutoSyncEnabled.value
+    )
 
-    private val _isSyncing = MutableStateFlow(DEFAULT_IS_SYNCING)
-    val isSyncing = _isSyncing.asStateFlow()
+    val isSyncing = BleManager.isSyncing.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = BleManager.isSyncing.value
+    )
 
     fun resetModel() {
         resetHasPermissions()
-        resetBleState()
-        resetAutoSync()
-        resetIsSyncing()
     }
 
     fun setHasPermissions(isAllowed: Boolean) {
@@ -40,29 +51,5 @@ class BleConnectorViewModel: ViewModel() {
 
     fun resetHasPermissions() {
         _hasPermissions.value = DEFAULT_HAS_PERMISSIONS
-    }
-
-    fun setBleState(newState: Int) {
-        _bleState.value = newState
-    }
-
-    fun resetBleState() {
-        _bleState.value = DEFAULT_BLE_STATE
-    }
-
-    fun setAutoSync(newValue: Boolean) {
-        _isAutoSyncEnabled.value = newValue
-    }
-
-    fun resetAutoSync() {
-        _isAutoSyncEnabled.value = DEFAULT_AUTO_SYNC
-    }
-
-    fun setIsSyncing(newState: Boolean) {
-        _isSyncing.value = newState
-    }
-
-    fun resetIsSyncing() {
-        _isSyncing.value = DEFAULT_IS_SYNCING
     }
 }

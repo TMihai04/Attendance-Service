@@ -3,6 +3,10 @@ package com.orinj.attendance.ble.request
 import android.os.Build
 import com.google.gson.annotations.SerializedName
 import com.orinj.attendance.ble.message.MessageJSONable
+import com.orinj.attendance.persistence.entity.Attendance
+import com.orinj.attendance.persistence.entity.Card
+import com.orinj.attendance.persistence.entity.Session
+import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.utils.Constants
 
 data class SyncPush(
@@ -36,4 +40,44 @@ data class SyncPush(
         @SerializedName("created_at") val createdAt: Long,
         @SerializedName("updated_at") val updatedAt: Long,
     ): MessageJSONable()
+
+    companion object {
+        fun fromData(
+            timestamp: Long,
+            sessions: List<Session>,
+            attendances: List<Attendance>,
+            students: Map<Student, List<Card>>
+        ): SyncPush {
+            val sessionObjects = sessions.map { SessionObject(
+                id = it.id,
+                courseId = it.courseId,
+                startedAt = it.createdAt,
+                expiresAt = it.expiresAt,
+                createdAt = it.createdAt,
+                updatedAt = it.updatedAt
+            ) }
+            val attendanceObjects = attendances.map { AttendanceObject(
+                sessionId = it.sessionId,
+                studentId = it.studentId,
+                createdAt = it.createdAt
+            ) }
+            val studentObjects = students.map { (student, cards) ->
+                StudentObject(
+                    rfids = cards.map { it.rfid },
+                    serial = student.serial,
+                    name = student.name,
+                    faculty = student.faculty,
+                    createdAt = student.createdAt,
+                    updatedAt = student.updatedAt
+                )
+            }
+
+            return SyncPush(
+                listSyncTimestamp = timestamp,
+                sessions = sessionObjects,
+                attendances = attendanceObjects,
+                students = studentObjects
+            )
+        }
+    }
 }

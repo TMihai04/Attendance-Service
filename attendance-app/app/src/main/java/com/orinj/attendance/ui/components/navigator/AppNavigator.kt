@@ -47,12 +47,16 @@ import com.orinj.attendance.ui.components.viewmodel.NfcRegisterViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.components.viewmodel.StudentMenuViewModel
 import com.orinj.attendance.ble.BleManager
+import com.orinj.attendance.ble.request.SyncPush
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.getActivityOrNull
+import com.orinj.attendance.utils.getPreferencesSyncTimestamp
 import com.orinj.attendance.utils.getUtcNow
 import com.orinj.attendance.utils.makeToast
 import com.orinj.attendance.utils.toEntity
 import com.orinj.attendance.utils.toState
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
@@ -160,7 +164,7 @@ fun AppNavigator(
             }.collectAsState(null)
 
             if (coursesWithActiveSessions.isEmpty()) {
-                attendanceViewModel.setSelectorState(false)
+                attendanceViewModel.setSelectorState(true)
             }
 
             DisposableEffect(Unit) {
@@ -345,22 +349,13 @@ fun AppNavigator(
                 if (result.resultCode == Activity.RESULT_OK) BleManager.startGattServer(context)
             }
 
+            val coroutineScope = rememberCoroutineScope()
+
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 if (Constants.Permissions.RUNTIME_BLE_PERMISSIONS.all {
                         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
                     }) {
                     bleConnectorViewModel.setHasPermissions(true)
-                }
-            }
-
-            LaunchedEffect(BleManager.isAdvertising, BleManager.isConnected) {
-                Log.d("BleManager+", "A: ${BleManager.isAdvertising}, C: ${BleManager.isConnected}")
-                if (!BleManager.isAdvertising && !BleManager.isConnected) {
-                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
-                } else if (BleManager.isAdvertising) {
-                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_ADVERTISE)
-                } else {
-                    bleConnectorViewModel.setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
                 }
             }
 
@@ -370,10 +365,6 @@ fun AppNavigator(
                 }
 
                 onDispose {
-                    if (BleManager.canAdvertise() && BleManager.isAdvertising) {
-                        BleManager.stopAdvertising()
-                    }
-
                     bleConnectorViewModel.resetModel()
                 }
             }
@@ -390,10 +381,10 @@ fun AppNavigator(
                     activity.startActivity(settingsIntent)
                 },
                 onAdvertise = {
-                    if (BleManager.isConnected) {
+                    if (bleState == BleConnectorViewModel.BLE_STATE_CONNECTED) {
                         BleManager.disconnectDevice()
                     } else if (BleManager.canAdvertise()) {
-                        if (!BleManager.isAdvertising) {
+                        if (bleState != BleConnectorViewModel.BLE_STATE_ADVERTISE) {
                             BleManager.startGattServer(context)
                         } else {
                             BleManager.stopAdvertising()
@@ -404,12 +395,33 @@ fun AppNavigator(
                     }
                 },
                 isAutoSyncEnabled = isAutoSyncEnabled,
-                onToggleAutoSync = { value ->
-                    bleConnectorViewModel.resetIsSyncing()
-                    bleConnectorViewModel.setAutoSync(value)
-                },
+                onToggleAutoSync = { value -> BleManager.setAutoSync(value) },
                 isSyncing = isSyncing,
-                onSync = { if (!isSyncing) bleConnectorViewModel.setIsSyncing(true) }
+                onSync = {
+                    BleManager.setIsSyncing(true)
+
+                    coroutineScope.launch {
+                        val timestamp = getUtcNow()
+                        val result = BleManager.sendMessage(
+                            SyncPush.fromData(
+                                timestamp = getPreferencesSyncTimestamp(context)!!,
+                                sessions = dataRepository.getSessionsAfterTimestamp(timestamp)
+                                    .first(),
+                                attendances = dataRepository.getAttendancesAfterTimestamp(timestamp)
+                                    .first(),
+                                students = dataRepository.getStudentsWithCardAfterTimestamp(
+                                    timestamp
+                                ).first()
+                            )
+                        )
+                        // TODO: Delete sessions and attendances after sending. Attendance delete after send, Session delete after send (if ended)
+
+                        if (!result) {
+                            makeToast(context, "Error syncing with central device")
+                            BleManager.setIsSyncing(false)
+                        }
+                    }
+                }
             )
         }
     }

@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.utils.Constants
@@ -18,6 +19,9 @@ interface CardDao {
 
     @Update
     suspend fun update(card: Card)
+
+    @Upsert
+    suspend fun upsert(card: Card)
 
     @Delete
     suspend fun delete(card: Card)

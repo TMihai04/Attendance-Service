@@ -19,23 +19,50 @@ import android.content.Context
 import android.os.ParcelUuid
 import android.util.Log
 import androidx.annotation.RequiresPermission
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import com.orinj.attendance.ble.message.MessageJSONable
+import com.orinj.attendance.ble.request.AuthRequest
+import com.orinj.attendance.ble.request.DeleteAck
+import com.orinj.attendance.ble.request.LaptopAnnounce
+import com.orinj.attendance.ble.response.AuthAck
+import com.orinj.attendance.ble.response.DeleteAckResponse
+import com.orinj.attendance.ble.response.SyncReply
+import com.orinj.attendance.ble.response.toEntity
+import com.orinj.attendance.persistence.LocalDatabase
+import com.orinj.attendance.persistence.OfflineDataRepository
+import com.orinj.attendance.persistence.entity.Attendance
+import com.orinj.attendance.persistence.entity.Card
+import com.orinj.attendance.persistence.entity.Course
+import com.orinj.attendance.persistence.entity.Student
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel.Companion.DEFAULT_AUTO_SYNC
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel.Companion.DEFAULT_IS_SYNCING
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.datastore
+import com.orinj.attendance.utils.setPreferencesSyncTimestamp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.UUID
+import kotlin.reflect.KClass
 
 object BleManager {
     val TAG = "BleManager"
-    var isAdvertising: Boolean by mutableStateOf(false)
-    var isConnected: Boolean by mutableStateOf(false)
 
+    private val _bleState = MutableStateFlow(BleConnectorViewModel.DEFAULT_BLE_STATE)
+    val bleState = _bleState.asStateFlow()
+
+    private val _isAutoSyncEnabled = MutableStateFlow(DEFAULT_AUTO_SYNC)
+    val isAutoSyncEnabled = _isAutoSyncEnabled.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(DEFAULT_IS_SYNCING)
+    val isSyncing = _isSyncing.asStateFlow()
+
+    private var methods: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>? = null
     private var appId: String? = null
+
     private var bluetoothManager: BluetoothManager? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -49,22 +76,20 @@ object BleManager {
     private val parcelServiceUuid = ParcelUuid(SERVICE_UUID)
 
     private var connectedDevice: BluetoothDevice? = null
-    private var hasDeviceAnnouncedItself: Boolean = false
-    private var isAuthenticated: Boolean = false
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             super.onStartSuccess(settingsInEffect)
 
             Log.d(TAG, "Successfully started advertiser")
-            isAdvertising = true
+            setBleState(BleConnectorViewModel.BLE_STATE_ADVERTISE)
         }
 
         override fun onStartFailure(errorCode: Int) {
             super.onStartFailure(errorCode)
 
             Log.w(TAG, "Failed to start advertiser - code: $errorCode")
-            isAdvertising = false
+            setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
         }
     }
 
@@ -83,6 +108,7 @@ object BleManager {
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 bleWorker = BleBackgroundWorker(
+                    methods = methods!!,
                     gattServer = gattServer!!,
                     serviceUuid = SERVICE_UUID,
                     characteristicUuid = CHARACTERISTIC_UUID_TX,
@@ -112,17 +138,15 @@ object BleManager {
                     }
                     Log.d(TAG, "Connected a device")
 
-                    isConnected = true
+                    setBleState(BleConnectorViewModel.BLE_STATE_CONNECTING)
                     connectedDevice = device
                     stopAdvertising()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     Log.d(TAG, "Disconnected a device")
                     if (connectedDevice == device) {
-                        isConnected = false
+                        setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
                         connectedDevice = null
-                        hasDeviceAnnouncedItself = false
-                        isAuthenticated = false
                         Log.d(TAG, bluetoothManager?.getConnectedDevices(BluetoothGatt.GATT_SERVER)?.map { it.address }?.joinToString { it } ?: "null-devices")
                     }
                 }
@@ -282,7 +306,7 @@ object BleManager {
             val jsonString = value?.decodeToString()
             Log.d(TAG, "r=$requestId, ch=${characteristic?.uuid}, pw=$preparedWrite, rn=$responseNeeded, of=$offset, v=$jsonString")
 
-            bleWorker?.handleRequest(device, value)
+            bleWorker?.handleRequest(device, offset, value)
         }
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
@@ -299,6 +323,7 @@ object BleManager {
     }
 
     suspend fun init(context: Context) {
+        // For `BleManager`
         appId = context.datastore.data.map { preferences -> preferences[Constants.Preferences.APP_ID] }.first()
         bluetoothManager = context.getSystemService(BluetoothManager::class.java)
         bluetoothAdapter = bluetoothManager?.adapter
@@ -306,9 +331,135 @@ object BleManager {
 
         if (bluetoothAdapter == null) Log.w(TAG, "BluetoothAdapter is null")
         if (advertiser == null) Log.w(TAG, "bluetoothLeAdvertiser is null")
+
+        // For `BleBackgroundWorker`
+        val db = LocalDatabase.getDatabase(context)
+        val dataRepository = OfflineDataRepository(
+            db.cardDao(),
+            db.studentDao(),
+            db.attendanceDao(),
+            db.courseDao(),
+            db.sessionDao(),
+            db.attendanceCountDao()
+        )
+
+        // Auth
+        methods = mapOf(
+            LaptopAnnounce::class to { _ ->
+                try {
+                    sendMessage(AuthRequest(deviceId = appId!!))
+                } catch (_: SecurityException) { }
+            },
+            AuthAck::class to { _ ->
+                setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
+            },
+            SyncReply::class to { m ->
+                val msg = m as SyncReply
+
+                runBlocking {
+                    setPreferencesSyncTimestamp(context, msg.serverTimestamp)
+
+                    if (msg.fullResyncRequired) {
+                        launch {
+                            dataRepository.deleteAllCourses()
+                            dataRepository.deleteAllStudents()
+                        }
+                    } else {
+                        launch {
+                            msg.rejectedAttendances.forEach {
+                                dataRepository.deleteAttendance(
+                                    Attendance(
+                                        id = it,
+                                        sessionId = "",
+                                        studentId = ""
+                                    )
+                                )
+                            }
+                            msg.rejectedRegistrations.forEach {
+                                dataRepository.deleteCard(
+                                    Card(
+                                        rfid = it,
+                                        studentId = ""
+                                    )
+                                )
+                            }
+                        }
+
+                        launch {
+                            msg.tombstones.classes.forEach {
+                                dataRepository.deleteCourse(
+                                    Course(
+                                        id = it,
+                                        subject = "",
+                                        type = "",
+                                        room = "",
+                                        weekParity = null,
+                                        startInHours = 0,
+                                        duration = 0,
+                                    )
+                                )
+                            }
+                            msg.tombstones.rfids.forEach {
+                                dataRepository.deleteCard(
+                                    Card(
+                                        rfid = it,
+                                        studentId = ""
+                                    )
+                                )
+                            }
+                            msg.tombstones.students.forEach {
+                                dataRepository.deleteStudent(
+                                    Student(
+                                        serial = it,
+                                        name = "",
+                                        faculty = ""
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    launch {
+                        msg.serverUpdates.classes.forEach {
+                            dataRepository.upsertCourse(it.toEntity())
+                        }
+                        msg.serverUpdates.students.forEach {
+                            dataRepository.upsertStudent(it.toEntity())
+                        }
+                        msg.serverUpdates.rfids.forEach {
+                            dataRepository.updateCard(it.toEntity())
+                        }
+                    }
+
+                    launch {
+                        msg.attendanceMetrics.forEach { (serial, metricsByCourse) ->
+                            metricsByCourse.forEach { (course, metrics) ->
+                                dataRepository.upsertAttendanceCount(metrics.toEntity(serial, course))
+                            }
+                        }
+                    }
+                }
+
+                try {
+                    sendMessage(
+                        DeleteAck.fromData(
+                            classes = msg.tombstones.classes,
+                            students = msg.tombstones.students,
+                            rfids = msg.tombstones.rfids,
+                        )
+                    )
+                } catch(_: SecurityException) { }
+            },
+            DeleteAckResponse::class to {
+                setIsSyncing(false)
+            }
+        )
     }
 
-    fun canAdvertise(): Boolean = bluetoothAdapter?.isEnabled == true && advertiser != null && !isConnected
+    fun canAdvertise(): Boolean = bluetoothAdapter?.isEnabled == true
+            && advertiser != null
+            && _bleState.value != BleConnectorViewModel.BLE_STATE_CONNECTING
+            && _bleState.value != BleConnectorViewModel.BLE_STATE_CONNECTED
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun sendMessage(message: MessageJSONable): Boolean {
@@ -350,7 +501,9 @@ object BleManager {
         } catch (e: SecurityException) {
             e.message?.let { Log.e(TAG, it) }
         }
-        isAdvertising = false
+        if (_bleState.value != BleConnectorViewModel.BLE_STATE_CONNECTING) {
+            setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+        }
 
         Log.d(TAG, "Advertising stopped")
     }
@@ -408,11 +561,12 @@ object BleManager {
         try {
             gattServer?.close().let { bleWorker = null }
             gattServer = null
+            bleWorker = null
         } catch (e: SecurityException) {
             e.message?.let { Log.e(TAG, it) }
         }
 
-        isConnected = false
+        setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
     }
 
     fun disconnectDevice() {
@@ -429,5 +583,17 @@ object BleManager {
                 e.message?.let { Log.e(TAG, it) }
             }
         }
+    }
+
+    fun setBleState(newState: Int) {
+        _bleState.value = newState
+    }
+
+    fun setIsSyncing(newState: Boolean) {
+        _isSyncing.value = newState
+    }
+
+    fun setAutoSync(newState: Boolean) {
+        _isAutoSyncEnabled.value = newState
     }
 }

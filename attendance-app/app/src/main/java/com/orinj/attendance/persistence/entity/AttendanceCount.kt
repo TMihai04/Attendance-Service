@@ -8,7 +8,7 @@ import com.orinj.attendance.utils.getUtcNow
 
 @Entity(
     tableName = Constants.Db.ATTENDANCE_COUNTS_TABLE_NAME,
-    primaryKeys = ["id"],
+    primaryKeys = ["studentId", "subject"],
     foreignKeys = [
         ForeignKey(
             entity = Student::class,
@@ -18,15 +18,15 @@ import com.orinj.attendance.utils.getUtcNow
         )
     ],
     indices = [
-        Index(value = ["studentId"])
+        Index("studentId", unique = false)
     ]
 )
 data class AttendanceCount(
-    val id: String,
     val studentId: String,
     val subject: String,
-    val type: String,
-    val count: Int,
+    val courseCount: Int,
+    val labCount: Int,
+    val seminarCount: Int,
     val updatedAt: Long = getUtcNow(),
     val createdAt: Long = getUtcNow(),
 )

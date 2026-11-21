@@ -9,7 +9,9 @@ import com.orinj.attendance.ble.request.AuthRequest
 import com.orinj.attendance.ble.request.DisconnectRequest
 import com.orinj.attendance.ble.request.LaptopAnnounce
 import com.orinj.attendance.ble.response.AuthAck
+import com.orinj.attendance.ble.response.DeleteAckResponse
 import com.orinj.attendance.ble.response.DisconnectAck
+import com.orinj.attendance.ble.response.SyncReply
 import com.orinj.attendance.utils.Constants
 import java.lang.reflect.Type
 
@@ -26,7 +28,9 @@ class MessageDeserializer : JsonDeserializer<MessageJSONable> {
             Constants.BleAction.CONN_ACK -> AuthAck::class.java
             Constants.BleAction.DISCONNECT_REQ -> DisconnectRequest::class.java
             Constants.BleAction.DISCONNECT_ACK -> DisconnectAck::class.java
-            else -> throw JsonParseException("Unknown action: $action")
+            Constants.BleAction.SYNC_REPLY -> SyncReply::class.java
+            Constants.BleAction.DELETE_ACK -> DeleteAckResponse::class.java
+            else -> throw JsonParseException("Unknown action: $action") // TODO: Filter for the `status` field as well
         }
 
         return context?.deserialize(obj, clazz)

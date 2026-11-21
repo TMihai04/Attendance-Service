@@ -3,6 +3,7 @@ package com.orinj.attendance.ble
 import android.Manifest
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGattServer
+import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresPermission
@@ -13,9 +14,16 @@ import com.orinj.attendance.ble.request.AuthRequest
 import com.orinj.attendance.ble.request.DisconnectRequest
 import com.orinj.attendance.ble.request.LaptopAnnounce
 import com.orinj.attendance.ble.response.AuthAck
+import com.orinj.attendance.ble.response.SyncReply
+import com.orinj.attendance.persistence.DataRepository
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import java.util.UUID
+import kotlin.math.min
+import kotlin.reflect.KClass
 
 class BleBackgroundWorker(
+    private val methods: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>,
     private val gattServer: BluetoothGattServer,
     private val appId: String,
     serviceUuid: UUID,
@@ -26,28 +34,43 @@ class BleBackgroundWorker(
         .getService(serviceUuid)
         .getCharacteristic(characteristicUuid)
 
+    private var requestChunked: String = ""
+
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    fun handleRequest(device: BluetoothDevice, payload: ByteArray?) : MessageJSONable? {
+    fun handleRequest(
+        device: BluetoothDevice,
+        offset: Int,
+        payload: ByteArray?
+    ) : MessageJSONable? {
         val jsonString = payload?.decodeToString()
         if (jsonString == null) {
             disconnectDevice(device)
+            requestChunked = ""
             return null
         }
 
         var message: MessageJSONable
         try {
-            message = MessageDeserializer.fromJson(jsonString)
+            try {
+                message = MessageDeserializer.fromJson(jsonString)
+                requestChunked = ""
+            } catch (_: JsonParseException) {
+                requestChunked += jsonString
+                message = MessageDeserializer.fromJson(requestChunked)
+            }
         } catch (e: JsonParseException) {
-            e.message?.let { Log.e(TAG, it) }
-            disconnectDevice(device)
+            e.message?.let {
+                 if (it.startsWith("Unknown action:")) {
+                     Log.e(TAG, it)
+                 } else {
+                     Log.d(TAG, "Received chunked message, waiting for next chunk")
+                 }
+            }
             return null
         }
 
         // Handle requests
-        when (message) {
-            is LaptopAnnounce -> sendAuthenticateDevice(device)
-        }
-
+        methods[message::class]?.invoke(message)
         return message
     }
 
@@ -69,22 +92,35 @@ class BleBackgroundWorker(
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun sendMessage(device: BluetoothDevice, jsonable: MessageJSONable) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gattServer.notifyCharacteristicChanged(
-                device,
-                characteristic,
-                false,
-                jsonable.toJson().encodeToByteArray()
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            characteristic.value = jsonable.toJson().encodeToByteArray()
-            @Suppress("DEPRECATION")
-            gattServer.notifyCharacteristicChanged(
-                device,
-                characteristic,
-                false
-            )
+        val jsonString = jsonable.toJson()
+        Log.d(TAG, "Sending message: $jsonString")
+
+        val payload = jsonString.encodeToByteArray()
+
+        for (i in 0..<payload.size step 512) {
+            val chunk = if (payload.size <= 512) {
+                payload
+            } else {
+                payload.slice(i..<min(i + 512, payload.size)).toByteArray()
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gattServer.notifyCharacteristicChanged(
+                    device,
+                    characteristic,
+                    false,
+                    chunk
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.value = chunk
+                @Suppress("DEPRECATION")
+                gattServer.notifyCharacteristicChanged(
+                    device,
+                    characteristic,
+                    false
+                )
+            }
         }
     }
 
@@ -94,5 +130,9 @@ class BleBackgroundWorker(
             device,
             AuthRequest(deviceId = appId)
         )
+    }
+
+    private fun syncPhaseOne(device: BluetoothDevice) {
+
     }
 }
