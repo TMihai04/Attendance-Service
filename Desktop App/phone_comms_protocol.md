@@ -178,7 +178,6 @@ Initiates device authentication upon opening the connection port. Gated by the L
   "attendances": [
     {
       "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-      "rfid": "CARD-401",
       "student_serial": "100401",
       "scan_time": 1700003700
     }
@@ -211,7 +210,7 @@ Sends all buffered offline closed sessions, attendances, and student records (un
 | `device_name` | `string` | No | `null` | Optional human-readable device model / alias. |
 | `last_sync_timestamp` | `integer` | No | `0` | Unix timestamp of previous sync. Laptop returns records modified after this time. |
 | `sessions` | `array[object]` | No | `[]` | Completed/closed sessions created on the phone: `[{"session_id": "<id>", "class_id": "<cid>", "started_at": <epoch>, "scheduled_end": <epoch>, "created_at": <epoch>, "updated_at": <epoch>}]`. |
-| `attendances` | `array[object]` | No | `[]` | Scans recorded in closed sessions: `[{"session_id": "<id>", "rfid": "<tag>", "student_serial": "<serial>", "scan_time": <epoch>}]`. Accepts `rfid` / `scanned_rfid` and `student_serial` / `student_serial_number`. |
+| `attendances` | `array[object]` | No | `[]` | Scans recorded in closed sessions: `[{"session_id": "<id>", "student_serial": "<serial>", "scan_time": <epoch>}]`. Identifies present students directly by `student_serial` (or `student_serial_number`); `rfid` is optional and not expected from the phone. |
 | `students` | `array[object]` | No | `[]` | Unified array of student models for both new offline registrations and profile edits: `[{"student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "rfids": ["<tag1>", "<tag2>"], "created_at": <epoch>, "updated_at": <epoch>}]`. Multi-card associations supported via `rfids` list (with fallback to single `rfid` string). Evaluated with First-Write-Wins on RFIDs and Last-Write-Wins on profile fields. |
 | `modified_entries` | `object` | No | `{}` | *Legacy backward-compatibility fallback:* Container for modified records: `{"students": [...]}`. |
 | `new_students` | `array[object]` | No | `[]` | *Legacy backward-compatibility fallback:* Offline student registrations: `[{"rfid": "<tag>", "student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "registered_at": <epoch>}]`. |
@@ -262,13 +261,11 @@ Sends all buffered offline closed sessions, attendances, and student records (un
   "attendances": [
     {
       "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-      "rfid": "CARD-401",
       "student_serial": "100401",
       "scan_time": 1700003700
     },
     {
       "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-      "rfid": "CARD-402",
       "student_serial": "100402",
       "scan_time": 1700003750
     }
@@ -1457,7 +1454,6 @@ sequenceDiagram
      "attendances": [
        {
          "session_id": "S1",
-         "rfid": "CARD-01",
          "student_serial": "202401",
          "scan_time": 1700000200
        }

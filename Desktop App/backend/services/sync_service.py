@@ -267,18 +267,11 @@ class SyncService:
             att_id = scan.get("attendance_id") or scan.get("id")
             sid = scan.get("session_id")
             scan_ts = scan.get("scan_time")
-            rfid = scan.get("scanned_rfid") or scan.get("rfid")
+            rfid = scan.get("scanned_rfid") or scan.get("rfid") or ""
             serial = scan.get("student_serial_number") or scan.get("student_serial")
 
-            # Fallback to RFID / serial string identifier only if phone omitted attendance_id
-            drop_id = str(att_id) if att_id is not None else (str(rfid) if rfid else str(serial))
-
-            if not rfid and serial:
-                rfid_cards = self.student_repo.get_by_serial(serial)
-                if rfid_cards:
-                    rfid = rfid_cards[0].RFID
-                else:
-                    rfid = f"SERIAL-{serial}"
+            # Fallback to serial / RFID string identifier only if phone omitted attendance_id
+            drop_id = str(att_id) if att_id is not None else (str(serial) if serial else str(rfid))
 
             session = self.session_repo.get_by_id(sid, include_deleted=True)
             if not session:
