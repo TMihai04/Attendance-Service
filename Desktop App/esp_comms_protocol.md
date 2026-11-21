@@ -588,7 +588,7 @@ sequenceDiagram
         Note over ESP: Enters Idle State<br/>Slow blue/white LED pulse
         
         Note over PC: Later: Operator selects session in Laptop UI
-        PC->>ESP: {"action": "START_SESSION", "session_id": "S2", "display_title": "Networks", "scheduled_end": 1700010000, "roster": [...], "attendances": []}
+        PC->>ESP: {"action": "START_SESSION", "session_id": "S2", "display_title": "Networks", "scheduled_end": 1700010000, "roster": [...], "attendances": ["202401"]}
         Note over ESP: Transitions to Active<br/>Flashes Green LED + Ready Beep
     end
 ```

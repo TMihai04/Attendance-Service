@@ -59,32 +59,36 @@ class ActionDispatcher:
         """
         Dispatches a parsed dictionary payload to the matching handler.
         Guarantees that all exceptions are caught and returned as structured errors.
+        Guarantees that all responses include an 'action' field.
         """
         if not isinstance(payload, dict):
             logger.debug("[Dispatcher] Invalid non-dict payload received: %s", type(payload).__name__)
-            return {"status": "ERROR", "message": "Payload must be a dictionary/JSON object."}
+            return {"action": "ERROR", "status": "ERROR", "message": "Payload must be a dictionary/JSON object."}
 
         action = payload.get("action")
         if not action:
             logger.debug("[Dispatcher] Payload missing 'action' field")
-            return {"status": "ERROR", "message": "Missing required 'action' field."}
+            return {"action": "ERROR", "status": "ERROR", "message": "Missing required 'action' field."}
 
         action_upper = str(action).strip().upper()
         handler = self._handlers.get(action_upper)
         if not handler:
             logger.debug("[Dispatcher] Unsupported action: '%s'", action)
-            return {"status": "ERROR", "message": f"Unsupported or unknown action: '{action}'."}
+            return {"action": "ERROR", "status": "ERROR", "message": f"Unsupported or unknown action: '{action}'."}
 
         device_info = payload.get("device_type") or payload.get("source") or "CLIENT"
         logger.debug("[Dispatcher] INBOUND '%s' from %s", action_upper, device_info)
 
         try:
             response = handler(payload)
+            if isinstance(response, dict) and "action" not in response:
+                response["action"] = action_upper
             logger.debug("[Dispatcher] OUTBOUND '%s' -> status=%s", action_upper, response.get("status"))
             return response
         except Exception as e:
             logger.exception("[Dispatcher] Internal error executing action '%s': %s", action_upper, e)
             return {
+                "action": action_upper,
                 "status": "ERROR",
                 "message": f"Internal error executing action '{action_upper}': {str(e)}",
             }
@@ -96,14 +100,14 @@ class ActionDispatcher:
         """
         line_clean = raw_line.strip()
         if not line_clean:
-            return json.dumps({"status": "ERROR", "message": "Empty message."}) + "\n"
+            return json.dumps({"action": "ERROR", "status": "ERROR", "message": "Empty message."}) + "\n"
 
         try:
             payload = json.loads(line_clean)
         except json.JSONDecodeError as err:
             logger.debug("[Dispatcher] Malformed wire JSON: %s", err)
             return (
-                json.dumps({"status": "ERROR", "message": f"Malformed JSON: {str(err)}"})
+                json.dumps({"action": "ERROR", "status": "ERROR", "message": f"Malformed JSON: {str(err)}"})
                 + "\n"
             )
 
@@ -204,13 +208,14 @@ class ActionDispatcher:
     def _handle_start_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         class_id = payload.get("class_id")
         if not class_id:
-            return {"status": "ERROR", "message": "Missing 'class_id' in START_SESSION request."}
+            return {"action": "START_SESSION", "status": "ERROR", "message": "Missing 'class_id' in START_SESSION request."}
 
         duration = float(payload.get("duration_hours", 2.0))
         try:
             session = self.session_service.start_session(class_id=class_id, duration_hours=duration)
             display_title = self.session_service.get_session_display_name(session.session_id)
             return {
+                "action": "START_SESSION",
                 "status": "SUCCESS",
                 "session_id": session.session_id,
                 "class_id": session.class_id,
@@ -219,18 +224,20 @@ class ActionDispatcher:
                 "display_title": display_title,
             }
         except ValueError as val_err:
-            return {"status": "ERROR", "message": str(val_err)}
+            return {"action": "START_SESSION", "status": "ERROR", "message": str(val_err)}
 
     def _handle_select_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         session_id = payload.get("session_id")
         timestamp = payload.get("timestamp")
         try:
             if session_id:
-                return self.session_service.select_session(session_id=session_id, timestamp=timestamp)
+                res = dict(self.session_service.select_session(session_id=session_id, timestamp=timestamp))
             else:
-                return self.session_service.unselect_session(timestamp=timestamp)
+                res = dict(self.session_service.unselect_session(timestamp=timestamp))
+            res["action"] = "SELECT_SESSION"
+            return res
         except ValueError as val_err:
-            return {"status": "ERROR", "message": str(val_err)}
+            return {"action": "SELECT_SESSION", "status": "ERROR", "message": str(val_err)}
 
     def _handle_get_selected_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         curr_id = self.session_service.selected_session_id
@@ -238,6 +245,7 @@ class ActionDispatcher:
             self.session_service.get_session_display_name(curr_id) if curr_id else None
         )
         return {
+            "action": "GET_SELECTED_SESSION",
             "status": "SUCCESS",
             "selected_session_id": curr_id,
             "selected_at": self.session_service.selected_session_updated_at,
@@ -246,20 +254,21 @@ class ActionDispatcher:
 
     def _handle_get_active_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         active_list = self.session_service.get_active_sessions()
-        return {"status": "SUCCESS", "active_sessions": active_list}
+        return {"action": "GET_ACTIVE_SESSIONS", "status": "SUCCESS", "active_sessions": active_list}
 
     def _handle_close_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        act = payload.get("action", "CLOSE_SESSION")
         session_id = payload.get("session_id")
         if not session_id:
-            return {"status": "ERROR", "message": "Missing 'session_id' in CLOSE_SESSION request."}
+            return {"action": act, "status": "ERROR", "message": f"Missing 'session_id' in {act} request."}
 
         success = self.session_service.end_session(session_id=session_id)
         if success:
-            return {"status": "SUCCESS", "session_id": session_id}
-        return {"status": "ERROR", "message": f"Session '{session_id}' not found or already closed."}
+            return {"action": act, "status": "SUCCESS", "session_id": session_id}
+        return {"action": act, "status": "ERROR", "message": f"Session '{session_id}' not found or already closed."}
 
     def _handle_reopen_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return {"status": "ERROR", "message": "Reopening sessions is permanently disabled."}
+        return {"action": "REOPEN_SESSION", "status": "ERROR", "message": "Reopening sessions is permanently disabled."}
 
     def _handle_scan(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         rfid = payload.get("rfid")
@@ -294,20 +303,23 @@ class ActionDispatcher:
 
         if not rfid or not student_serial or not student_name or not faculty:
             return {
+                "action": "REGISTER_STUDENT",
                 "status": "ERROR",
                 "message": "Missing required fields (rfid, student_serial_number, student_name, faculty).",
             }
 
-        return self.student_service.register_student(
+        res = dict(self.student_service.register_student(
             rfid=rfid,
             student_serial_number=student_serial,
             student_name=student_name,
             faculty=faculty,
-        )
+        ))
+        res["action"] = "REGISTER_STUDENT"
+        return res
 
     def _handle_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.sync_service:
-            return {"status": "ERROR", "message": "SyncService is not configured on dispatcher."}
+            return {"action": "SYNC_REPLY", "status": "ERROR", "message": "SyncService is not configured on dispatcher."}
         reply = self.sync_service.process_sync_push(payload)
         out = dict(reply)
         out["action"] = "SYNC_REPLY"
@@ -315,12 +327,14 @@ class ActionDispatcher:
 
     def _handle_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.sync_service:
-            return {"status": "ERROR", "message": "SyncService is not configured on dispatcher."}
-        return self.sync_service.process_delete_ack(payload)
+            return {"action": "DELETE_ACK", "status": "ERROR", "message": "SyncService is not configured on dispatcher."}
+        res = dict(self.sync_service.process_delete_ack(payload))
+        res["action"] = "DELETE_ACK"
+        return res
 
     def _handle_search_classes(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.timetable_service:
-            return {"status": "ERROR", "message": "TimetableService is not configured on dispatcher."}
+            return {"action": "SEARCH_CLASSES", "status": "ERROR", "message": "TimetableService is not configured on dispatcher."}
         classes = self.timetable_service.search_classes(
             query_str=payload.get("query_str"),
             subject_query=payload.get("subject_query"),
@@ -328,11 +342,11 @@ class ActionDispatcher:
             class_type=payload.get("class_type"),
             day_name=payload.get("day_name"),
         )
-        return {"status": "SUCCESS", "classes": classes}
+        return {"action": "SEARCH_CLASSES", "status": "SUCCESS", "classes": classes}
 
     def _handle_suggest_classes(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.timetable_service:
-            return {"status": "ERROR", "message": "TimetableService is not configured on dispatcher."}
+            return {"action": "SUGGEST_CLASSES", "status": "ERROR", "message": "TimetableService is not configured on dispatcher."}
         tol = float(payload.get("tolerance_hours", 1.0))
         curr_h = payload.get("current_hours")
         if curr_h is not None:
@@ -340,8 +354,8 @@ class ActionDispatcher:
         suggestions = self.timetable_service.suggest_upcoming_classes(
             tolerance_hours=tol, current_hours=curr_h
         )
-        return {"status": "SUCCESS", "suggestions": suggestions}
+        return {"action": "SUGGEST_CLASSES", "status": "SUCCESS", "suggestions": suggestions}
 
     def _handle_get_compact_roster(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         roster = self.student_service.student_repo.get_compact_roster()
-        return {"status": "SUCCESS", "roster": roster}
+        return {"action": "GET_COMPACT_ROSTER", "status": "SUCCESS", "roster": roster}

@@ -146,16 +146,16 @@ class ConnectEspSessionDialog(QDialog):
 
         # Header
         header_vbox = QVBoxLayout()
-        header_vbox.setSpacing(2)
+        header_vbox.setSpacing(4)
         header_vbox.setContentsMargins(0, 0, 0, 0)
 
         header_title = QLabel(f"Connect to {self.device_name}")
-        header_title.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; margin: 0px; padding: 0px;")
+        header_title.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; min-height: 22px;")
         header_vbox.addWidget(header_title)
 
         addr_str = f"Device Address / Port: {self.address_or_port}"
         addr_lbl = QLabel(addr_str)
-        addr_lbl.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_MUTED}; margin: 0px; padding: 0px;")
+        addr_lbl.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_MUTED}; min-height: 18px;")
         header_vbox.addWidget(addr_lbl)
         main_layout.addLayout(header_vbox)
 

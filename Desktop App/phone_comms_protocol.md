@@ -160,7 +160,40 @@ Initiates device authentication upon opening the connection port. Gated by the L
 
 **Next Follow-up Request (Phone $\to$ Laptop):**
 ```json
-{"action": "SYNC_PUSH", "device_id": "Pixel-8-Pro", "last_sync_timestamp": 0, "sessions": [], "attendances": [], "modified_entries": {"students": []}, "new_students": []}
+{
+  "action": "SYNC_PUSH",
+  "device_id": "Pixel-8-Pro",
+  "device_name": "Pixel 8 Pro (Teacher Room 101)",
+  "last_sync_timestamp": 1700000000,
+  "sessions": [
+    {
+      "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      "class_id": "c7a10001-0000-0000-0000-000000000002",
+      "started_at": 1700000000,
+      "scheduled_end": 1700007200,
+      "created_at": 1700000000,
+      "updated_at": 1700007200
+    }
+  ],
+  "attendances": [
+    {
+      "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      "rfid": "CARD-401",
+      "student_serial": "100401",
+      "scan_time": 1700003700
+    }
+  ],
+  "students": [
+    {
+      "student_serial_number": "100401",
+      "student_name": "Filip M",
+      "faculty": "AC",
+      "rfids": ["CARD-401", "CARD-BACKUP-401"],
+      "created_at": 1700000000,
+      "updated_at": 1700003600
+    }
+  ]
+}
 ```
 
 ---
@@ -168,7 +201,7 @@ Initiates device authentication upon opening the connection port. Gated by the L
 ### 3.2 `SYNC_PUSH` (2-Phase Synchronization - Phase 1)
 
 #### Description
-Sends all buffered offline closed sessions, attendances, student profile updates (name/faculty), and offline new student registrations from the Phone to the Laptop. In return, receives master server reference entity deltas (`Subjects`, `Classes`, `Students`, `RFIDs`), tombstones to delete, and aggregated student attendance metrics. Note that Laptop sessions and raw attendances are **never** pushed to the Phone.
+Sends all buffered offline closed sessions, attendances, and student records (unified array for both new offline student registrations and profile updates with multi-card association) from the Phone to the Laptop. In return, receives master server reference entity deltas (`Subjects`, `Classes`, `Students`, `RFIDs`), tombstones to delete, and aggregated student attendance metrics. Note that Laptop sessions and raw attendances are **never** pushed to the Phone.
 
 #### Parameters
 | Parameter | Type | Required | Default | Description |
@@ -178,10 +211,10 @@ Sends all buffered offline closed sessions, attendances, student profile updates
 | `device_name` | `string` | No | `null` | Optional human-readable device model / alias. |
 | `last_sync_timestamp` | `integer` | No | `0` | Unix timestamp of previous sync. Laptop returns records modified after this time. |
 | `sessions` | `array[object]` | No | `[]` | Completed/closed sessions created on the phone: `[{"session_id": "<id>", "class_id": "<cid>", "started_at": <epoch>, "scheduled_end": <epoch>, "created_at": <epoch>, "updated_at": <epoch>}]`. |
-| `attendances` | `array[object]` | No | `[]` | Scans recorded in closed sessions: `[{"session_id": "<id>", "rfid": "<tag>", "student_serial": "<serial>", "scan_time": <epoch>}]`. |
-| `modified_entries` | `object` | No | `{}` | Container for modified records: `{"students": [...]}`. Classes cannot be modified from phone. |
-| `modified_entries.students` | `array[object]` | No | `[]` | Student profile edits: `[{"student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "updated_at": <epoch>}]`. Serial number is immutable. |
-| `new_students` | `array[object]` | No | `[]` | Offline student registrations: `[{"rfid": "<tag>", "student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "registered_at": <epoch>}]`. Evaluated with First-Write-Wins on RFID. |
+| `attendances` | `array[object]` | No | `[]` | Scans recorded in closed sessions: `[{"session_id": "<id>", "rfid": "<tag>", "student_serial": "<serial>", "scan_time": <epoch>}]`. Accepts `rfid` / `scanned_rfid` and `student_serial` / `student_serial_number`. |
+| `students` | `array[object]` | No | `[]` | Unified array of student models for both new offline registrations and profile edits: `[{"student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "rfids": ["<tag1>", "<tag2>"], "created_at": <epoch>, "updated_at": <epoch>}]`. Multi-card associations supported via `rfids` list (with fallback to single `rfid` string). Evaluated with First-Write-Wins on RFIDs and Last-Write-Wins on profile fields. |
+| `modified_entries` | `object` | No | `{}` | *Legacy backward-compatibility fallback:* Container for modified records: `{"students": [...]}`. |
+| `new_students` | `array[object]` | No | `[]` | *Legacy backward-compatibility fallback:* Offline student registrations: `[{"rfid": "<tag>", "student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "registered_at": <epoch>}]`. |
 
 #### Accepted Responses
 ##### Success Response (`action: "SYNC_REPLY"`, `status: "SUCCESS"`):
@@ -214,11 +247,12 @@ Sends all buffered offline closed sessions, attendances, student profile updates
 {
   "action": "SYNC_PUSH",
   "device_id": "Pixel-8-Pro",
+  "device_name": "Pixel 8 Pro (Teacher Room 101)",
   "last_sync_timestamp": 1700000000,
   "sessions": [
     {
       "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-      "class_id": "c101",
+      "class_id": "c7a10001-0000-0000-0000-000000000002",
       "started_at": 1700000000,
       "scheduled_end": 1700007200,
       "created_at": 1700000000,
@@ -231,25 +265,30 @@ Sends all buffered offline closed sessions, attendances, student profile updates
       "rfid": "CARD-401",
       "student_serial": "100401",
       "scan_time": 1700003700
+    },
+    {
+      "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+      "rfid": "CARD-402",
+      "student_serial": "100402",
+      "scan_time": 1700003750
     }
   ],
-  "modified_entries": {
-    "students": [
-      {
-        "student_serial_number": "100401",
-        "student_name": "Filip M",
-        "faculty": "AC",
-        "updated_at": 1700003600
-      }
-    ]
-  },
-  "new_students": [
+  "students": [
     {
-      "rfid": "CARD-NEW-99",
+      "student_serial_number": "100401",
+      "student_name": "Filip M",
+      "faculty": "AC",
+      "rfids": ["CARD-401", "CARD-BACKUP-401"],
+      "created_at": 1700000000,
+      "updated_at": 1700003600
+    },
+    {
       "student_serial_number": "100555",
       "student_name": "Andrei Popa",
       "faculty": "ETTI",
-      "registered_at": 1700003600
+      "rfids": ["CARD-NEW-99"],
+      "created_at": 1700003600,
+      "updated_at": 1700003600
     }
   ]
 }
@@ -262,9 +301,23 @@ Sends all buffered offline closed sessions, attendances, student profile updates
   "status": "SUCCESS",
   "server_timestamp": 1700003800,
   "sessions_accepted": 1,
-  "attendances_accepted": 1,
-  "dropped_attendances": [],
-  "rejected_registrations": [],
+  "attendances_accepted": 2,
+  "dropped_attendances": [
+    {
+      "student_serial": "202499",
+      "rfid": "CARD-LATE-99",
+      "scan_time": 1700008000,
+      "reason": "Scan occurred at 1700008000, after session ended at 1700007200."
+    }
+  ],
+  "rejected_registrations": [
+    {
+      "rfid": "CARD-CONFLICT-01",
+      "student_serial": "100777",
+      "student_name": "Elena Radu",
+      "reason": "RFID 'CARD-CONFLICT-01' already belongs to student Mihai Ionescu (100123)."
+    }
+  ],
   "server_updates": {
     "subjects": [
       {
@@ -275,21 +328,65 @@ Sends all buffered offline closed sessions, attendances, student profile updates
         "pending_delete": false
       }
     ],
-    "classes": [],
-    "students": [],
-    "rfids": []
+    "classes": [
+      {
+        "class_id": "c7a10001-0000-0000-0000-000000000002",
+        "subject_name": "Distributed Systems",
+        "class_type": "course",
+        "class_room": "PR301",
+        "scheduled_start_hours": 10.0,
+        "standard_duration_hours": 2.0,
+        "week_parity": "all",
+        "color": "#3b82f6",
+        "created_at": 1700000000,
+        "updated_at": 1700003800,
+        "pending_delete": false
+      }
+    ],
+    "students": [
+      {
+        "student_serial_number": "100123",
+        "student_name": "Mihai Ionescu",
+        "faculty": "AC",
+        "created_at": 1700000000,
+        "updated_at": 1700003800,
+        "pending_delete": false
+      }
+    ],
+    "rfids": [
+      {
+        "rfid": "CARD-CONFLICT-01",
+        "student_serial_number": "100123",
+        "created_at": 1700000000,
+        "updated_at": 1700003800,
+        "pending_delete": false
+      }
+    ]
   },
   "tombstones_to_delete": {
-    "subjects": [],
-    "classes": [],
-    "students": [],
-    "rfids": []
+    "subjects": [
+      "Legacy Algorithms"
+    ],
+    "classes": [
+      "c7a10001-0000-0000-0000-000000000099"
+    ],
+    "students": [
+      "100999"
+    ],
+    "rfids": [
+      "CARD-EXPIRED-77"
+    ]
   },
   "attendance_metrics": {
     "100401": {
-      "Distributed Systems": { "course": 5, "lab": 4, "seminar": 0 }
+      "Distributed Systems": { "course": 5, "lab": 4, "seminar": 0 },
+      "Computer Networks": { "course": 3, "lab": 2, "seminar": 1 }
+    },
+    "100123": {
+      "Distributed Systems": { "course": 6, "lab": 4, "seminar": 0 }
     }
-  }
+  },
+  "full_resync_required": false
 }
 ```
 
@@ -299,11 +396,25 @@ Sends all buffered offline closed sessions, attendances, student profile updates
   "action": "DELETE_ACK",
   "device_id": "Pixel-8-Pro",
   "deleted_confirmed": {
-    "students": [],
-    "rfids": [],
-    "classes": [],
-    "sessions": [],
-    "attendances": []
+    "subjects": [
+      "Legacy Algorithms"
+    ],
+    "classes": [
+      "c7a10001-0000-0000-0000-000000000099"
+    ],
+    "students": [
+      "100999"
+    ],
+    "rfids": [
+      "CARD-EXPIRED-77"
+    ],
+    "sessions": [
+      "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+    ],
+    "attendances": [
+      "att-local-401",
+      "att-local-402"
+    ]
   }
 }
 ```
@@ -327,9 +438,10 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 | `device_id` | `string` | No | Hardware address / Port | Client device identifier for multi-device sync and tombstone tracking. |
 | `deleted_confirmed` | `object` \| `array[string]` | **Yes** | — | Confirmed purged IDs: structured dict (`{"students": [...], "rfids": [...], "classes": [...], "sessions": [...], "attendances": [...]}`) or a flat list of ID strings. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "DELETE_ACK"`)
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"DELETE_ACK"` |
 | `status` | `string` | `"SUCCESS"` |
 | `purged_count` | `integer` | Count of records permanently purged from SQLite across all active devices. |
 | `message` | `string` | E.g., `"Successfully purged N confirmed tombstone(s)."` |
@@ -345,10 +457,11 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
   "action": "DELETE_ACK",
   "device_id": "Pixel-8-Pro",
   "deleted_confirmed": {
+    "subjects": ["Legacy Algorithms"],
+    "classes": ["c7a10001-0000-0000-0000-000000000099"],
     "students": ["100999"],
     "rfids": ["CARD-999"],
-    "classes": [],
-    "sessions": [],
+    "sessions": ["9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"],
     "attendances": ["att-old-01"]
   }
 }
@@ -357,9 +470,10 @@ Informs the Laptop that the Phone has applied deletions to its local SQLite mirr
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "DELETE_ACK",
   "status": "SUCCESS",
-  "message": "Successfully purged 3 confirmed tombstone(s).",
-  "purged_count": 3
+  "message": "Successfully purged 6 confirmed tombstone(s).",
+  "purged_count": 6
 }
 ```
 
@@ -424,20 +538,22 @@ Remotely opens a new active class session for a timetable class.
 | `class_id` | `string` | **Yes** | — | Target timetable class UUID. |
 | `duration_hours` | `float` | No | `2.0` | Session duration in hours. If omitted, uses class's `standard_duration_hours`. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "START_SESSION"`)
 ##### Success:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"START_SESSION"` |
 | `status` | `string` | `"SUCCESS"` |
 | `session_id` | `string` | Newly created session UUID. |
 | `class_id` | `string` | Timetable class UUID. |
 | `started_at` | `integer` | Session start epoch timestamp. |
 | `scheduled_end` | `integer` | Scheduled expiration epoch timestamp (`started_at + duration * 3600`). |
-| `display_title` | `string` | E.g., `"Computer Networks - Room EC02 (2 hours set duration)"`. |
+| `display_title` | `string` | E.g., `"Operating Systems - Room ED03 (2 hours set duration)"`. |
 
 ##### Failure:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"START_SESSION"` |
 | `status` | `string` | `"ERROR"` |
 | `message` | `string` | Error detail (e.g. `"Class with ID 'xyz' does not exist."`). |
 
@@ -459,6 +575,7 @@ Remotely opens a new active class session for a timetable class.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "START_SESSION",
   "status": "SUCCESS",
   "session_id": "550e8400-e29b-41d4-a716-446655440000",
   "class_id": "c7a10001-0000-0000-0000-000000000002",
@@ -482,10 +599,11 @@ Selects or unselects the active session target for real-time ESP32 scans.
 | `session_id` | `string` \| `null` | **Yes** | — | Session UUID to select, or `null` to clear active selection. |
 | `timestamp` | `integer` | No | Current epoch | Timestamp of the selection event (used for LWW). |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "SELECT_SESSION"`)
 ##### Success (Selecting):
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"SELECT_SESSION"` |
 | `status` | `string` | `"SUCCESS"` |
 | `session_id` | `string` | Selected session UUID. |
 | `selected_at` | `integer` | Selection timestamp. |
@@ -494,6 +612,7 @@ Selects or unselects the active session target for real-time ESP32 scans.
 ##### Success (Unselecting / Clearing):
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"SELECT_SESSION"` |
 | `status` | `string` | `"SUCCESS"` |
 | `selected_session_id` | `null` | Confirms session target is cleared. |
 | `selected_at` | `integer` | Unselection timestamp. |
@@ -501,6 +620,7 @@ Selects or unselects the active session target for real-time ESP32 scans.
 ##### Failure:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"SELECT_SESSION"` |
 | `status` | `string` | `"ERROR"` |
 | `message` | `string` | E.g., `"Cannot select session '...': session is expired, closed, or does not exist."` |
 
@@ -521,6 +641,7 @@ Selects or unselects the active session target for real-time ESP32 scans.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "SELECT_SESSION",
   "status": "SUCCESS",
   "session_id": "550e8400-e29b-41d4-a716-446655440000",
   "selected_at": 1700001200,
@@ -541,6 +662,7 @@ Selects or unselects the active session target for real-time ESP32 scans.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "SELECT_SESSION",
   "status": "SUCCESS",
   "selected_session_id": null,
   "selected_at": 1700001500
@@ -560,16 +682,18 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 | `action` | `string` | **Yes** | `"CLOSE_SESSION"` or `"END_SESSION"` | Action identifier. |
 | `session_id` | `string` | **Yes** | — | UUID of the session to terminate. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "CLOSE_SESSION"`)
 ##### Success:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"CLOSE_SESSION"` |
 | `status` | `string` | `"SUCCESS"` |
 | `session_id` | `string` | Closed session UUID. |
 
 ##### Failure:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"CLOSE_SESSION"` |
 | `status` | `string` | `"ERROR"` |
 | `message` | `string` | E.g., `"Session 'xyz' not found or already closed."` |
 
@@ -590,6 +714,7 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "CLOSE_SESSION",
   "status": "SUCCESS",
   "session_id": "550e8400-e29b-41d4-a716-446655440000"
 }
@@ -610,10 +735,11 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 | `session_id` | `string` | **Yes** | — | UUID of the closed/expired session. |
 | `additional_hours` | `float` | No | `0.5` | Requested extension (ignored). |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "REOPEN_SESSION"`)
 ##### Always Rejected (`status: "ERROR"`):
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"REOPEN_SESSION"` |
 | `status` | `string` | `"ERROR"` |
 | `message` | `string` | `"Reopening sessions is permanently disabled."` |
 
@@ -633,6 +759,7 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "REOPEN_SESSION",
   "status": "ERROR",
   "message": "Reopening sessions is permanently disabled."
 }
@@ -724,10 +851,11 @@ Registers a new student profile or assigns an additional RFID card to an existin
 | `student_name` | `string` | **Yes** | — | Student's full name. |
 | `faculty` | `string` | **Yes** | — | Faculty / Department. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "REGISTER_STUDENT"`)
 ##### Success:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"REGISTER_STUDENT"` |
 | `status` | `string` | `"SUCCESS"` |
 | `message` | `string` | `"Student card registered successfully."` |
 | `student` | `object` | Registered student record: `{"student_serial_number": "...", "student_name": "...", "faculty": "..."}`. |
@@ -736,6 +864,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 ##### Card Already Registered to this Student:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"REGISTER_STUDENT"` |
 | `status` | `string` | `"ALREADY_REGISTERED"` |
 | `message` | `string` | `"This RFID card is already assigned to this student."` |
 | `student` | `object` | Student details. |
@@ -743,6 +872,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 ##### Collision / Card Bound to Another Student:
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"REGISTER_STUDENT"` |
 | `status` | `string` | `"ERROR"` |
 | `message` | `string` | `"RFID is already assigned to another student: <Name> (<Serial>)."` |
 
@@ -766,6 +896,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "REGISTER_STUDENT",
   "status": "SUCCESS",
   "message": "Student card registered successfully.",
   "student": {
@@ -803,9 +934,10 @@ Queries the current active session designated for RFID attendance scans.
 | :--- | :--- | :--- | :--- | :--- |
 | `action` | `string` | **Yes** | `"GET_SELECTED_SESSION"` | Must be exactly `"GET_SELECTED_SESSION"`. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "GET_SELECTED_SESSION"`)
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"GET_SELECTED_SESSION"` |
 | `status` | `string` | `"SUCCESS"` |
 | `selected_session_id` | `string` \| `null` | Active session UUID or `null` if none selected. |
 | `selected_at` | `integer` | Epoch timestamp of selection. |
@@ -820,6 +952,7 @@ Queries the current active session designated for RFID attendance scans.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "GET_SELECTED_SESSION",
   "status": "SUCCESS",
   "selected_session_id": "550e8400-e29b-41d4-a716-446655440000",
   "selected_at": 1700001200,
@@ -839,9 +972,10 @@ Returns all concurrent sessions where current time $\le$ `scheduled_end`.
 | :--- | :--- | :--- | :--- | :--- |
 | `action` | `string` | **Yes** | `"GET_ACTIVE_SESSIONS"` | Must be exactly `"GET_ACTIVE_SESSIONS"`. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "GET_ACTIVE_SESSIONS"`)
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"GET_ACTIVE_SESSIONS"` |
 | `status` | `string` | `"SUCCESS"` |
 | `active_sessions` | `array[object]` | List of session objects (`session_id`, `class_id`, `started_at`, `scheduled_end`, `set_hours`, `display_title`, `subject_name`, `class_type`, `class_room`, `color`, `is_selected`). |
 
@@ -854,6 +988,7 @@ Returns all concurrent sessions where current time $\le$ `scheduled_end`.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "GET_ACTIVE_SESSIONS",
   "status": "SUCCESS",
   "active_sessions": [
     {
@@ -891,9 +1026,10 @@ Filters timetable classes by query terms, room, subject, type, or day of week.
 | `class_type` | `string` | No | `null` | Class type (`"course"`, `"seminar"`, `"laboratory"`, `"project"`). |
 | `day_name` | `string` | No | `null` | Day of week (`"Monday"`, `"Tuesday"`, etc.). |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "SEARCH_CLASSES"`)
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"SEARCH_CLASSES"` |
 | `status` | `string` | `"SUCCESS"` |
 | `classes` | `array[object]` | Array of matching class objects (`class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color`, `day_name`, `start_time_str`). |
 
@@ -910,6 +1046,7 @@ Filters timetable classes by query terms, room, subject, type, or day of week.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "SEARCH_CLASSES",
   "status": "SUCCESS",
   "classes": [
     {
@@ -942,9 +1079,10 @@ Returns timetable classes scheduled to start near the current time (within `tole
 | `tolerance_hours` | `float` | No | `1.0` | Search tolerance window in hours. |
 | `current_hours` | `float` | No | Current wall clock | Hours since Monday 00:00 (for simulation). |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "SUGGEST_CLASSES"`)
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"SUGGEST_CLASSES"` |
 | `status` | `string` | `"SUCCESS"` |
 | `suggestions` | `array[object]` | Suggested classes with human-readable day and start time strings. |
 
@@ -960,6 +1098,7 @@ Returns timetable classes scheduled to start near the current time (within `tole
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "SUGGEST_CLASSES",
   "status": "SUCCESS",
   "suggestions": [
     {
@@ -989,9 +1128,10 @@ Retrieves a lightweight mapping of all registered RFID tags and student names.
 | :--- | :--- | :--- | :--- | :--- |
 | `action` | `string` | **Yes** | `"GET_COMPACT_ROSTER"` | Must be exactly `"GET_COMPACT_ROSTER"`. |
 
-#### Accepted Responses
+#### Accepted Responses (`action: "GET_COMPACT_ROSTER"`)
 | Field | Type | Description |
 | :--- | :--- | :--- |
+| `action` | `string` | `"GET_COMPACT_ROSTER"` |
 | `status` | `string` | `"SUCCESS"` |
 | `roster` | `array[object]` | Compact list of objects: `[{"rfid": "...", "student_serial_number": "...", "student_name": "..."}]`. |
 
@@ -1004,6 +1144,7 @@ Retrieves a lightweight mapping of all registered RFID tags and student names.
 **Response (Laptop $\to$ Phone):**
 ```json
 {
+  "action": "GET_COMPACT_ROSTER",
   "status": "SUCCESS",
   "roster": [
     {
@@ -1013,6 +1154,12 @@ Retrieves a lightweight mapping of all registered RFID tags and student names.
     },
     {
       "rfid": "CARD-002",
+      "student_serial_number": "202402",
+      "student_name": "Bob Smith"
+    }
+  ]
+}
+```
       "student_serial_number": "202402",
       "student_name": "Bob Smith"
     }
@@ -1355,19 +1502,146 @@ sequenceDiagram
    ```
 4. **Phone sends `SYNC_PUSH` (Phase 1)**:
    ```json
-   {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "sessions": [], "attendances": [{"session_id": "S1", "rfid": "CARD-01", "student_serial": "202401", "scan_time": 1700000200}], "modified_entries": {"students": []}, "new_students": []}
+   {
+     "action": "SYNC_PUSH",
+     "device_id": "Pixel-8",
+     "device_name": "Pixel 8 (Teacher Room 101)",
+     "last_sync_timestamp": 1700000000,
+     "sessions": [
+       {
+         "session_id": "S1",
+         "class_id": "c7a10001-0000-0000-0000-000000000002",
+         "started_at": 1700000000,
+         "scheduled_end": 1700007200,
+         "created_at": 1700000000,
+         "updated_at": 1700007200
+       }
+     ],
+     "attendances": [
+       {
+         "session_id": "S1",
+         "rfid": "CARD-01",
+         "student_serial": "202401",
+         "scan_time": 1700000200
+       }
+     ],
+     "students": [
+       {
+         "student_serial_number": "202401",
+         "student_name": "Alice Cooper",
+         "faculty": "AC",
+         "rfids": ["CARD-01", "CARD-BACKUP-01"],
+         "created_at": 1700000000,
+         "updated_at": 1700000200
+       }
+     ]
+   }
    ```
 5. **Laptop replies with `SYNC_REPLY`**:
    ```json
-   {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "sessions_accepted": 0, "attendances_accepted": 1, "dropped_attendances": [], "rejected_registrations": [], "server_updates": {"subjects": [], "classes": [], "students": [], "rfids": []}, "tombstones_to_delete": {"subjects": [], "classes": [], "students": ["9999"], "rfids": []}, "attendance_metrics": {}}
+   {
+     "action": "SYNC_REPLY",
+     "status": "SUCCESS",
+     "server_timestamp": 1700001000,
+     "sessions_accepted": 1,
+     "attendances_accepted": 1,
+     "dropped_attendances": [
+       {
+         "student_serial": "202499",
+         "rfid": "CARD-LATE",
+         "scan_time": 1700008000,
+         "reason": "Scan occurred after session ended."
+       }
+     ],
+     "rejected_registrations": [
+       {
+         "rfid": "CARD-CONFLICT",
+         "student_serial": "202488",
+         "student_name": "Bob",
+         "reason": "RFID already assigned."
+       }
+     ],
+     "server_updates": {
+       "subjects": [
+         {
+           "subject_name": "Networks",
+           "color": "#10b981",
+           "created_at": 1700000000,
+           "updated_at": 1700001000,
+           "pending_delete": false
+         }
+       ],
+       "classes": [
+         {
+           "class_id": "C1",
+           "subject_name": "Networks",
+           "class_type": "lab",
+           "class_room": "PR01",
+           "scheduled_start_hours": 12.0,
+           "standard_duration_hours": 2.0,
+           "week_parity": "all",
+           "color": "#10b981",
+           "created_at": 1700000000,
+           "updated_at": 1700001000,
+           "pending_delete": false
+         }
+       ],
+       "students": [
+         {
+           "student_serial_number": "202401",
+           "student_name": "Alice Cooper",
+           "faculty": "AC",
+           "created_at": 1700000000,
+           "updated_at": 1700001000,
+           "pending_delete": false
+         }
+       ],
+       "rfids": [
+         {
+           "rfid": "CARD-01",
+           "student_serial_number": "202401",
+           "created_at": 1700000000,
+           "updated_at": 1700001000,
+           "pending_delete": false
+         }
+       ]
+     },
+     "tombstones_to_delete": {
+       "subjects": ["Old Subject"],
+       "classes": ["C-OLD"],
+       "students": ["9999"],
+       "rfids": ["CARD-OLD"]
+     },
+     "attendance_metrics": {
+       "202401": {
+         "Networks": { "course": 4, "lab": 3, "seminar": 0 }
+       }
+     },
+     "full_resync_required": false
+   }
    ```
 6. **Phone purges local tombstones and sends `DELETE_ACK` (Phase 2)**:
    ```json
-   {"action": "DELETE_ACK", "device_id": "Pixel-8", "deleted_confirmed": {"students": ["9999"], "rfids": [], "classes": [], "sessions": [], "attendances": []}}
+   {
+     "action": "DELETE_ACK",
+     "device_id": "Pixel-8",
+     "deleted_confirmed": {
+       "subjects": ["Old Subject"],
+       "classes": ["C-OLD"],
+       "students": ["9999"],
+       "rfids": ["CARD-OLD"],
+       "sessions": ["S-CLOSED"],
+       "attendances": ["att-old-01"]
+     }
+   }
    ```
 7. **Laptop checks active 30-day minimum sync timestamp, purges eligible tombstones, and confirms**:
    ```json
-   {"status": "SUCCESS", "message": "Successfully purged 1 confirmed tombstone(s).", "purged_count": 1}
+   {
+     "status": "SUCCESS",
+     "message": "Successfully purged 6 confirmed tombstone(s).",
+     "purged_count": 6
+   }
    ```
 
 ---
@@ -1383,22 +1657,22 @@ sequenceDiagram
 
     Note over P,L: 1. Phone asks for suggestions & starts session
     P->>L: {"action": "SUGGEST_CLASSES", "tolerance_hours": 1.0}
-    L-->>P: {"status": "SUCCESS", "suggestions": [{"class_id": "C1", "subject_name": "Networks"}]}
+    L-->>P: {"action": "SUGGEST_CLASSES", "status": "SUCCESS", "suggestions": [{"class_id": "C1", "subject_name": "Networks"}]}
 
     P->>L: {"action": "START_SESSION", "class_id": "C1", "duration_hours": 2.0}
-    L-->>P: {"status": "SUCCESS", "session_id": "S2", "display_title": "Networks - Room PR01 (2 hours set duration)", ...}
+    L-->>P: {"action": "START_SESSION", "status": "SUCCESS", "session_id": "S2", "display_title": "Networks - Room PR01 (2 hours set duration)", "scheduled_end": 1700007200}
 
     Note over L,E: 2. Laptop provisions session directly to ESP32 desk scanner(s)
-    L->>E: {"action": "START_SESSION", "session_id": "S2", "display_title": "Networks - Room PR01 (2 hours set duration)", "scheduled_end": 1700007200, "roster": [...], "attendances": []}
+    L->>E: {"action": "START_SESSION", "session_id": "S2", "display_title": "Networks - Room PR01 (2 hours set duration)", "scheduled_end": 1700007200, "roster": [{"rfid": "CARD-101", "student_serial_number": "202401", "student_name": "Alice"}], "attendances": ["202401"]}
 
     Note over P,L: 3. Student taps card on Phone
     P->>L: {"action": "SCAN", "rfid": "CARD-101", "session_id": "S2", "scan_time": 1700001000, "source": "PHONE"}
     L-->>P: {"action": "SCAN_ACK", "status": "OK", "student_name": "Bob Smith", "student_serial": "202402"}
 
     par Real-Time Scan Propagation to Phone
-        L->>P: {"action": "ATTENDANCE_RECORDED", "session_id": "S2", "student_serial": "202402", ...}
+        L->>P: {"action": "ATTENDANCE_RECORDED", "session_id": "S2", "student_serial": "202402", "rfid": "CARD-101", "student_name": "Bob Smith", "faculty": "AC", "scan_time": 1700001000, "source": "PHONE"}
     and Real-Time Scan Propagation to ESP32
-        L->>E: {"action": "ATTENDANCE_RECORDED", "session_id": "S2", "student_serial": "202402", ...}
+        L->>E: {"action": "ATTENDANCE_RECORDED", "session_id": "S2", "student_serial": "202402", "rfid": "CARD-101", "student_name": "Bob Smith", "faculty": "AC", "scan_time": 1700001000, "source": "PHONE"}
     end
 ```
 
@@ -1432,19 +1706,19 @@ When the Phone is disconnected from the Laptop:
 | `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type`, `device_id` | `CONN_ACK` (`AUTHENTICATED` / `UNAUTHORIZED`) | Minimal auth (no sessions). Phone may sync or send `AUTO_SYNC_ON` |
 | `AUTO_SYNC_ON` | Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: true`) | Subscribes phone to live event broadcast stream |
 | `AUTO_SYNC_OFF`| Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: false`) | Mutes unsolicited live pushes while keeping request channel open |
-| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `sessions`, `attendances`, `modified_entries`, `new_students` | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones & `full_resync_required` if stale) | Phone updates local mirror & sends `DELETE_ACK` |
-| `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `SUCCESS` with `purged_count` | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
-| `START_SESSION` | Phone $\to$ Laptop | `class_id`, `duration_hours` | `SUCCESS` (`session_id`, `display_title`) | Auto-selects for ESP32; provisions connected ESP32s |
-| `SELECT_SESSION` | Phone $\to$ Laptop | `session_id`, `timestamp` | `SUCCESS` (`session_id`, `display_title`) | Updates server selection; pushes `START_SESSION` to ESP32 |
-| `CLOSE_SESSION` | Phone $\to$ Laptop | `session_id` | `SUCCESS` (`session_id`) | Pushes `END_SESSION` to ESP32; runs fallback selection |
-| `REOPEN_SESSION` | Phone $\to$ Laptop | `session_id`, `additional_hours` | `ERROR` (`status: "ERROR"`) | Permanently disabled; request rejected |
+| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `sessions`, `attendances`, `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones & `full_resync_required` if stale) | Phone updates local mirror & sends `DELETE_ACK` |
+| `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `DELETE_ACK` (`status: "SUCCESS"` with `purged_count`) | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
+| `START_SESSION` | Phone $\to$ Laptop | `class_id`, `duration_hours` | `START_SESSION` (`SUCCESS` / `ERROR`, `session_id`, `display_title`) | Auto-selects for ESP32; provisions connected ESP32s |
+| `SELECT_SESSION` | Phone $\to$ Laptop | `session_id`, `timestamp` | `SELECT_SESSION` (`SUCCESS` / `ERROR`, `session_id`, `display_title`) | Updates server selection; pushes `START_SESSION` to ESP32 |
+| `CLOSE_SESSION` | Phone $\to$ Laptop | `session_id` | `CLOSE_SESSION` (`SUCCESS` / `ERROR`, `session_id`) | Pushes `END_SESSION` to ESP32; runs fallback selection |
+| `REOPEN_SESSION` | Phone $\to$ Laptop | `session_id`, `additional_hours` | `REOPEN_SESSION` (`status: "ERROR"`) | Permanently disabled; request rejected |
 | `SCAN` | Phone $\to$ Laptop | `rfid`, `session_id`, `student_serial`, `scan_time`, `source` | `SCAN_ACK` (`OK` / `DUPLICATE` / `LATE_REJECTED` / `UNREGISTERED`) | On `OK`: broadcasts `ATTENDANCE_RECORDED` to Phone & ESP32 |
-| `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `SUCCESS` / `ALREADY_REGISTERED` / `ERROR` | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phone, `ROSTER_UPDATED` to ESP32 |
-| `GET_SELECTED_SESSION`| Phone $\to$ Laptop | — | `SUCCESS` (`selected_session_id`, `display_title`) | Returns current server selection |
-| `GET_ACTIVE_SESSIONS` | Phone $\to$ Laptop | — | `SUCCESS` (`active_sessions`) | Updates active sessions list |
-| `SEARCH_CLASSES` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SUCCESS` (`classes`) | Updates timetable search results |
-| `SUGGEST_CLASSES` | Phone $\to$ Laptop | `tolerance_hours`, `current_hours` | `SUCCESS` (`suggestions`) | Displays class suggestions to user |
-| `GET_COMPACT_ROSTER`| Phone $\to$ Laptop | — | `SUCCESS` (`roster`) | Caches compact roster |
+| `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` / `ALREADY_REGISTERED` / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phone, `ROSTER_UPDATED` to ESP32 |
+| `GET_SELECTED_SESSION`| Phone $\to$ Laptop | — | `GET_SELECTED_SESSION` (`status: "SUCCESS"`, `selected_session_id`, `display_title`) | Returns current server selection |
+| `GET_ACTIVE_SESSIONS` | Phone $\to$ Laptop | — | `GET_ACTIVE_SESSIONS` (`status: "SUCCESS"`, `active_sessions`) | Updates active sessions list |
+| `SEARCH_CLASSES` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SEARCH_CLASSES` (`status: "SUCCESS"`, `classes`) | Updates timetable search results |
+| `SUGGEST_CLASSES` | Phone $\to$ Laptop | `tolerance_hours`, `current_hours` | `SUGGEST_CLASSES` (`status: "SUCCESS"`, `suggestions`) | Displays class suggestions to user |
+| `GET_COMPACT_ROSTER`| Phone $\to$ Laptop | — | `GET_COMPACT_ROSTER` (`status: "SUCCESS"`, `roster`) | Caches compact roster |
 | `ATTENDANCE_RECORDED`| Laptop $\to$ Phone & ESP32 | `session_id`, `student_serial`, `rfid`, `student_name`, `faculty`, `scan_time`, `source` | None (Broadcast push) | Upserts record into `Phone_Attendances` / ESP32 RAM |
 | `ATTENDANCE_REMOVED` | Laptop $\to$ Phone & ESP32 | `session_id`, `student_serial`, `attendance_id` | None (Broadcast push) | Removes attendance record in local mirror / ESP32 RAM |
 | `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfid`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & `RFIDs` |
