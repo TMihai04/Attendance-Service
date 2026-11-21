@@ -376,13 +376,6 @@ Sends all buffered offline closed sessions, attendances, and student records (un
     ],
     "rfids": [
       "CARD-EXPIRED-77"
-    ],
-    "sessions": [
-      "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
-    ],
-    "attendances": [
-      "att-local-401",
-      "att-local-402"
     ]
   }
 }
@@ -1536,9 +1529,7 @@ sequenceDiagram
      "deleted_confirmed": {
        "classes": ["C-OLD"],
        "students": ["9999"],
-       "rfids": ["CARD-OLD"],
-       "sessions": ["S-CLOSED"],
-       "attendances": ["att-old-01"]
+       "rfids": ["CARD-OLD"]
      }
    }
    ```
@@ -1547,8 +1538,8 @@ sequenceDiagram
    {
      "action": "DELETE_ACK",
      "status": "SUCCESS",
-     "message": "Successfully purged 5 confirmed tombstone(s).",
-     "purged_count": 5
+     "message": "Successfully purged 3 confirmed tombstone(s).",
+     "purged_count": 3
    }
    ```
 
