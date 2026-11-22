@@ -265,6 +265,32 @@ class StudentRepository(BaseRepository):
     ) -> int:
         return self.update_student_profile(serial, name, faculty, updated_at)
 
+    def restore_student(
+        self, serial: str, name: str, faculty: str, updated_at: Optional[int] = None
+    ) -> bool:
+        """Restores a soft-deleted student and updates their profile details."""
+        updated_at = updated_at or int(time.time())
+        query = """
+        UPDATE Students 
+        SET student_name = ?, faculty = ?, updated_at = ?, pending_delete = 0
+        WHERE student_serial_number = ?
+        """
+        cursor = self._execute(query, (name, faculty, updated_at, serial))
+        return cursor.rowcount > 0
+
+    def restore_rfid(
+        self, rfid: str, serial: str, updated_at: Optional[int] = None
+    ) -> bool:
+        """Restores a soft-deleted RFID record and rebinds it to a student serial."""
+        updated_at = updated_at or int(time.time())
+        query = """
+        UPDATE RFIDs 
+        SET student_serial_number = ?, updated_at = ?, pending_delete = 0
+        WHERE RFID = ?
+        """
+        cursor = self._execute(query, (serial, updated_at, rfid))
+        return cursor.rowcount > 0
+
     def mark_pending_delete(self, rfid: str, updated_at: Optional[int] = None) -> bool:
         """Marks a specific RFID card as pending delete."""
         updated_at = updated_at or int(time.time())

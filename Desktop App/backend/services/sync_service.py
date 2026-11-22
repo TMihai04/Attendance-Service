@@ -362,10 +362,8 @@ class SyncService:
             # Fallback to immediate purge of confirmed items if device tracking is not active
             # Confirmed tombstones only cover reference entities: students, rfids, classes
             if isinstance(confirmed, dict):
-                for item in confirmed.get("students", []):
-                    if self.student_repo.hard_delete(item):
-                        purged_count += 1
-                    elif self.student_repo.hard_delete_student(item):
+                for serial in confirmed.get("students", []):
+                    if self.student_repo.hard_delete_student(serial):
                         purged_count += 1
                 for rfid in confirmed.get("rfids", []):
                     if self.student_repo.hard_delete(rfid):
@@ -378,9 +376,9 @@ class SyncService:
                         purged_count += 1
             elif isinstance(confirmed, list):
                 for item_id in confirmed:
-                    if self.student_repo.hard_delete(item_id):
+                    if self.student_repo.hard_delete_student(item_id):
                         purged_count += 1
-                    elif self.student_repo.hard_delete_student(item_id):
+                    elif self.student_repo.hard_delete(item_id):
                         purged_count += 1
                     elif self.class_repo.hard_delete(item_id):
                         purged_count += 1
