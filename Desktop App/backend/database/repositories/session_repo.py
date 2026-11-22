@@ -35,6 +35,32 @@ class SessionRepository(BaseRepository):
         item.updated_at = updated_at
         return item
 
+    def update(self, item: ClassSessionModel) -> bool:
+        """Updates an existing session record in the ClassSessions table."""
+        query = """
+        UPDATE ClassSessions SET
+            class_id = ?,
+            started_at = ?,
+            scheduled_end = ?,
+            updated_at = ?,
+            pending_delete = ?
+        WHERE session_id = ?
+        """
+        updated_at = item.updated_at or int(time.time())
+        cursor = self._execute(
+            query,
+            (
+                item.class_id,
+                item.started_at,
+                item.scheduled_end,
+                updated_at,
+                int(item.pending_delete),
+                item.session_id,
+            ),
+        )
+        item.updated_at = updated_at
+        return cursor.rowcount > 0
+
     def get_by_id(
         self, session_id: str, include_deleted: bool = False
     ) -> Optional[ClassSessionModel]:

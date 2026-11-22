@@ -42,8 +42,8 @@ class StudentService:
         if not rfid_clean or not serial_clean or not name_clean:
             return {"status": "ERROR", "message": "RFID, serial number, and student name are required."}
 
-        # Check if RFID already exists in the database
-        existing_card = self.student_repo.get_by_rfid(rfid_clean)
+        # Check if RFID already exists and is active in the database
+        existing_card = self.student_repo.get_by_rfid(rfid_clean, include_deleted=False)
         if existing_card:
             if existing_card.student_serial_number == serial_clean:
                 return {
@@ -61,11 +61,20 @@ class StudentService:
 
         now = get_current_epoch()
 
-        # Check if student already has a record in Students table
-        existing_student = self.student_repo.get_student_by_serial(serial_clean)
+        # Check if student already has a record in Students table (including soft-deleted)
+        existing_student = self.student_repo.get_student_by_serial(serial_clean, include_deleted=True)
         if existing_student:
-            name_clean = existing_student.student_name
-            faculty_clean = existing_student.faculty
+            if existing_student.pending_delete:
+                # Reactivate soft-deleted student profile
+                self.student_repo.restore_student(
+                    serial=serial_clean,
+                    name=name_clean,
+                    faculty=faculty_clean,
+                    updated_at=now,
+                )
+            else:
+                name_clean = existing_student.student_name
+                faculty_clean = existing_student.faculty
         else:
             student_model = StudentModel(
                 student_serial_number=serial_clean,
@@ -76,14 +85,24 @@ class StudentService:
             )
             self.student_repo.create_student(student_model)
 
-        # Register RFID card record in RFIDs table
-        rfid_model = RFIDModel(
-            rfid=rfid_clean,
-            student_serial_number=serial_clean,
-            updated_at=now,
-            pending_delete=False,
-        )
-        self.student_repo.create_rfid(rfid_model)
+        # Check if RFID card record exists in RFIDs table (including soft-deleted)
+        existing_rfid_rec = self.student_repo.get_rfid_record(rfid_clean, include_deleted=True)
+        if existing_rfid_rec:
+            # Reactivate soft-deleted RFID card and bind to this student
+            self.student_repo.restore_rfid(
+                rfid=rfid_clean,
+                serial=serial_clean,
+                updated_at=now,
+            )
+        else:
+            # Register fresh RFID card record in RFIDs table
+            rfid_model = RFIDModel(
+                rfid=rfid_clean,
+                student_serial_number=serial_clean,
+                updated_at=now,
+                pending_delete=False,
+            )
+            self.student_repo.create_rfid(rfid_model)
 
         student_res = self.student_repo.get_student_by_serial(serial_clean)
 

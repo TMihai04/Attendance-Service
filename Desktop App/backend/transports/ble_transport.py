@@ -666,12 +666,21 @@ class BLEManager:
         # Also support standalone complete JSON payloads sent without a trailing newline (e.g. BLE GATT packets / nRF Connect)
         stripped = ctx.buffer.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
+            is_valid_json = False
             try:
                 json.loads(stripped)
+                is_valid_json = True
+            except (json.JSONDecodeError, ValueError):
+                # Buffer contains an incomplete JSON fragment (e.g. inner object ended with '}');
+                # wait for subsequent BLE chunks to arrive without emitting a false-alarm traceback.
+                pass
+
+            if is_valid_json:
                 ctx.buffer = ""
-                self._process_inbound_line(ctx, stripped)
-            except Exception as e:
-                logger.exception(f"[BLEManager] Error processing standalone inbound JSON from {ctx.port_label}: {e}")
+                try:
+                    self._process_inbound_line(ctx, stripped)
+                except Exception as e:
+                    logger.exception(f"[BLEManager] Error processing standalone inbound JSON from {ctx.port_label}: {e}")
 
     def _process_inbound_line(self, ctx: BleDeviceContext, line: str) -> None:
         """Processes a single complete JSON line from a BLE client."""
