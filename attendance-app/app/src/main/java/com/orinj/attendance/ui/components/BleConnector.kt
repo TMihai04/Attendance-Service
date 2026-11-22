@@ -46,6 +46,7 @@ fun BleConnector(
     onOpenSettings: () -> Unit,
     onAdvertise: () -> Unit,
     isAutoSyncEnabled: Boolean,
+    isProcessingAutoSync: Boolean,
     onToggleAutoSync: (Boolean) -> Unit,
     isSyncing: Boolean,
     onSync: () -> Unit,
@@ -112,7 +113,7 @@ fun BleConnector(
                                     ) {
                                         Switch(
                                             checked = isAutoSyncEnabled,
-                                            enabled = !isSyncing,
+                                            enabled = !isSyncing && !isProcessingAutoSync,
                                             onCheckedChange = onToggleAutoSync,
                                         )
                                         Text(
@@ -255,6 +256,7 @@ fun PreviewBleConnectorNoPermissions() {
             onOpenSettings = {},
             onAdvertise = {},
             isAutoSyncEnabled = false,
+            isProcessingAutoSync = false,
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
@@ -273,6 +275,7 @@ fun PreviewBleConnectorNoAdvertising() {
             onOpenSettings = {},
             onAdvertise = {},
             isAutoSyncEnabled = false,
+            isProcessingAutoSync = false,
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
@@ -291,6 +294,7 @@ fun PreviewBleConnectorAdvertising() {
             onOpenSettings = {},
             onAdvertise = {},
             isAutoSyncEnabled = false,
+            isProcessingAutoSync = false,
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
@@ -309,6 +313,7 @@ fun PreviewBleConnectorConnected() {
             onOpenSettings = {},
             onAdvertise = {},
             isAutoSyncEnabled = false,
+            isProcessingAutoSync = false,
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},

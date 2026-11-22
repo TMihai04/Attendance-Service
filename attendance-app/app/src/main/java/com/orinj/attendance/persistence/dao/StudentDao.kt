@@ -47,7 +47,7 @@ interface StudentDao {
         select ${Constants.Db.STUDENTS_TABLE_NAME}.*, ${Constants.Db.CARDS_TABLE_NAME}.*
         from ${Constants.Db.STUDENTS_TABLE_NAME}
         join ${Constants.Db.CARDS_TABLE_NAME} on ${Constants.Db.STUDENTS_TABLE_NAME}.serial = ${Constants.Db.CARDS_TABLE_NAME}.studentId
-        where ${Constants.Db.STUDENTS_TABLE_NAME}.updatedAt <= :timestamp or ${Constants.Db.CARDS_TABLE_NAME}.updatedAt <= :timestamp
+        where ${Constants.Db.STUDENTS_TABLE_NAME}.updatedAt >= :timestamp or ${Constants.Db.CARDS_TABLE_NAME}.updatedAt >= :timestamp
     """)
     fun getStudentsWithCardAfterTimestamp(timestamp: Long): Flow<Map<Student, List<Card>>>
 }

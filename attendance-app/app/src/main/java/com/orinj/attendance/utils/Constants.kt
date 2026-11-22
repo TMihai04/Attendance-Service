@@ -24,6 +24,9 @@ object Constants {
     }
 
     object BleAction {
+        const val STATUS_ERROR = "ERROR"
+        const val STATUS_SUCCESS = "SUCCESS"
+        const val STATUS_AUTHENTICATED = "AUTHENTICATED"
         const val LAPTOP_ANNOUNCE = "LAPTOP_ANNOUNCE"
         const val CONN_REQ = "CONN_REQ"
         const val CONN_ACK = "CONN_ACK"
@@ -32,6 +35,9 @@ object Constants {
         const val SYNC_PUSH = "SYNC_PUSH"
         const val SYNC_REPLY = "SYNC_REPLY"
         const val DELETE_ACK = "DELETE_ACK"
+        const val AUTO_SYNC_ON = "AUTO_SYNC_ON"
+        const val AUTO_SYNC_OFF = "AUTO_SYNC_OFF"
+        const val AUTO_SYNC_ACK = "AUTO_SYNC_ACK"
     }
 
     object Preferences {

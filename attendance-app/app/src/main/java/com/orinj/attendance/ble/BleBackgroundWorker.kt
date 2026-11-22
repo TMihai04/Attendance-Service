@@ -3,21 +3,14 @@ package com.orinj.attendance.ble
 import android.Manifest
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGattServer
-import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import com.google.gson.JsonParseException
 import com.orinj.attendance.ble.message.MessageDeserializer
 import com.orinj.attendance.ble.message.MessageJSONable
-import com.orinj.attendance.ble.request.AuthRequest
-import com.orinj.attendance.ble.request.DisconnectRequest
-import com.orinj.attendance.ble.request.LaptopAnnounce
-import com.orinj.attendance.ble.response.AuthAck
-import com.orinj.attendance.ble.response.SyncReply
-import com.orinj.attendance.persistence.DataRepository
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.runBlocking
+import com.orinj.attendance.ble.request.peripheric.AuthRequest
+import com.orinj.attendance.ble.request.peripheric.DisconnectRequest
 import java.util.UUID
 import kotlin.math.min
 import kotlin.reflect.KClass
@@ -53,11 +46,11 @@ class BleBackgroundWorker(
         try {
             try {
                 message = MessageDeserializer.fromJson(jsonString)
-                requestChunked = ""
             } catch (_: JsonParseException) {
                 requestChunked += jsonString
                 message = MessageDeserializer.fromJson(requestChunked)
             }
+            requestChunked = ""
         } catch (e: JsonParseException) {
             e.message?.let {
                  if (it.startsWith("Unknown action:")) {

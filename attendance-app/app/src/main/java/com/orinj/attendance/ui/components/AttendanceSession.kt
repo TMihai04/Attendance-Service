@@ -261,7 +261,7 @@ private fun SessionEntry(
                 """.trimIndent(),
                 color = Color.White,
                 modifier = Modifier.padding(5.dp)
-            ) // TODO: Format `createdAt` as date string
+            )
             if (isActive) {
                 Box(
                     modifier = Modifier.fillMaxWidth(),
@@ -404,7 +404,7 @@ private fun SessionFormNavigator(
                                 Room: ${course.room}
                                 ${formatHoursToDay(course.startInHours)} - $weekParityDisplay
                             """.trimIndent(),
-                            modifier = Modifier.padding(5.dp)) // TODO: Format `startInHours` as datetime string
+                            modifier = Modifier.padding(5.dp))
                     }
                     if (index == courses.lastIndex) {
                         HorizontalDivider(
@@ -451,7 +451,7 @@ private fun SessionFormNavigator(
                                 Room: ${targetCourse!!.room}
                                 ${formatHoursToDay(targetCourse!!.startInHours)} - $weekParityDisplay
                             """.trimIndent(),
-                            modifier = Modifier.padding(5.dp)) // TODO: Format `startInHours` as datetime string
+                            modifier = Modifier.padding(5.dp))
                     }
                     IconButton(
                         onClick = { formNav.popBackStack() },
@@ -481,12 +481,12 @@ private fun SessionFormNavigator(
                             onValueChanged(uiState.copy(durationInHours = 0))
                     },
                     enabled = true,
-                    label = { Text("Duration*") },
+                    label = { Text("Duration in hours*") },
                     placeholder = { Text("2") },
                     singleLine = true,
                     modifier = Modifier
                         .padding(5.dp)
-                        .fillMaxWidth(0.5f),
+                        .fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
             }

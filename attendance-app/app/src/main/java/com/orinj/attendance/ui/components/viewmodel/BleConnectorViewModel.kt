@@ -17,6 +17,7 @@ class BleConnectorViewModel: ViewModel() {
         const val BLE_STATE_CONNECTED: Int = 3
         const val DEFAULT_BLE_STATE: Int = BLE_STATE_DISCONNECTED
         const val DEFAULT_AUTO_SYNC: Boolean = false
+        const val DEFAULT_AUTO_SYNC_PROCESSING: Boolean = false
         const val DEFAULT_IS_SYNCING: Boolean = false
     }
 
@@ -33,6 +34,12 @@ class BleConnectorViewModel: ViewModel() {
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = BleManager.isAutoSyncEnabled.value
+    )
+
+    val isProcessingAutoSync = BleManager.isProcessingAutoSync.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = BleManager.isProcessingAutoSync.value
     )
 
     val isSyncing = BleManager.isSyncing.stateIn(

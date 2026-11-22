@@ -1,4 +1,4 @@
-package com.orinj.attendance.ble.response
+package com.orinj.attendance.ble.response.central
 
 import com.google.gson.annotations.SerializedName
 import com.orinj.attendance.ble.message.MessageJSONable
@@ -62,12 +62,10 @@ data class SyncReply(
     ): MessageJSONable()
 
     data class MetricObject(
-        @SerializedName("course") val course: Int,
-        @SerializedName("lab") val lab: Int,
-        @SerializedName("seminar") val seminar: Int,
+        @SerializedName("course") val course: Int = 0,
+        @SerializedName("lab") val lab: Int = 0,
+        @SerializedName("seminar") val seminar: Int = 0,
     ): MessageJSONable()
-
-    // TODO: create rest of classes for where '?' are located
 }
 
 

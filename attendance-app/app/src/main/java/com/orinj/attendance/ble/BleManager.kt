@@ -20,13 +20,16 @@ import android.os.ParcelUuid
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import com.orinj.attendance.ble.message.MessageJSONable
-import com.orinj.attendance.ble.request.AuthRequest
-import com.orinj.attendance.ble.request.DeleteAck
-import com.orinj.attendance.ble.request.LaptopAnnounce
-import com.orinj.attendance.ble.response.AuthAck
-import com.orinj.attendance.ble.response.DeleteAckResponse
-import com.orinj.attendance.ble.response.SyncReply
-import com.orinj.attendance.ble.response.toEntity
+import com.orinj.attendance.ble.request.peripheric.AuthRequest
+import com.orinj.attendance.ble.request.peripheric.DeleteAck
+import com.orinj.attendance.ble.request.central.LaptopAnnounce
+import com.orinj.attendance.ble.request.peripheric.AutoSyncStart
+import com.orinj.attendance.ble.request.peripheric.AutoSyncStop
+import com.orinj.attendance.ble.response.central.AuthAck
+import com.orinj.attendance.ble.response.central.AutoSyncAck
+import com.orinj.attendance.ble.response.central.DeleteAckResponse
+import com.orinj.attendance.ble.response.central.SyncReply
+import com.orinj.attendance.ble.response.central.toEntity
 import com.orinj.attendance.persistence.LocalDatabase
 import com.orinj.attendance.persistence.OfflineDataRepository
 import com.orinj.attendance.persistence.entity.Attendance
@@ -34,8 +37,6 @@ import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Course
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
-import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel.Companion.DEFAULT_AUTO_SYNC
-import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel.Companion.DEFAULT_IS_SYNCING
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.datastore
 import com.orinj.attendance.utils.setPreferencesSyncTimestamp
@@ -54,10 +55,13 @@ object BleManager {
     private val _bleState = MutableStateFlow(BleConnectorViewModel.DEFAULT_BLE_STATE)
     val bleState = _bleState.asStateFlow()
 
-    private val _isAutoSyncEnabled = MutableStateFlow(DEFAULT_AUTO_SYNC)
+    private val _isAutoSyncEnabled = MutableStateFlow(BleConnectorViewModel.DEFAULT_AUTO_SYNC)
     val isAutoSyncEnabled = _isAutoSyncEnabled.asStateFlow()
 
-    private val _isSyncing = MutableStateFlow(DEFAULT_IS_SYNCING)
+    private val _isProcessingAutoSync = MutableStateFlow(BleConnectorViewModel.DEFAULT_AUTO_SYNC_PROCESSING)
+    val isProcessingAutoSync = _isProcessingAutoSync.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(BleConnectorViewModel.DEFAULT_IS_SYNCING)
     val isSyncing = _isSyncing.asStateFlow()
 
     private var methods: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>? = null
@@ -146,8 +150,9 @@ object BleManager {
                     Log.d(TAG, "Disconnected a device")
                     if (connectedDevice == device) {
                         setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+                        setIsSyncing(false)
+                        setAutoSync(false)
                         connectedDevice = null
-                        Log.d(TAG, bluetoothManager?.getConnectedDevices(BluetoothGatt.GATT_SERVER)?.map { it.address }?.joinToString { it } ?: "null-devices")
                     }
                 }
             }
@@ -357,8 +362,6 @@ object BleManager {
                 val msg = m as SyncReply
 
                 runBlocking {
-                    setPreferencesSyncTimestamp(context, msg.serverTimestamp)
-
                     if (msg.fullResyncRequired) {
                         launch {
                             dataRepository.deleteAllCourses()
@@ -366,6 +369,7 @@ object BleManager {
                         }
                     } else {
                         launch {
+                            Log.d(TAG, "rejecting att and reg - START")
                             msg.rejectedAttendances.forEach {
                                 dataRepository.deleteAttendance(
                                     Attendance(
@@ -383,9 +387,11 @@ object BleManager {
                                     )
                                 )
                             }
+                            Log.d(TAG, "rejecting att and reg - DONE")
                         }
 
                         launch {
+                            Log.d(TAG, "deleting tombstones - START")
                             msg.tombstones.classes.forEach {
                                 dataRepository.deleteCourse(
                                     Course(
@@ -416,6 +422,7 @@ object BleManager {
                                     )
                                 )
                             }
+                            Log.d(TAG, "deleting tombstones - DONE")
                         }
                     }
 
@@ -427,17 +434,19 @@ object BleManager {
                             dataRepository.upsertStudent(it.toEntity())
                         }
                         msg.serverUpdates.rfids.forEach {
-                            dataRepository.updateCard(it.toEntity())
+                            dataRepository.upsertCard(it.toEntity())
                         }
-                    }
 
-                    launch {
                         msg.attendanceMetrics.forEach { (serial, metricsByCourse) ->
                             metricsByCourse.forEach { (course, metrics) ->
                                 dataRepository.upsertAttendanceCount(metrics.toEntity(serial, course))
                             }
                         }
                     }
+                }
+
+                runBlocking {
+                    setPreferencesSyncTimestamp(context, msg.serverTimestamp)
                 }
 
                 try {
@@ -452,6 +461,12 @@ object BleManager {
             },
             DeleteAckResponse::class to {
                 setIsSyncing(false)
+            },
+            AutoSyncAck::class to { m ->
+                val msg = m as AutoSyncAck
+
+                setAutoSync(msg.autoSync)
+                setAutoSyncProcessing(false)
             }
         )
     }
@@ -585,6 +600,16 @@ object BleManager {
         }
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun startAutoSync() {
+        sendMessage(AutoSyncStart())
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun stopAutoSync() {
+        sendMessage(AutoSyncStop())
+    }
+
     fun setBleState(newState: Int) {
         _bleState.value = newState
     }
@@ -595,5 +620,9 @@ object BleManager {
 
     fun setAutoSync(newState: Boolean) {
         _isAutoSyncEnabled.value = newState
+    }
+
+    fun setAutoSyncProcessing(newState: Boolean) {
+        _isProcessingAutoSync.value = newState
     }
 }

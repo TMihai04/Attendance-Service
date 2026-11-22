@@ -1,10 +1,9 @@
-package com.orinj.attendance.ble.request
+package com.orinj.attendance.ble.request.peripheric
 
 import android.os.Build
 import com.google.gson.annotations.SerializedName
 import com.orinj.attendance.ble.message.MessageJSONable
 import com.orinj.attendance.utils.Constants
-import kotlinx.coroutines.runBlocking
 
 data class AuthRequest(
     @SerializedName("action") val action: String = Constants.BleAction.CONN_REQ,

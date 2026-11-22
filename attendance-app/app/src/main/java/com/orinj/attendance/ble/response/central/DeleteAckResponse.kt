@@ -1,4 +1,4 @@
-package com.orinj.attendance.ble.response
+package com.orinj.attendance.ble.response.central
 
 import com.google.gson.annotations.SerializedName
 import com.orinj.attendance.ble.message.MessageJSONable

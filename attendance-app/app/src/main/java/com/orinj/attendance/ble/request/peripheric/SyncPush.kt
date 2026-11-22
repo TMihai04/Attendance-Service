@@ -1,4 +1,4 @@
-package com.orinj.attendance.ble.request
+package com.orinj.attendance.ble.request.peripheric
 
 import android.os.Build
 import com.google.gson.annotations.SerializedName

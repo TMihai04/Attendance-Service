@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,7 +60,6 @@ fun StudentMenu(
     onAddStudents: () -> Unit,
     isDialogOpen: Boolean,
     onOpenDialog: () -> Unit,
-    onAcceptDialog: () -> Unit,
     onCancelDialog: () -> Unit,
 ) {
     Scaffold(
@@ -164,7 +162,6 @@ fun StudentMenu(
                         uiState = uiState,
                         studentAttendanceCounts = studentAttendanceCounts,
                         maxHeight = viewportHeightDp / 4,
-                        onAcceptDialog = onAcceptDialog,
                         onCancelDialog = onCancelDialog,
                     )
                 }
@@ -179,7 +176,6 @@ private fun StudentDialog(
     uiState: StudentMenuState,
     studentAttendanceCounts: List<AttendanceCount>,
     maxHeight: Dp,
-    onAcceptDialog: () -> Unit,
     onCancelDialog: () -> Unit,
 ) {
     Dialog(onDismissRequest = {}) {
@@ -298,14 +294,7 @@ private fun StudentDialog(
                         onClick = onCancelDialog,
                         modifier = Modifier.padding(horizontal = 5.dp)
                     ) {
-                        Text("Cancel")
-                    }
-                    Button(
-                        onClick = onAcceptDialog,
-                        enabled = false,
-                        modifier = Modifier.padding(horizontal = 5.dp)
-                    ) {
-                        Text("Ok")
+                        Text("Close")
                     }
                 }
             }
@@ -420,7 +409,6 @@ fun PreviewStudentMenuEmpty() {
             onAddStudents = {},
             isDialogOpen = false,
             onOpenDialog = {},
-            onAcceptDialog = {},
             onCancelDialog = {},
         )
     }
@@ -459,7 +447,6 @@ fun PreviewStudentMenuWithEntries() {
             onAddStudents = {},
             isDialogOpen = false,
             onOpenDialog = {},
-            onAcceptDialog = {},
             onCancelDialog = {},
         )
     }
@@ -484,7 +471,6 @@ fun PreviewStudentMenuDialogNoAttendances() {
             onAddStudents = {},
             isDialogOpen = true,
             onOpenDialog = {},
-            onAcceptDialog = {},
             onCancelDialog = {},
         )
     }
@@ -531,7 +517,6 @@ fun PreviewStudentMenuDialogWithAttendances() {
             onAddStudents = {},
             isDialogOpen = true,
             onOpenDialog = {},
-            onAcceptDialog = {},
             onCancelDialog = {},
         )
     }

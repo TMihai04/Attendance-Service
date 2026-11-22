@@ -24,6 +24,6 @@ interface AttendanceDao {
     @Query("select * from ${Constants.Db.ATTENDANCES_TABLE_NAME} where sessionId = :sessionId")
     fun getSessionAttendances(sessionId: String): Flow<List<Attendance>>
 
-    @Query("select * from ${Constants.Db.ATTENDANCES_TABLE_NAME} where updatedAt <= :timestamp")
+    @Query("select * from ${Constants.Db.ATTENDANCES_TABLE_NAME} where updatedAt >= :timestamp")
     fun getAttendancesAfterTimestamp(timestamp: Long): Flow<List<Attendance>>
 }
