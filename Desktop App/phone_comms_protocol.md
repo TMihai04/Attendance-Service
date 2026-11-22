@@ -485,7 +485,7 @@ Subscribes or unsubscribes the Mobile Phone from unsolicited real-time live even
 
 ---
 
-### 3.5 `START_SESSION` (Remote Session Creation)
+### ~~3.5 `START_SESSION` (Remote Session Creation)~~
 
 #### Description
 Remotely opens a new active class session for a timetable class.
@@ -546,7 +546,7 @@ Remotely opens a new active class session for a timetable class.
 
 ---
 
-### 3.6 `SELECT_SESSION` (Remote Session Selection & Target Switch)
+### ~~3.6 `SELECT_SESSION` (Remote Session Selection & Target Switch)~~
 
 #### Description
 Selects or unselects the active session target for real-time ESP32 scans.
@@ -630,7 +630,7 @@ Selects or unselects the active session target for real-time ESP32 scans.
 
 ---
 
-### 3.7 `CLOSE_SESSION` / `END_SESSION` (Remote Session Closure)
+### ~~3.7 `CLOSE_SESSION` / `END_SESSION` (Remote Session Closure)~~
 
 #### Description
 Terminates an active session immediately by updating `scheduled_end = now()`. Accepts either `CLOSE_SESSION` or `END_SESSION`.
@@ -681,7 +681,7 @@ Terminates an active session immediately by updating `scheduled_end = now()`. Ac
 
 ---
 
-### 3.8 `REOPEN_SESSION` (Remote Session Extension / Reopening - Permanently Disabled)
+### ~~3.8 `REOPEN_SESSION` (Remote Session Extension / Reopening - Permanently Disabled)~~
 
 #### Description
 > [!IMPORTANT]
@@ -883,7 +883,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 
 ---
 
-### 3.11 `GET_SELECTED_SESSION` (Query Active Target Session)
+### ~~3.11 `GET_SELECTED_SESSION` (Query Active Target Session)~~
 
 #### Description
 Queries the current active session designated for RFID attendance scans.
@@ -921,7 +921,7 @@ Queries the current active session designated for RFID attendance scans.
 
 ---
 
-### 3.12 `GET_ACTIVE_SESSIONS` (Query All Running Sessions)
+### ~~3.12 `GET_ACTIVE_SESSIONS` (Query All Running Sessions)~~
 
 #### Description
 Returns all concurrent sessions where current time $\le$ `scheduled_end`.
@@ -1026,7 +1026,7 @@ Filters timetable classes by query terms, room, subject, type, or day of week.
 
 ---
 
-### 3.14 `SUGGEST_CLASSES` (Smart Timetable Auto-Suggestions)
+### ~~3.14 `SUGGEST_CLASSES` (Smart Timetable Auto-Suggestions)~~
 
 #### Description
 Returns timetable classes scheduled to start near the current time (within `tolerance_hours`).
@@ -1077,7 +1077,7 @@ Returns timetable classes scheduled to start near the current time (within `tole
 
 ---
 
-### 3.15 `GET_COMPACT_ROSTER` (Query Compact Student-to-RFID Map)
+### ~~3.15 `GET_COMPACT_ROSTER` (Query Compact Student-to-RFID Map)~~
 
 #### Description
 Retrieves a lightweight mapping of all registered RFID tags and student names.
@@ -1113,12 +1113,6 @@ Retrieves a lightweight mapping of all registered RFID tags and student names.
     },
     {
       "rfid": "CARD-002",
-      "student_serial_number": "202402",
-      "student_name": "Bob Smith"
-    }
-  ]
-}
-```
       "student_serial_number": "202402",
       "student_name": "Bob Smith"
     }
@@ -1173,7 +1167,7 @@ These asynchronous push notifications are published by the Laptop over the seria
 
 ---
 
-### 4.1 `ATTENDANCE_RECORDED` (Live Scan Broadcast)
+### ~~4.1 `ATTENDANCE_RECORDED` (Live Scan Broadcast)~~
 
 #### Trigger
 Emitted whenever an attendance scan is successfully recorded on Laptop UI, ESP32, or Phone.
@@ -1218,7 +1212,7 @@ Emitted whenever an attendance scan is successfully recorded on Laptop UI, ESP32
 ### 4.2 `STUDENT_UPDATED` (Live Profile & Card Registration Broadcast)
 
 #### Trigger
-Emitted when a new student profile is registered or an existing student's details/cards are updated on the Laptop.
+Emitted when ~~a new student profile is registered or~~ an existing student's details/cards are updated on the Laptop.
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -1251,7 +1245,21 @@ Emitted when a new student profile is registered or an existing student's detail
 
 ---
 
-### 4.3 `ATTENDANCE_REMOVED` (Live Attendance Deletion Broadcast)
+### 4.x `STUDENT_DELETED` (Added)
+
+### Trigger
+Emmited when a student entry gets deleted from the Laptop UI
+
+---
+
+### 4.x `RFID_DELETED` (Added)
+
+### Trigger
+Emmited when an rfid entry gets deleted from the Laptop UI
+
+---
+
+### ~~4.3 `ATTENDANCE_REMOVED` (Live Attendance Deletion Broadcast)~~
 
 #### Trigger
 Emitted when an attendance record is removed / deleted from the Laptop UI (Attendance tab or Sessions drawer).
@@ -1353,7 +1361,7 @@ Emitted when a timetable class is deleted on the Laptop.
 
 ---
 
-### 4.6 Subject Color & Deletion Propagation (No `Subjects` Table on Phone)
+### ~~4.6 Subject Color & Deletion Propagation (No `Subjects` Table on Phone)~~
 
 The mobile phone application does not maintain an independent `Subjects` database table. Instead, subject visual themes and lifecycle events are propagated through the timetable classes:
 1. **Color Updates**: When a subject's theme color is updated on the Laptop, the Laptop bumps `updated_at` on all associated `Classes` in the database and broadcasts `CLASS_UPDATED` (with the new `color` attribute) for every affected class (see [Section 4.4](#44-class_updated-live-timetable-class-updated-broadcast)).
@@ -1362,7 +1370,7 @@ The mobile phone application does not maintain an independent `Subjects` databas
 
 ---
 
-### 4.7 Rooms and Cascading Deletion / Tombstones (No `Rooms` Table on Phone)
+### ~~4.7 Rooms and Cascading Deletion / Tombstones (No `Rooms` Table on Phone)~~
 
 The mobile phone application does not maintain an independent `Rooms` database table.
 1. **Room Changes**: When a class changes rooms on the Laptop, `CLASS_UPDATED` is broadcast with the new `class_room` value.
