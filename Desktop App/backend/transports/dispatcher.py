@@ -135,7 +135,8 @@ class ActionDispatcher:
         ):
             return {
                 "action": "CONN_ACK",
-                "status": "UNAUTHORIZED",
+                "status": "ERROR",
+                "message": "UNAUTHORIZED",
             }
 
         response: Dict[str, Any] = {

@@ -12,13 +12,15 @@ from backend.core.events import (
     ClassCreatedEvent,
     ClassDeletedEvent,
     ClassUpdatedEvent,
-    SubjectUpdatedEvent,
-    SubjectDeletedEvent,
     EventBus,
+    RfidDeletedEvent,
     ScanReceivedEvent,
     SessionEndedEvent,
     SessionSelectedEvent,
+    StudentDeletedEvent,
     StudentRegisteredEvent,
+    SubjectDeletedEvent,
+    SubjectUpdatedEvent,
 )
 from backend.database.connection import DatabaseConnection
 from backend.database.repositories import (
@@ -133,6 +135,8 @@ class AttendanceApp:
         self.event_bus.subscribe(SessionEndedEvent, self._on_session_ended)
         self.event_bus.subscribe(ScanReceivedEvent, self._on_scan_received)
         self.event_bus.subscribe(StudentRegisteredEvent, self._on_student_registered)
+        self.event_bus.subscribe(StudentDeletedEvent, self._on_student_deleted)
+        self.event_bus.subscribe(RfidDeletedEvent, self._on_rfid_deleted)
         self.event_bus.subscribe(AttendanceDeletedEvent, self._on_attendance_deleted)
         self.event_bus.subscribe(ClassCreatedEvent, self._on_class_created)
         self.event_bus.subscribe(ClassUpdatedEvent, self._on_class_updated)
@@ -489,6 +493,7 @@ class AttendanceApp:
     def _on_scan_received(self, event: ScanReceivedEvent) -> None:
         """
         When an attendance scan is successfully recorded, updates ESP32 RAM attendances set.
+        (Phones maintain independent sessions and do not receive laptop attendance streams).
         """
         if not self.serial_manager and not self.ble_manager:
             return
@@ -510,14 +515,12 @@ class AttendanceApp:
                     sent = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
                 if not (isinstance(sent, int) and sent > 0):
                     self.serial_manager.send_to_device("ESP32", payload)
-                self.serial_manager.send_to_device("PHONE", payload)
 
             if self.ble_manager:
                 self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-                self.ble_manager.send_to_device("PHONE", payload)
 
             logger.info(
-                f"[Orchestrator] Propagated ATTENDANCE_RECORDED to devices for student {event.student_serial} in session {event.session_id}"
+                f"[Orchestrator] Propagated ATTENDANCE_RECORDED to ESP32 for student {event.student_serial} in session {event.session_id}"
             )
 
     def _on_student_registered(self, event: StudentRegisteredEvent) -> None:
@@ -548,8 +551,66 @@ class AttendanceApp:
         if self.ble_manager:
             self.ble_manager.send_to_device("ESP32", payload_esp)
 
+    def _on_student_deleted(self, event: StudentDeletedEvent) -> None:
+        """
+        Pushes student deletion to Phone (to update mirror) and updated compact roster to ESP32.
+        """
+        if not self.serial_manager and not self.ble_manager:
+            return
+
+        payload_phone = {
+            "action": "STUDENT_DELETED",
+            "student_serial": event.student_serial,
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("PHONE", payload_phone)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("PHONE", payload_phone)
+
+        payload_esp = {
+            "action": "ROSTER_UPDATED",
+            "roster": self.student_repo.get_compact_roster(),
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("ESP32", payload_esp)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("ESP32", payload_esp)
+
+        logger.info(f"[Orchestrator] Pushed STUDENT_DELETED to Phone for student {event.student_serial}")
+
+    def _on_rfid_deleted(self, event: RfidDeletedEvent) -> None:
+        """
+        Pushes individual RFID card deletion to Phone (to update mirror) and updated compact roster to ESP32.
+        """
+        if not self.serial_manager and not self.ble_manager:
+            return
+
+        payload_phone = {
+            "action": "RFID_DELETED",
+            "rfid": event.rfid,
+            "student_serial": event.student_serial,
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("PHONE", payload_phone)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("PHONE", payload_phone)
+
+        payload_esp = {
+            "action": "ROSTER_UPDATED",
+            "roster": self.student_repo.get_compact_roster(),
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("ESP32", payload_esp)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("ESP32", payload_esp)
+
+        logger.info(f"[Orchestrator] Pushed RFID_DELETED to Phone for card {event.rfid}")
+
     def _on_attendance_deleted(self, event: AttendanceDeletedEvent) -> None:
-        """Pushes an ATTENDANCE_REMOVED command to both ESP32 and Phone when an attendance is deleted."""
+        """
+        Pushes an ATTENDANCE_REMOVED command to ESP32 when an attendance is deleted.
+        (Phones maintain independent sessions and do not receive laptop attendance streams).
+        """
         if not self.serial_manager and not self.ble_manager:
             return
 
@@ -565,14 +626,12 @@ class AttendanceApp:
                 sent = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
             if not (isinstance(sent, int) and sent > 0):
                 self.serial_manager.send_to_device("ESP32", payload)
-            self.serial_manager.send_to_device("PHONE", payload)
 
         if self.ble_manager:
             self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-            self.ble_manager.send_to_device("PHONE", payload)
 
         logger.info(
-            f"[Orchestrator] Propagated ATTENDANCE_REMOVED to devices for student {event.student_serial} in session {event.session_id}"
+            f"[Orchestrator] Propagated ATTENDANCE_REMOVED to ESP32 for student {event.student_serial} in session {event.session_id}"
         )
 
     def _on_class_created(self, event: ClassCreatedEvent) -> None:

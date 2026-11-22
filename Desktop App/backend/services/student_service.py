@@ -3,7 +3,12 @@
 import time
 from typing import Any, Dict, List, Optional
 
-from backend.core.events import EventBus, StudentRegisteredEvent
+from backend.core.events import (
+    EventBus,
+    RfidDeletedEvent,
+    StudentDeletedEvent,
+    StudentRegisteredEvent,
+)
 from backend.core.time_utils import get_current_epoch
 from backend.database.models import RFIDModel, StudentModel
 from backend.database.repositories import StudentRepository
@@ -47,7 +52,7 @@ class StudentService:
         if existing_card:
             if existing_card.student_serial_number == serial_clean:
                 return {
-                    "status": "ALREADY_REGISTERED",
+                    "status": "ERROR",
                     "message": "This RFID card is already assigned to this student.",
                     "student": existing_card.to_dict(),
                 }
@@ -177,7 +182,12 @@ class StudentService:
         if not card or card.pending_delete:
             return False
         now = get_current_epoch()
-        return self.student_repo.mark_pending_delete(rfid, updated_at=now)
+        success = self.student_repo.mark_pending_delete(rfid, updated_at=now)
+        if success and self.event_bus:
+            self.event_bus.publish(
+                RfidDeletedEvent(rfid=rfid, student_serial=card.student_serial_number)
+            )
+        return success
 
     def delete_student(self, serial: str) -> bool:
         """Marks a student and all their associated RFID cards as pending delete."""
@@ -185,7 +195,10 @@ class StudentService:
         if not st or st.pending_delete:
             return False
         now = get_current_epoch()
-        return self.student_repo.mark_student_pending_delete_by_serial(serial, updated_at=now) > 0
+        success = self.student_repo.mark_student_pending_delete_by_serial(serial, updated_at=now) > 0
+        if success and self.event_bus:
+            self.event_bus.publish(StudentDeletedEvent(student_serial=serial))
+        return success
 
     def get_inactive_students(self) -> List[StudentModel]:
         """Returns all active students with zero recorded attendances."""

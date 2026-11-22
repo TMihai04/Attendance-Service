@@ -69,9 +69,10 @@ Every request payload is a JSON object containing at minimum the `action` string
 ```
 
 ### 2.2 Response Format
-Responses contain at minimum a `status` field:
-- `SUCCESS` / `OK` / `AUTHENTICATED`: Request completed successfully.
-- `ERROR` / `UNAUTHORIZED` / `DUPLICATE` / `LATE_REJECTED` / `UNREGISTERED` / `NO_ACTIVE_SESSION`: Structured error conditions.
+Responses contain at minimum a `status` field, which strictly adheres to one of three possible values:
+- `SUCCESS`: The request was successfully executed and processed.
+- `ERROR`: The request failed validation, authorization, or internal execution. A descriptive `message` field is included.
+- `AUTHENTICATED`: Specifically returned by `CONN_ACK` upon successful authentication handshake.
 
 ```json
 {
@@ -82,7 +83,7 @@ Responses contain at minimum a `status` field:
 ```
 
 ### 2.3 Global Error Schema
-When a request fails dispatcher validation, the Laptop replies with:
+When a request fails dispatcher validation or execution, the Laptop replies with:
 ```json
 {
   "status": "ERROR",
@@ -97,7 +98,7 @@ Common error scenarios:
 | `ERROR` | Unknown/unsupported action | `"Unsupported or unknown action: 'UNKNOWN_CMD'."` |
 | `ERROR` | Malformed JSON syntax | `"Malformed JSON: Expecting value: line 1 column 1 (char 0)"` |
 | `ERROR` | Missing mandatory parameters | `"Missing 'class_id' in START_SESSION request."` |
-| `UNAUTHORIZED` | Invalid token or missing device type | Returned inside `CONN_ACK` envelope with zero data leakage |
+| `ERROR` | Invalid token or missing device type | Returned inside `CONN_ACK` envelope with `{"action": "CONN_ACK", "status": "ERROR", "message": "UNAUTHORIZED"}` |
 
 ---
 
@@ -132,15 +133,16 @@ Initiates device authentication upon opening the connection port. Gated by the L
 > [!NOTE]
 > **Decoupled Authentication & Minimal `CONN_ACK`**: In this architecture, authentication is strictly decoupled from data transmission. To prevent BLE packet fragmentation and bandwidth overhead, `CONN_ACK` for Mobile Phones contains **zero** session data (no `active_sessions`, no `selected_session_id`). The Phone is responsible for initiating a `SYNC_PUSH` if it needs to exchange database deltas, or querying `GET_ACTIVE_SESSIONS` if it needs to inspect server sessions.
 
-##### Failure Response (`action: "CONN_ACK"`, `status: "UNAUTHORIZED"`):
+##### Failure Response (`action: "CONN_ACK"`, `status: "ERROR"`):
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `action` | `string` | `"CONN_ACK"` |
-| `status` | `string` | `"UNAUTHORIZED"` |
+| `status` | `string` | `"ERROR"` |
+| `message` | `string` | `"UNAUTHORIZED"` |
 
 #### Further Requests / Next Actions Triggered
 - **On `AUTHENTICATED`**: The Phone is authenticated. It can trigger **Phase 1 Synchronization (`SYNC_PUSH`)** to reconcile offline logs, and optionally send `AUTO_SYNC_ON` to subscribe to real-time events.
-- **On `UNAUTHORIZED`**: The Phone halts communication and prompts the user or retries with the correct token.
+- **On `ERROR`**: The Phone halts communication and prompts the user or retries with the correct token.
 
 #### Wire Example
 **Request (Phone $\to$ Laptop):**
@@ -485,318 +487,7 @@ Subscribes or unsubscribes the Mobile Phone from unsolicited real-time live even
 
 ---
 
-### ~~3.5 `START_SESSION` (Remote Session Creation)~~
-
-#### Description
-Remotely opens a new active class session for a timetable class.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"START_SESSION"` | Must be exactly `"START_SESSION"`. |
-| `class_id` | `string` | **Yes** | — | Target timetable class UUID. |
-| `duration_hours` | `float` | No | `2.0` | Session duration in hours. If omitted, uses class's `standard_duration_hours`. |
-
-#### Accepted Responses (`action: "START_SESSION"`)
-##### Success:
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"START_SESSION"` |
-| `status` | `string` | `"SUCCESS"` |
-| `session_id` | `string` | Newly created session UUID. |
-| `class_id` | `string` | Timetable class UUID. |
-| `started_at` | `integer` | Session start epoch timestamp. |
-| `scheduled_end` | `integer` | Scheduled expiration epoch timestamp (`started_at + duration * 3600`). |
-| `display_title` | `string` | E.g., `"Operating Systems - Room ED03 (2 hours set duration)"`. |
-
-##### Failure:
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"START_SESSION"` |
-| `status` | `string` | `"ERROR"` |
-| `message` | `string` | Error detail (e.g. `"Class with ID 'xyz' does not exist."`). |
-
-#### Further Requests / Next Actions Triggered
-- If no active session was currently selected, the Laptop auto-selects this new session for connected ESP32 desk scanners.
-- Laptop pushes `START_SESSION` (with compact roster and existing attendances) to physical ESP32 desk scanner(s).
-- Note: Outbound session selection broadcasts are **not** sent to Phone clients; Mobile Phones operate autonomously and sync their local session logs during `SYNC_PUSH`.
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "START_SESSION",
-  "class_id": "c7a10001-0000-0000-0000-000000000002",
-  "duration_hours": 2.0
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "START_SESSION",
-  "status": "SUCCESS",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "class_id": "c7a10001-0000-0000-0000-000000000002",
-  "started_at": 1700000000,
-  "scheduled_end": 1700007200,
-  "display_title": "Operating Systems - Room ED03 (2 hours set duration)"
-}
-```
-
----
-
-### ~~3.6 `SELECT_SESSION` (Remote Session Selection & Target Switch)~~
-
-#### Description
-Selects or unselects the active session target for real-time ESP32 scans.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"SELECT_SESSION"` | Must be exactly `"SELECT_SESSION"`. |
-| `session_id` | `string` \| `null` | **Yes** | — | Session UUID to select, or `null` to clear active selection. |
-| `timestamp` | `integer` | No | Current epoch | Timestamp of the selection event (used for LWW). |
-
-#### Accepted Responses (`action: "SELECT_SESSION"`)
-##### Success (Selecting):
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"SELECT_SESSION"` |
-| `status` | `string` | `"SUCCESS"` |
-| `session_id` | `string` | Selected session UUID. |
-| `selected_at` | `integer` | Selection timestamp. |
-| `display_title` | `string` | Display name of the selected session. |
-
-##### Success (Unselecting / Clearing):
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"SELECT_SESSION"` |
-| `status` | `string` | `"SUCCESS"` |
-| `selected_session_id` | `null` | Confirms session target is cleared. |
-| `selected_at` | `integer` | Unselection timestamp. |
-
-##### Failure:
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"SELECT_SESSION"` |
-| `status` | `string` | `"ERROR"` |
-| `message` | `string` | E.g., `"Cannot select session '...': session is expired, closed, or does not exist."` |
-
-#### Further Requests / Next Actions Triggered
-- Laptop updates active session target and provisions connected ESP32 desk scanner(s) with `START_SESSION` and compact roster.
-- If unselecting, Laptop emits `SessionUnselectedEvent` and transitions assigned ESP32 desk scanners to Idle mode via `END_SESSION` (`{"action": "END_SESSION", "session_id": "..."}`), clearing their RAM memory.
-
-#### Wire Example (Select)
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "SELECT_SESSION",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "timestamp": 1700001200
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "SELECT_SESSION",
-  "status": "SUCCESS",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "selected_at": 1700001200,
-  "display_title": "Operating Systems - Room ED03 (2 hours set duration)"
-}
-```
-
-#### Wire Example (Unselect)
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "SELECT_SESSION",
-  "session_id": null,
-  "timestamp": 1700001500
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "SELECT_SESSION",
-  "status": "SUCCESS",
-  "selected_session_id": null,
-  "selected_at": 1700001500
-}
-```
-
----
-
-### ~~3.7 `CLOSE_SESSION` / `END_SESSION` (Remote Session Closure)~~
-
-#### Description
-Terminates an active session immediately by updating `scheduled_end = now()`. Accepts either `CLOSE_SESSION` or `END_SESSION`.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"CLOSE_SESSION"` or `"END_SESSION"` | Action identifier. |
-| `session_id` | `string` | **Yes** | — | UUID of the session to terminate. |
-
-#### Accepted Responses (`action: "CLOSE_SESSION"`)
-##### Success:
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"CLOSE_SESSION"` |
-| `status` | `string` | `"SUCCESS"` |
-| `session_id` | `string` | Closed session UUID. |
-
-##### Failure:
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"CLOSE_SESSION"` |
-| `status` | `string` | `"ERROR"` |
-| `message` | `string` | E.g., `"Session 'xyz' not found or already closed."` |
-
-#### Further Requests / Next Actions Triggered
-- Laptop broadcasts `END_SESSION` (`{"action": "END_SESSION", "session_id": "..."}`) to all ESP32 desk scanner(s) running that session, clearing their local RAM memory and resetting them to Idle mode.
-- In the desktop application, the left sidebar and Main tab connected ESP lists immediately revert the readers' status from active to `Idle`.
-- **Fallback Selection Trigger**: If the terminated session was the currently selected target, the Laptop automatically selects the remaining active session with the **soonest scheduled end time**, or clears the selection if no sessions remain active.
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "CLOSE_SESSION",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000"
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "CLOSE_SESSION",
-  "status": "SUCCESS",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000"
-}
-```
-
----
-
-### ~~3.8 `REOPEN_SESSION` (Remote Session Extension / Reopening - Permanently Disabled)~~
-
-#### Description
-> [!IMPORTANT]
-> **Permanently Disabled**: In accordance with the system integrity constraints, reopening previously ended or expired sessions is permanently disabled. Any attempt to invoke this action receives an immediate structured error response.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"REOPEN_SESSION"` | Must be exactly `"REOPEN_SESSION"`. |
-| `session_id` | `string` | **Yes** | — | UUID of the closed/expired session. |
-| `additional_hours` | `float` | No | `0.5` | Requested extension (ignored). |
-
-#### Accepted Responses (`action: "REOPEN_SESSION"`)
-##### Always Rejected (`status: "ERROR"`):
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"REOPEN_SESSION"` |
-| `status` | `string` | `"ERROR"` |
-| `message` | `string` | `"Reopening sessions is permanently disabled."` |
-
-#### Further Requests / Next Actions Triggered
-- None. The request is rejected without modifying session state.
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "REOPEN_SESSION",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "additional_hours": 1.0
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "REOPEN_SESSION",
-  "status": "ERROR",
-  "message": "Reopening sessions is permanently disabled."
-}
-```
-
----
-
-### 3.9 `SCAN` (Live Attendance Ingestion)
-
-#### Description
-Submits an RFID scan directly to the Laptop in real time.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"SCAN"` | Must be exactly `"SCAN"`. |
-| `rfid` | `string` | **Yes** | — | Scanned RFID card UID (e.g. `"CARD-101"`). |
-| `session_id` | `string` \| `null` | No | Current server selection | Target session UUID. |
-| `student_serial` | `string` \| `null` | No | Looked up on server | Student serial number if resolved locally on phone. |
-| `scan_time` | `integer` \| `null` | No | Server current epoch | Unix epoch timestamp when card tapped. |
-| `source` | `string` | No | `"ESP32"` | Source identifier (`"PHONE"`). |
-
-#### Accepted Responses (`action: "SCAN_ACK"`)
-| Status | Additional Fields | Description |
-| :--- | :--- | :--- |
-| `OK` | `student_name`, `student_serial`, `scan_time`, `session_id`, `attendance_id` | Check-in recorded successfully. |
-| `DUPLICATE` | `student_name`, `student_serial`, `message` | Student has already checked in for this session. |
-| `LATE_REJECTED` | `session_id`, `scan_time`, `message` | Scan occurred after session `scheduled_end`. |
-| `UNREGISTERED` | `rfid`, `message` | Card UID is not assigned to any registered student. |
-| `NO_ACTIVE_SESSION`| `message` | No target session provided and no active target selected on server. |
-| `ERROR` | `message` | General error message. |
-
-#### Further Requests / Next Actions Triggered
-- On `OK`: Laptop publishes `ScanReceivedEvent` and broadcasts `ATTENDANCE_RECORDED` to all connected devices (Phone, ESP32).
-- Phone updates its local `Phone_Attendances` table.
-
-#### Wire Example (Successful Scan)
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "SCAN",
-  "rfid": "CARD-001",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "scan_time": 1700002000,
-  "source": "PHONE"
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "SCAN_ACK",
-  "status": "OK",
-  "student_name": "Alice Johnson",
-  "student_serial": "202401",
-  "scan_time": 1700002000,
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "attendance_id": "att-alice-001"
-}
-```
-
-**Next Follow-up Notification (Laptop $\to$ Phone Outbound Broadcast):**
-```json
-{
-  "action": "ATTENDANCE_RECORDED",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "student_serial": "202401",
-  "rfid": "CARD-001",
-  "student_name": "Alice Johnson",
-  "faculty": "Computer Science",
-  "scan_time": 1700002000,
-  "source": "PHONE"
-}
-```
-
----
-
-### 3.10 `REGISTER_STUDENT` (Live Student Card Registration)
+### 3.5 `REGISTER_STUDENT` (Live Student Card Registration)
 
 #### Description
 Registers a new student profile or assigns an additional RFID card to an existing student. **Only permitted while online/connected** to prevent card collisions.
@@ -824,7 +515,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `action` | `string` | `"REGISTER_STUDENT"` |
-| `status` | `string` | `"ALREADY_REGISTERED"` |
+| `status` | `string` | `"ERROR"` |
 | `message` | `string` | `"This RFID card is already assigned to this student."` |
 | `student` | `object` | Student details. |
 
@@ -883,97 +574,10 @@ Registers a new student profile or assigns an additional RFID card to an existin
 
 ---
 
-### ~~3.11 `GET_SELECTED_SESSION` (Query Active Target Session)~~
+### 3.6 `SEARCH_CLASSES` (OPTIONAL - Timetable Query with Filters)
 
 #### Description
-Queries the current active session designated for RFID attendance scans.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"GET_SELECTED_SESSION"` | Must be exactly `"GET_SELECTED_SESSION"`. |
-
-#### Accepted Responses (`action: "GET_SELECTED_SESSION"`)
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"GET_SELECTED_SESSION"` |
-| `status` | `string` | `"SUCCESS"` |
-| `selected_session_id` | `string` \| `null` | Active session UUID or `null` if none selected. |
-| `selected_at` | `integer` | Epoch timestamp of selection. |
-| `display_title` | `string` \| `null` | Display name of the active session. |
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{"action": "GET_SELECTED_SESSION"}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "GET_SELECTED_SESSION",
-  "status": "SUCCESS",
-  "selected_session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "selected_at": 1700001200,
-  "display_title": "Operating Systems - Room ED03 (2 hours set duration)"
-}
-```
-
----
-
-### ~~3.12 `GET_ACTIVE_SESSIONS` (Query All Running Sessions)~~
-
-#### Description
-Returns all concurrent sessions where current time $\le$ `scheduled_end`.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"GET_ACTIVE_SESSIONS"` | Must be exactly `"GET_ACTIVE_SESSIONS"`. |
-
-#### Accepted Responses (`action: "GET_ACTIVE_SESSIONS"`)
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"GET_ACTIVE_SESSIONS"` |
-| `status` | `string` | `"SUCCESS"` |
-| `active_sessions` | `array[object]` | List of session objects (`session_id`, `class_id`, `started_at`, `scheduled_end`, `set_hours`, `display_title`, `subject_name`, `class_type`, `class_room`, `color`, `is_selected`). |
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{"action": "GET_ACTIVE_SESSIONS"}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "GET_ACTIVE_SESSIONS",
-  "status": "SUCCESS",
-  "active_sessions": [
-    {
-      "session_id": "550e8400-e29b-41d4-a716-446655440000",
-      "class_id": "c7a10001-0000-0000-0000-000000000002",
-      "created_at": 1700000000,
-      "started_at": 1700000000,
-      "scheduled_end": 1700007200,
-      "set_hours": 2,
-      "display_title": "Operating Systems - Room ED03 (2 hours set duration)",
-      "subject_name": "Operating Systems",
-      "class_type": "laboratory",
-      "class_room": "ED03",
-      "color": "#10b981",
-      "is_selected": true
-    }
-  ]
-}
-```
-
----
-
-### 3.13 `SEARCH_CLASSES` (Timetable Query with Filters)
-
-#### Description
-Filters timetable classes by query terms, room, subject, type, or day of week.
+Filters timetable classes by query terms, room, subject, type, or day of week. *(Note: Because timetable classes are mirrored in `Phone_Classes` via `SYNC_PUSH` and `CLASS_UPDATED`, the phone can perform search queries locally on its local SQLite mirror. This remote RPC is optional).*
 
 #### Parameters
 | Parameter | Type | Required | Default | Description |
@@ -1026,103 +630,7 @@ Filters timetable classes by query terms, room, subject, type, or day of week.
 
 ---
 
-### ~~3.14 `SUGGEST_CLASSES` (Smart Timetable Auto-Suggestions)~~
-
-#### Description
-Returns timetable classes scheduled to start near the current time (within `tolerance_hours`).
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"SUGGEST_CLASSES"` | Must be exactly `"SUGGEST_CLASSES"`. |
-| `tolerance_hours` | `float` | No | `1.0` | Search tolerance window in hours. |
-| `current_hours` | `float` | No | Current wall clock | Hours since Monday 00:00 (for simulation). |
-
-#### Accepted Responses (`action: "SUGGEST_CLASSES"`)
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"SUGGEST_CLASSES"` |
-| `status` | `string` | `"SUCCESS"` |
-| `suggestions` | `array[object]` | Suggested classes with human-readable day and start time strings. |
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{
-  "action": "SUGGEST_CLASSES",
-  "tolerance_hours": 1.5
-}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "SUGGEST_CLASSES",
-  "status": "SUCCESS",
-  "suggestions": [
-    {
-      "class_id": "c7a10001-0000-0000-0000-000000000003",
-      "subject_name": "Algorithms & Data Structures",
-      "class_type": "course",
-      "class_room": "EC01",
-      "scheduled_start_hours": 10.0,
-      "standard_duration_hours": 2.0,
-      "week_parity": "all",
-      "day_name": "Monday",
-      "start_time_str": "10:00"
-    }
-  ]
-}
-```
-
----
-
-### ~~3.15 `GET_COMPACT_ROSTER` (Query Compact Student-to-RFID Map)~~
-
-#### Description
-Retrieves a lightweight mapping of all registered RFID tags and student names.
-
-#### Parameters
-| Parameter | Type | Required | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `action` | `string` | **Yes** | `"GET_COMPACT_ROSTER"` | Must be exactly `"GET_COMPACT_ROSTER"`. |
-
-#### Accepted Responses (`action: "GET_COMPACT_ROSTER"`)
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"GET_COMPACT_ROSTER"` |
-| `status` | `string` | `"SUCCESS"` |
-| `roster` | `array[object]` | Compact list of objects: `[{"rfid": "...", "student_serial_number": "...", "student_name": "..."}]`. |
-
-#### Wire Example
-**Request (Phone $\to$ Laptop):**
-```json
-{"action": "GET_COMPACT_ROSTER"}
-```
-
-**Response (Laptop $\to$ Phone):**
-```json
-{
-  "action": "GET_COMPACT_ROSTER",
-  "status": "SUCCESS",
-  "roster": [
-    {
-      "rfid": "CARD-001",
-      "student_serial_number": "202401",
-      "student_name": "Alice Johnson"
-    },
-    {
-      "rfid": "CARD-002",
-      "student_serial_number": "202402",
-      "student_name": "Bob Smith"
-    }
-  ]
-}
-```
-
----
-
-### 3.16 `DISCONNECT` (Graceful Connection Teardown)
+### 3.7 `DISCONNECT` (Graceful Connection Teardown)
 
 #### Description
 Initiates a graceful client-side disconnection. When received, the Laptop sends `DISCONNECT_ACK` back to the Phone, waits ~100ms for packet transmission, and immediately severs the Link Layer connection (`LL_TERMINATE_IND`). This cleanly bypasses the 20–30s BLE supervision timeout.
@@ -1167,52 +675,10 @@ These asynchronous push notifications are published by the Laptop over the seria
 
 ---
 
-### ~~4.1 `ATTENDANCE_RECORDED` (Live Scan Broadcast)~~
+### 4.1 `STUDENT_UPDATED` (Live Profile & Card Registration Broadcast)
 
 #### Trigger
-Emitted whenever an attendance scan is successfully recorded on Laptop UI, ESP32, or Phone.
-
-#### Parameters / Payload
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `action` | `string` | `"ATTENDANCE_RECORDED"` |
-| `session_id` | `string` | Target session UUID. |
-| `student_serial` | `string` | Student registration serial number. |
-| `rfid` | `string` | Scanned card UID. |
-| `student_name` | `string` | Full name of the attendee. |
-| `faculty` | `string` | Faculty of the student. |
-| `scan_time` | `integer` | Unix epoch timestamp of the check-in. |
-| `source` | `string` | Origin (`"ESP32"`, `"PHONE"`, or `"MANUAL"`). |
-
-#### Accepted Responses
-- Fire-and-forget push; no wire response required.
-
-#### Phone Client Actions Triggered
-1. Inserts or updates record in local `Phone_Attendances` table (`ON CONFLICT DO UPDATE`).
-2. Ensures student record exists in `Phone_Students`.
-3. Displays live attendee toast/notification in Phone UI.
-
-#### Wire Example
-**Laptop Push Broadcast $\to$ Phone:**
-```json
-{
-  "action": "ATTENDANCE_RECORDED",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "student_serial": "202401",
-  "rfid": "CARD-001",
-  "student_name": "Alice Johnson",
-  "faculty": "Computer Science",
-  "scan_time": 1700002150,
-  "source": "ESP32"
-}
-```
-
----
-
-### 4.2 `STUDENT_UPDATED` (Live Profile & Card Registration Broadcast)
-
-#### Trigger
-Emitted when ~~a new student profile is registered or~~ an existing student's details/cards are updated on the Laptop.
+Emitted when an existing student's details or cards are updated or registered on the Laptop / via sync.
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -1245,47 +711,58 @@ Emitted when ~~a new student profile is registered or~~ an existing student's de
 
 ---
 
-### 4.x `STUDENT_DELETED` (Added)
-
-### Trigger
-Emmited when a student entry gets deleted from the Laptop UI
-
----
-
-### 4.x `RFID_DELETED` (Added)
-
-### Trigger
-Emmited when an rfid entry gets deleted from the Laptop UI
-
----
-
-### ~~4.3 `ATTENDANCE_REMOVED` (Live Attendance Deletion Broadcast)~~
+### 4.2 `STUDENT_DELETED` (Live Student Deletion Broadcast)
 
 #### Trigger
-Emitted when an attendance record is removed / deleted from the Laptop UI (Attendance tab or Sessions drawer).
+Emitted when a student is deleted from the Laptop UI.
 
 #### Parameters / Payload
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `action` | `string` | `"ATTENDANCE_REMOVED"` |
-| `session_id` | `string` | Target session UUID. |
-| `student_serial` | `string` | Student serial number whose attendance was removed. |
-| `attendance_id` | `string` | ID of the removed attendance record. |
+| `action` | `string` | `"STUDENT_DELETED"` |
+| `student_serial` | `string` | Student serial number of the deleted student. |
 
 #### Accepted Responses
 - Fire-and-forget push; no wire response required.
 
 #### Phone Client Actions Triggered
-- Deletes the matching `(session_id, student_serial)` from `Phone_Attendances` in the local SQLite mirror.
+1. Deletes record from local `Phone_Students` table (`WHERE student_serial_number = :student_serial`).
+2. Cascades deletion to remove all associated card mappings in `Phone_RFIDs` (`WHERE student_serial_number = :student_serial`).
 
 #### Wire Example
 **Laptop Push Broadcast $\to$ Phone:**
 ```json
 {
-  "action": "ATTENDANCE_REMOVED",
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "student_serial": "202401",
-  "attendance_id": "att-alice-001"
+  "action": "STUDENT_DELETED",
+  "student_serial": "202488"
+}
+```
+
+---
+
+### 4.3 `RFID_DELETED` (Live RFID Card Unassignment Broadcast)
+
+#### Trigger
+Emitted when an RFID tag is deleted/unassigned from a student on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view).
+
+#### Parameters / Payload
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"RFID_DELETED"` |
+| `rfid` | `string` | UID of the removed/unassigned RFID tag. |
+
+#### Accepted Responses
+- Fire-and-forget push; no wire response required.
+
+#### Phone Client Actions Triggered
+1. Deletes the card entry from local `Phone_RFIDs` table (`WHERE rfid = :rfid`).
+
+#### Wire Example
+**Laptop Push Broadcast $\to$ Phone:**
+```json
+{
+  "action": "RFID_DELETED",
+  "rfid": "CARD-888"
 }
 ```
 
@@ -1358,30 +835,6 @@ Emitted when a timetable class is deleted on the Laptop.
   "class_id": "c7a10001-0000-0000-0000-000000000005"
 }
 ```
-
----
-
-### ~~4.6 Subject Color & Deletion Propagation (No `Subjects` Table on Phone)~~
-
-The mobile phone application does not maintain an independent `Subjects` database table. Instead, subject visual themes and lifecycle events are propagated through the timetable classes:
-1. **Color Updates**: When a subject's theme color is updated on the Laptop, the Laptop bumps `updated_at` on all associated `Classes` in the database and broadcasts `CLASS_UPDATED` (with the new `color` attribute) for every affected class (see [Section 4.4](#44-class_updated-live-timetable-class-updated-broadcast)).
-2. **Subject Deletion**: When a subject is deleted from the Laptop, all associated classes are soft-deleted and the Laptop broadcasts `CLASS_DELETED` for every affected class (see [Section 4.5](#45-class_deleted-live-timetable-class-deletion-broadcast)).
-3. Standalone `SUBJECT_UPDATED` and `SUBJECT_DELETED` packets are not transmitted over the wire to the Phone.
-
----
-
-### ~~4.7 Rooms and Cascading Deletion / Tombstones (No `Rooms` Table on Phone)~~
-
-The mobile phone application does not maintain an independent `Rooms` database table.
-1. **Room Changes**: When a class changes rooms on the Laptop, `CLASS_UPDATED` is broadcast with the new `class_room` value.
-2. **Room Deletion**: When a room is deleted on the Laptop, all classes scheduled in that room are soft-deleted (tombstoned), and the Laptop broadcasts `CLASS_DELETED` for every affected class.
-3. Neither `ROOM_UPDATED` nor `ROOM_DELETED` packets are transmitted to the Phone. Neither `Rooms` nor `Subjects` are sent in `server_updates` or `tombstones_to_delete`.
-4. **Cascading Tombstones on Deletion**:
-   - Deleting a **Subject** cascades tombstones (`pending_delete = 1`, bumped `updated_at`) down to all associated `Classes`, all `ClassSessions` for those classes, and all `Attendances` for those sessions.
-   - Deleting a **Room** cascades tombstones down to all `Classes` scheduled in that room, all `ClassSessions` for those classes, and all `Attendances` for those sessions (and deletes the room record from `Rooms`).
-   - Deleting a **Class** cascades tombstones down to all `ClassSessions` for that class, and all `Attendances` for those sessions.
-   - Deleting a **Session** cascades tombstones down to all `Attendances` for that session.
-   - If active or selected sessions exist for deleted classes, rooms, or subjects, they are cleanly ended/closed, ESP unbinding is performed, and fallback selection is applied.
 
 ---
 
@@ -1553,39 +1006,7 @@ sequenceDiagram
 
 ---
 
-### 5.2 Remote Session Creation $\to$ Auto-Selection $\to$ Live Attendance Scan
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant P as Mobile Phone App
-    participant L as Laptop App
-    participant E as ESP32 Desk Scanner
-
-    Note over P,L: 1. Phone asks for suggestions & starts session
-    P->>L: {"action": "SUGGEST_CLASSES", "tolerance_hours": 1.0}
-    L-->>P: {"action": "SUGGEST_CLASSES", "status": "SUCCESS", "suggestions": [{"class_id": "C1", "subject_name": "Networks"}]}
-
-    P->>L: {"action": "START_SESSION", "class_id": "C1", "duration_hours": 2.0}
-    L-->>P: {"action": "START_SESSION", "status": "SUCCESS", "session_id": "S2", "display_title": "Networks - Room PR01 (2 hours set duration)", "scheduled_end": 1700007200}
-
-    Note over L,E: 2. Laptop provisions session directly to ESP32 desk scanner(s)
-    L->>E: {"action": "START_SESSION", "session_id": "S2", "display_title": "Networks - Room PR01 (2 hours set duration)", "scheduled_end": 1700007200, "roster": [{"rfid": "CARD-101", "student_serial_number": "202401", "student_name": "Alice"}], "attendances": ["202401"]}
-
-    Note over P,L: 3. Student taps card on Phone
-    P->>L: {"action": "SCAN", "rfid": "CARD-101", "session_id": "S2", "scan_time": 1700001000, "source": "PHONE"}
-    L-->>P: {"action": "SCAN_ACK", "status": "OK", "student_name": "Bob Smith", "student_serial": "202402"}
-
-    par Real-Time Scan Propagation to Phone
-        L->>P: {"action": "ATTENDANCE_RECORDED", "session_id": "S2", "student_serial": "202402", "rfid": "CARD-101", "student_name": "Bob Smith", "faculty": "AC", "scan_time": 1700001000, "source": "PHONE"}
-    and Real-Time Scan Propagation to ESP32
-        L->>E: {"action": "ATTENDANCE_RECORDED", "session_id": "S2", "student_serial": "202402", "rfid": "CARD-101", "student_name": "Bob Smith", "faculty": "AC", "scan_time": 1700001000, "source": "PHONE"}
-    end
-```
-
----
-
-### 5.3 Offline Scans $\to$ Reconnection Reconcile $\to$ Late Scan Dropper
+### 5.2 Offline Scans $\to$ Reconnection Reconcile $\to$ Late Scan Dropper
 
 When the Phone is disconnected from the Laptop:
 1. Scans are validated against the local `Phone_RFIDs` mirror.
@@ -1607,24 +1028,16 @@ When the Phone is disconnected from the Laptop:
 
 | Action | Direction | Request Parameters | Response Action / Status | Follow-Up Action / Broadcast |
 | :--- | :--- | :--- | :--- | :--- |
-| `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type`, `device_id` | `CONN_ACK` (`AUTHENTICATED` / `UNAUTHORIZED`) | Minimal auth (no sessions). Phone may sync or send `AUTO_SYNC_ON` |
+| `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type`, `device_id` | `CONN_ACK` (`AUTHENTICATED` / `ERROR`) | Minimal auth. Phone may sync or send `AUTO_SYNC_ON` |
 | `AUTO_SYNC_ON` | Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: true`) | Subscribes phone to live event broadcast stream |
 | `AUTO_SYNC_OFF`| Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: false`) | Mutes unsolicited live pushes while keeping request channel open |
 | `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `sessions`, `attendances`, `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones & `full_resync_required` if stale) | Phone updates local mirror & sends `DELETE_ACK` |
 | `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `DELETE_ACK` (`status: "SUCCESS"` with `purged_count`) | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
-| `START_SESSION` | Phone $\to$ Laptop | `class_id`, `duration_hours` | `START_SESSION` (`SUCCESS` / `ERROR`, `session_id`, `display_title`) | Auto-selects for ESP32; provisions connected ESP32s |
-| `SELECT_SESSION` | Phone $\to$ Laptop | `session_id`, `timestamp` | `SELECT_SESSION` (`SUCCESS` / `ERROR`, `session_id`, `display_title`) | Updates server selection; pushes `START_SESSION` to ESP32 |
-| `CLOSE_SESSION` | Phone $\to$ Laptop | `session_id` | `CLOSE_SESSION` (`SUCCESS` / `ERROR`, `session_id`) | Pushes `END_SESSION` to ESP32; runs fallback selection |
-| `REOPEN_SESSION` | Phone $\to$ Laptop | `session_id`, `additional_hours` | `REOPEN_SESSION` (`status: "ERROR"`) | Permanently disabled; request rejected |
-| `SCAN` | Phone $\to$ Laptop | `rfid`, `session_id`, `student_serial`, `scan_time`, `source` | `SCAN_ACK` (`OK` / `DUPLICATE` / `LATE_REJECTED` / `UNREGISTERED`) | On `OK`: broadcasts `ATTENDANCE_RECORDED` to Phone & ESP32 |
-| `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` / `ALREADY_REGISTERED` / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phone, `ROSTER_UPDATED` to ESP32 |
-| `GET_SELECTED_SESSION`| Phone $\to$ Laptop | — | `GET_SELECTED_SESSION` (`status: "SUCCESS"`, `selected_session_id`, `display_title`) | Returns current server selection |
-| `GET_ACTIVE_SESSIONS` | Phone $\to$ Laptop | — | `GET_ACTIVE_SESSIONS` (`status: "SUCCESS"`, `active_sessions`) | Updates active sessions list |
-| `SEARCH_CLASSES` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SEARCH_CLASSES` (`status: "SUCCESS"`, `classes`) | Updates timetable search results |
-| `SUGGEST_CLASSES` | Phone $\to$ Laptop | `tolerance_hours`, `current_hours` | `SUGGEST_CLASSES` (`status: "SUCCESS"`, `suggestions`) | Displays class suggestions to user |
-| `GET_COMPACT_ROSTER`| Phone $\to$ Laptop | — | `GET_COMPACT_ROSTER` (`status: "SUCCESS"`, `roster`) | Caches compact roster |
-| `ATTENDANCE_RECORDED`| Laptop $\to$ Phone & ESP32 | `session_id`, `student_serial`, `rfid`, `student_name`, `faculty`, `scan_time`, `source` | None (Broadcast push) | Upserts record into `Phone_Attendances` / ESP32 RAM |
-| `ATTENDANCE_REMOVED` | Laptop $\to$ Phone & ESP32 | `session_id`, `student_serial`, `attendance_id` | None (Broadcast push) | Removes attendance record in local mirror / ESP32 RAM |
-| `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfid`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & `RFIDs` |
+| `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phone, `ROSTER_UPDATED` to ESP32 |
+| `SEARCH_CLASSES (OPTIONAL)` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SEARCH_CLASSES` (`status: "SUCCESS"`, `classes`) | Updates timetable search results (optional; phone can query local mirror) |
+| `DISCONNECT` | Phone $\to$ Laptop | — | `DISCONNECT_ACK` (`status: "SUCCESS"`) | Graceful link layer termination |
+| `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfid`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & `Phone_RFIDs` |
+| `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` |
+| `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` |
 | `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror (also triggered by subject color changes) |
 | `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions) |
