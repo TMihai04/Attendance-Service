@@ -367,8 +367,6 @@ class AttendanceApp:
             return False
 
         display_title = self.session_service.get_session_display_name(session_id)
-        raw_att = self.attendance_repo.get_by_session(session_id)
-        attendances = [a.student_serial_number for a in raw_att]
         roster = self.student_repo.get_compact_roster()
 
         payload = {
@@ -377,7 +375,6 @@ class AttendanceApp:
             "display_title": display_title,
             "scheduled_end": session.scheduled_end,
             "roster": roster,
-            "attendances": attendances,
         }
 
         self._provisioned_session_ports[session_id] = list(target_ports)
@@ -426,16 +423,12 @@ class AttendanceApp:
             return
 
         # If not provisioned to specific ports, only send if no ESPs are currently running other sessions
-        raw_att = self.attendance_repo.get_by_session(event.session_id)
-        attendances = [a.student_serial_number for a in raw_att]
-
         payload_esp = {
             "action": "START_SESSION",
             "session_id": event.session_id,
             "display_title": event.display_title,
             "scheduled_end": event.scheduled_end,
             "roster": event.compact_roster,
-            "attendances": attendances,
         }
         sent_esp = False
         if self.serial_manager:
@@ -492,40 +485,13 @@ class AttendanceApp:
 
     def _on_scan_received(self, event: ScanReceivedEvent) -> None:
         """
-        When an attendance scan is successfully recorded, updates ESP32 RAM attendances set.
-        (Phones maintain independent sessions and do not receive laptop attendance streams).
+        Attendance scan recorded. ESP32 does not hold live attendances, so no push is needed.
         """
-        if not self.serial_manager and not self.ble_manager:
-            return
-
-        if not event.is_duplicate and not event.is_late_rejected:
-            payload = {
-                "action": "ATTENDANCE_RECORDED",
-                "session_id": event.session_id,
-                "student_serial": event.student_serial,
-                "rfid": event.rfid,
-                "student_name": event.student_name,
-                "faculty": event.faculty,
-                "scan_time": event.scan_time,
-                "source": event.source,
-            }
-            if self.serial_manager:
-                sent = 0
-                if hasattr(self.serial_manager, "send_to_session_workers"):
-                    sent = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-                if not (isinstance(sent, int) and sent > 0):
-                    self.serial_manager.send_to_device("ESP32", payload)
-
-            if self.ble_manager:
-                self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-
-            logger.info(
-                f"[Orchestrator] Propagated ATTENDANCE_RECORDED to ESP32 for student {event.student_serial} in session {event.session_id}"
-            )
+        pass
 
     def _on_student_registered(self, event: StudentRegisteredEvent) -> None:
         """
-        Pushes new student registration to Phone (to update mirror) and updated compact roster to ESP32.
+        Pushes new student registration to Phone (full details) and to ESP32 (strictly serial and rfids).
         """
         if not self.serial_manager and not self.ble_manager:
             return
@@ -542,9 +508,12 @@ class AttendanceApp:
         if self.ble_manager:
             self.ble_manager.send_to_device("PHONE", payload_phone)
 
+        # For ESP32: strictly student_serial and its rfids (no PII)
+        rfids = self.student_repo.get_rfids_for_student(event.student_serial)
         payload_esp = {
-            "action": "ROSTER_UPDATED",
-            "roster": self.student_repo.get_compact_roster(),
+            "action": "STUDENT_UPDATED",
+            "student_serial": event.student_serial,
+            "rfids": rfids,
         }
         if self.serial_manager:
             self.serial_manager.send_to_device("ESP32", payload_esp)
@@ -553,34 +522,27 @@ class AttendanceApp:
 
     def _on_student_deleted(self, event: StudentDeletedEvent) -> None:
         """
-        Pushes student deletion to Phone (to update mirror) and updated compact roster to ESP32.
+        Pushes student deletion to Phone (to update mirror) and to ESP32 (to prune RAM roster).
         """
         if not self.serial_manager and not self.ble_manager:
             return
 
-        payload_phone = {
+        payload = {
             "action": "STUDENT_DELETED",
             "student_serial": event.student_serial,
         }
         if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload_phone)
+            self.serial_manager.send_to_device("PHONE", payload)
+            self.serial_manager.send_to_device("ESP32", payload)
         if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload_phone)
+            self.ble_manager.send_to_device("PHONE", payload)
+            self.ble_manager.send_to_device("ESP32", payload)
 
-        payload_esp = {
-            "action": "ROSTER_UPDATED",
-            "roster": self.student_repo.get_compact_roster(),
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("ESP32", payload_esp)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("ESP32", payload_esp)
-
-        logger.info(f"[Orchestrator] Pushed STUDENT_DELETED to Phone for student {event.student_serial}")
+        logger.info(f"[Orchestrator] Pushed STUDENT_DELETED for student {event.student_serial}")
 
     def _on_rfid_deleted(self, event: RfidDeletedEvent) -> None:
         """
-        Pushes individual RFID card deletion to Phone (to update mirror) and updated compact roster to ESP32.
+        Pushes individual RFID card deletion to Phone, and updated student cards to ESP32.
         """
         if not self.serial_manager and not self.ble_manager:
             return
@@ -595,40 +557,25 @@ class AttendanceApp:
         if self.ble_manager:
             self.ble_manager.send_to_device("PHONE", payload_phone)
 
+        # For ESP32: update the remaining cards for this student
+        remaining_rfids = self.student_repo.get_rfids_for_student(event.student_serial)
         payload_esp = {
-            "action": "ROSTER_UPDATED",
-            "roster": self.student_repo.get_compact_roster(),
+            "action": "STUDENT_UPDATED",
+            "student_serial": event.student_serial,
+            "rfids": remaining_rfids,
         }
         if self.serial_manager:
             self.serial_manager.send_to_device("ESP32", payload_esp)
         if self.ble_manager:
             self.ble_manager.send_to_device("ESP32", payload_esp)
 
-        logger.info(f"[Orchestrator] Pushed RFID_DELETED to Phone for card {event.rfid}")
+        logger.info(f"[Orchestrator] Pushed RFID deletion updates for card {event.rfid}")
 
     def _on_attendance_deleted(self, event: AttendanceDeletedEvent) -> None:
         """
-        Pushes an ATTENDANCE_REMOVED command to ESP32 when an attendance is deleted.
-        (Phones maintain independent sessions and do not receive laptop attendance streams).
+        Attendance deleted. ESP32 does not hold live attendances, so no push is needed.
         """
-        if not self.serial_manager and not self.ble_manager:
-            return
-
-        payload = {
-            "action": "ATTENDANCE_REMOVED",
-            "session_id": event.session_id,
-            "student_serial": event.student_serial,
-            "attendance_id": event.attendance_id,
-        }
-        if self.serial_manager:
-            sent = 0
-            if hasattr(self.serial_manager, "send_to_session_workers"):
-                sent = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-            if not (isinstance(sent, int) and sent > 0):
-                self.serial_manager.send_to_device("ESP32", payload)
-
-        if self.ble_manager:
-            self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
+        pass
 
         logger.info(
             f"[Orchestrator] Propagated ATTENDANCE_REMOVED to ESP32 for student {event.student_serial} in session {event.session_id}"

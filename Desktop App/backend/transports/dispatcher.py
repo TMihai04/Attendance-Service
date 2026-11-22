@@ -44,12 +44,12 @@ class ActionDispatcher:
             "END_SESSION": self._handle_close_session,
             "REOPEN_SESSION": self._handle_reopen_session,
             "SCAN": self._handle_scan,
+            "BUFFER_FLUSH": self._handle_buffer_flush,
             "REGISTER_STUDENT": self._handle_register_student,
             "SYNC_PUSH": self._handle_sync_push,
             "DELETE_ACK": self._handle_delete_ack,
             "SEARCH_CLASSES": self._handle_search_classes,
             "SUGGEST_CLASSES": self._handle_suggest_classes,
-            "GET_COMPACT_ROSTER": self._handle_get_compact_roster,
             "AUTO_SYNC_ON": self._handle_auto_sync_on,
             "AUTO_SYNC_OFF": self._handle_auto_sync_off,
             "DISCONNECT": self._handle_disconnect,
@@ -165,16 +165,11 @@ class ActionDispatcher:
             if resolved_sid:
                 session = self.session_service.session_repo.get_by_id(resolved_sid)
                 if session and session.is_active:
-                    attendances = []
-                    if self.attendance_service:
-                        raw_att = self.attendance_service.attendance_repo.get_by_session(resolved_sid)
-                        attendances = [a.student_serial_number for a in raw_att]
                     response["active_session"] = {
                         "session_id": session.session_id,
                         "display_title": self.session_service.get_session_display_name(resolved_sid),
                         "scheduled_end": session.scheduled_end,
                         "roster": self.student_service.student_repo.get_compact_roster(),
-                        "attendances": attendances,
                     }
                 else:
                     response["active_session"] = None
@@ -293,8 +288,96 @@ class ActionDispatcher:
             source=source,
         )
         ack = dict(res)
+        raw_status = ack.get("status")
+        if raw_status in ("OK", "RECORDED", "SUCCESS"):
+            ack["status"] = "SUCCESS"
+        else:
+            ack["status"] = "ERROR"
+            ack["reason"] = raw_status
         ack["action"] = "SCAN_ACK"
         return ack
+
+    def _handle_buffer_flush(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Processes a batched offline scan buffer flush from the ESP32.
+        Payload format:
+        {
+            "action": "BUFFER_FLUSH",
+            "session_id": "...",
+            "source": "ESP32",
+            "scans": [
+                ["<student_serial>", <scan_time>],
+                ...
+            ]
+        }
+        """
+        scans = payload.get("scans")
+        if not isinstance(scans, list):
+            return {
+                "action": "BUFFER_FLUSH_ACK",
+                "status": "ERROR",
+                "reason": "MALFORMED_PAYLOAD",
+                "message": "Field 'scans' must be a list of scans.",
+            }
+
+        target_session_id = payload.get("session_id") or self.session_service.selected_session_id
+        if not target_session_id:
+            return {
+                "action": "BUFFER_FLUSH_ACK",
+                "status": "ERROR",
+                "reason": "NO_ACTIVE_SESSION",
+                "message": "No session ID specified in BUFFER_FLUSH and no active session selected.",
+            }
+
+        source = payload.get("source", "ESP32")
+        accepted_count = 0
+        duplicate_count = 0
+        rejected_count = 0
+
+        for item in scans:
+            student_serial = None
+            rfid = None
+            scan_time = None
+
+            if isinstance(item, (list, tuple)):
+                if len(item) > 0 and item[0] is not None:
+                    student_serial = str(item[0]).strip()
+                if len(item) > 1:
+                    scan_time = item[1]
+            elif isinstance(item, dict):
+                student_serial = (item.get("student_serial") or item.get("student_serial_number") or "").strip()
+                rfid = (item.get("rfid") or item.get("scanned_rfid") or "").strip()
+                scan_time = item.get("scan_time")
+
+            if not student_serial and not rfid:
+                rejected_count += 1
+                continue
+
+            res = self.attendance_service.record_scan(
+                session_id=target_session_id,
+                rfid=rfid or "",
+                student_serial=student_serial or None,
+                scan_time=scan_time,
+                source=source,
+            )
+
+            status = res.get("status")
+            if status in ("OK", "RECORDED", "SUCCESS"):
+                accepted_count += 1
+            elif status == "DUPLICATE":
+                duplicate_count += 1
+            else:
+                rejected_count += 1
+
+        return {
+            "action": "BUFFER_FLUSH_ACK",
+            "status": "SUCCESS",
+            "session_id": target_session_id,
+            "processed_count": len(scans),
+            "accepted_count": accepted_count,
+            "duplicate_count": duplicate_count,
+            "rejected_count": rejected_count,
+        }
 
     def _handle_register_student(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         rfid = payload.get("rfid")
@@ -356,7 +439,3 @@ class ActionDispatcher:
             tolerance_hours=tol, current_hours=curr_h
         )
         return {"action": "SUGGEST_CLASSES", "status": "SUCCESS", "suggestions": suggestions}
-
-    def _handle_get_compact_roster(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        roster = self.student_service.student_repo.get_compact_roster()
-        return {"action": "GET_COMPACT_ROSTER", "status": "SUCCESS", "roster": roster}
