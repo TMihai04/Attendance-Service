@@ -14,6 +14,7 @@ from backend.core.events import (
     SessionUnselectedEvent,
     StudentRegisteredEvent,
     SyncCompletedEvent,
+    ScansDroppedEvent,
 )
 
 
@@ -33,6 +34,7 @@ class QtEventBridge(QObject):
     student_registered = Signal(object)
     sync_completed = Signal(object)
     esp_discovery_updated = Signal(object)
+    scans_dropped = Signal(object)
 
     def __init__(self, event_bus: EventBus):
         super().__init__()
@@ -49,3 +51,4 @@ class QtEventBridge(QObject):
         self.event_bus.subscribe(StudentRegisteredEvent, self.student_registered.emit)
         self.event_bus.subscribe(SyncCompletedEvent, self.sync_completed.emit)
         self.event_bus.subscribe(EspDiscoveryUpdatedEvent, self.esp_discovery_updated.emit)
+        self.event_bus.subscribe(ScansDroppedEvent, self.scans_dropped.emit)

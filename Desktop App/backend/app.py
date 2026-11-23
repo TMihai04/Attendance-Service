@@ -349,6 +349,16 @@ class AttendanceApp:
         logger.info(f"[Orchestrator] Unbound session '{target_sid}' from device {port} (sent: {sent})")
         return True
 
+    def unbind_session_from_all_devices(self, session_id: str) -> List[str]:
+        """Unbinds all connected ESP devices currently assigned to the given session_id."""
+        unbound_ports = []
+        for esp in self.get_connected_esps():
+            if esp.get("assigned_session_id") == session_id:
+                port = esp.get("port")
+                if port and self.unbind_session_from_device(port):
+                    unbound_ports.append(port)
+        return unbound_ports
+
     def set_current_room(self, room: str) -> None:
         """Sets the active room identifier for laptop announcements."""
         if self.ble_manager:
@@ -412,7 +422,7 @@ class AttendanceApp:
     def _on_session_selected(self, event: SessionSelectedEvent) -> None:
         """
         When a session is started or selected, checks if it was provisioned to specific targets.
-        Does not broadcast announcements over BLE and does not modify laptop room.
+        Sessions are never automatically broadcasted to idle ESPs; they must be explicitly bound.
         """
         if not self.serial_manager and not self.ble_manager:
             return
@@ -421,27 +431,6 @@ class AttendanceApp:
         if event.session_id in self._provisioned_session_ports:
             self._provisioned_session_ports.pop(event.session_id)
             return
-
-        # If not provisioned to specific ports, only send if no ESPs are currently running other sessions
-        payload_esp = {
-            "action": "START_SESSION",
-            "session_id": event.session_id,
-            "display_title": event.display_title,
-            "scheduled_end": event.scheduled_end,
-            "roster": event.compact_roster,
-        }
-        sent_esp = False
-        if self.serial_manager:
-            workers = getattr(self.serial_manager, "workers", {})
-            has_assigned = any(getattr(w, "assigned_session_id", None) is not None for w in workers.values()) if isinstance(workers, dict) else False
-            if not has_assigned:
-                sent_esp = self.serial_manager.send_to_device("ESP32", payload_esp) or sent_esp
-
-        if self.ble_manager:
-            devices = getattr(self.ble_manager, "devices", {})
-            has_assigned = any(getattr(d, "assigned_session_id", None) is not None for d in devices.values()) if isinstance(devices, dict) else False
-            if not has_assigned:
-                sent_esp = self.ble_manager.send_to_device("ESP32", payload_esp) or sent_esp
 
     def _on_session_ended(self, event: SessionEndedEvent) -> None:
         """Pushes an END_SESSION command to ESP32 workers running this session."""

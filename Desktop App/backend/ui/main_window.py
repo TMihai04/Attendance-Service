@@ -22,6 +22,7 @@ from backend.core.events import (
     DeviceConnectionEvent,
     EspDiscoveryUpdatedEvent,
     ScanReceivedEvent,
+    ScansDroppedEvent,
     SessionEndedEvent,
     SessionSelectedEvent,
     SessionStartedEvent,
@@ -37,6 +38,7 @@ from backend.ui.views import (
     AdvancedView,
     AttendanceView,
     ConnectEspSessionDialog,
+    DroppedScansDialog,
     MainView,
     SessionsView,
     StudentsView,
@@ -143,6 +145,7 @@ class MainWindow(QMainWindow):
             session_service=self.app.session_service,
             attendance_service=self.app.attendance_service,
             student_service=self.app.student_service,
+            app=self.app,
             parent=self,
         )
         self.students_view = StudentsView(
@@ -181,6 +184,7 @@ class MainWindow(QMainWindow):
         self.main_view.session_selected_requested.connect(self.handle_session_select_request)
         self.main_view.unbind_session_requested.connect(self._on_unbind_session_requested)
         self.sessions_view.session_selected_requested.connect(self.handle_session_select_request)
+        self.sessions_view.unbind_session_requested.connect(self._on_unbind_session_from_all_requested)
         self.timetable_view.class_changed.connect(self._on_classes_changed)
         self.sessions_view.session_changed.connect(self._on_sessions_changed)
         self.students_view.student_changed.connect(self._on_students_changed)
@@ -199,6 +203,7 @@ class MainWindow(QMainWindow):
         self.event_bridge.student_registered.connect(self._on_student_registered)
         self.event_bridge.sync_completed.connect(self._on_sync_completed)
         self.event_bridge.esp_discovery_updated.connect(self._on_esp_discovery_updated)
+        self.event_bridge.scans_dropped.connect(self._on_scans_dropped)
 
         # Initial sidebar sync
         self._sync_sidebar_state()
@@ -261,11 +266,27 @@ class MainWindow(QMainWindow):
             )
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 selected_ports = dialog.get_selected_ports()
+                # Unbind any ESP previously running this session that was deselected
+                for esp in connected_esps:
+                    port = esp.get("port")
+                    if port and esp.get("assigned_session_id") == session_id and port not in selected_ports:
+                        self.app.unbind_session_from_device(port)
                 if selected_ports:
                     self.app.provision_session_to_devices(session_id, selected_ports)
                 self._refresh_all_views()
+                self._sync_sidebar_state()
         else:
             self._refresh_all_views()
+            self._sync_sidebar_state()
+
+    def _on_unbind_session_from_all_requested(self, session_id: str) -> None:
+        try:
+            if hasattr(self.app, "unbind_session_from_all_devices"):
+                self.app.unbind_session_from_all_devices(session_id)
+            self._refresh_all_views()
+            self._sync_sidebar_state()
+        except Exception as e:
+            logger.warning(f"Error handling unbind all for session {session_id}: {e}")
 
     def _on_sidebar_target_selected(self, session_id: str) -> None:
         self.handle_session_select_request(session_id)
@@ -446,6 +467,16 @@ class MainWindow(QMainWindow):
         self.students_view.refresh()
         self.attendance_view.refresh()
         self._sync_sidebar_state()
+
+    def _on_scans_dropped(self, event: ScansDroppedEvent) -> None:
+        """Displays a warning dialog when scans or sync attendances are dropped."""
+        dialog = DroppedScansDialog(
+            source=event.source,
+            dropped_items=event.dropped_items,
+            device_label=event.device_label,
+            parent=self,
+        )
+        dialog.exec()
 
     def closeEvent(self, event) -> None:
         """Ensures instant window close and clean shutdown of backend services."""

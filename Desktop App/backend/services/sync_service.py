@@ -3,7 +3,7 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from backend.core.events import EventBus, SyncCompletedEvent
+from backend.core.events import EventBus, ScansDroppedEvent, SyncCompletedEvent
 from backend.core.time_utils import get_current_epoch
 from backend.database.models import ClassModel, ClassSessionModel, RFIDModel, StudentModel
 from backend.database.repositories import (
@@ -262,6 +262,7 @@ class SyncService:
         attendances_in = payload.get("attendances", [])
         accepted_count = 0
         dropped_attendances = []
+        dropped_items_details: List[Dict[str, Any]] = []
 
         for scan in attendances_in:
             att_id = scan.get("attendance_id") or scan.get("id")
@@ -276,9 +277,33 @@ class SyncService:
             session = self.session_repo.get_by_id(sid, include_deleted=True)
             if not session:
                 dropped_attendances.append(drop_id)
+                dropped_items_details.append({
+                    "identifier": str(serial or rfid or drop_id),
+                    "scan_time": scan_ts,
+                    "reason": "Target session does not exist on this server",
+                    "session_id": sid,
+                    "attendance_id": drop_id,
+                })
+            elif scan_ts < session.started_at:
+                # Early Scan / Invalid Timestamp Dropper
+                dropped_attendances.append(drop_id)
+                dropped_items_details.append({
+                    "identifier": str(serial or rfid or drop_id),
+                    "scan_time": scan_ts,
+                    "reason": f"Invalid timestamp ({scan_ts}): earlier than session start ({session.started_at})",
+                    "session_id": sid,
+                    "attendance_id": drop_id,
+                })
             elif scan_ts > session.scheduled_end:
                 # Late Scan Dropper
                 dropped_attendances.append(drop_id)
+                dropped_items_details.append({
+                    "identifier": str(serial or rfid or drop_id),
+                    "scan_time": scan_ts,
+                    "reason": f"Late scan ({scan_ts}): later than session end ({session.scheduled_end})",
+                    "session_id": sid,
+                    "attendance_id": drop_id,
+                })
             else:
                 result = self.attendance_service.record_scan(
                     session_id=sid,
@@ -291,6 +316,24 @@ class SyncService:
                     accepted_count += 1
                 else:
                     dropped_attendances.append(drop_id)
+                    drop_reason = result.get("reason") or result.get("message") or "Scan check-in rejected"
+                    dropped_items_details.append({
+                        "identifier": str(serial or rfid or drop_id),
+                        "scan_time": scan_ts,
+                        "reason": drop_reason,
+                        "session_id": sid,
+                        "attendance_id": drop_id,
+                    })
+
+        # Add any rejected card registrations to the dropped items list for UI display
+        for rej_rfid in rejected_registrations:
+            dropped_items_details.append({
+                "identifier": f"RFID: {rej_rfid}",
+                "scan_time": None,
+                "reason": "Card registration rejected: card already registered to another student",
+                "session_id": None,
+                "attendance_id": None,
+            })
 
         # 5. Calculate Student Attendance Metrics (Option A)
         attendance_metrics = self.attendance_repo.get_all_student_attendance_metrics()
@@ -313,6 +356,16 @@ class SyncService:
                     timestamp=now,
                 )
             )
+            if dropped_items_details:
+                dev_label = payload.get("device_name") or payload.get("device_id") or "Phone"
+                self.event_bus.publish(
+                    ScansDroppedEvent(
+                        source="PHONE",
+                        dropped_items=dropped_items_details,
+                        timestamp=now,
+                        device_label=str(dev_label),
+                    )
+                )
 
         return {
             "status": "SUCCESS",

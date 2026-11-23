@@ -80,10 +80,15 @@ classDiagram
 > The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `config.py` (or `.env`). The active configuration uses the standard Nordic UART Service (NUS) UUIDs (`6e400001-...`). If placeholders are detected, it automatically falls back to development UUIDs (`0000ffe0-...`).
 
 ### 2.2 Device Discovery & Advertisement Rules
-The laptop's scanner discovers target devices **strictly by the advertised `COMMS_UUID`**:
+The laptop's scanner discovers target devices **by the advertised `COMMS_UUID`**:
 - The device **must** include the `SERVICE_UUID` (`COMMS_UUID`) in its BLE advertisement packet (`addServiceUUID(SERVICE_UUID)` on ESP32, or `addServiceUuid(ParcelUuid(SERVICE_UUID))` on Android).
-- **Naming Freedom**: You can name the device anything you like (e.g., `Room-101-Scanner`, `Prof-Smith-Phone`, or default hardware names). Device naming prefixes are not required.
-- **Device Type Identification**: The laptop determines whether the device is an `ESP32` or a `PHONE` directly from the cryptographically verified `device_type` field inside the incoming `CONN_REQ` handshake payload, rather than relying on arbitrary Bluetooth radio names.
+- **Phone Identification Marker**: To allow the laptop to seamlessly differentiate Phones from ESP32 readers without relying on arbitrary radio names, the Phone includes a Manufacturer Specific Data entry in its advertisement:
+  - **Company ID**: `0x6969` (decimal `26985`)
+  - **Payload Bytes**: `"source:PHONE"` (`b"source:PHONE"`)
+- **Connection Policy**:
+  - **Phones**: Peripherals advertising `COMMS_UUID` with the `0x6969` / `"source:PHONE"` marker are recognized as Phones. The laptop auto-connects to them in the background so teachers can seamlessly sync and receive `LAPTOP_ANNOUNCE`.
+  - **ESP32 Scanners**: Peripherals advertising `COMMS_UUID` without the Phone marker are classified as ESP32 desk scanners. The laptop **never auto-connects** to ESPs. Instead, they are listed under **Discovered Nearby ESPs** in the sidebar (gray badge), and connect strictly when the operator clicks them.
+  - **Manual Disconnect**: When an operator clicks disconnect (`✕`) on an ESP32 in the UI, the link is closed and the device returns to the discovered list. It will **never** reconnect automatically.
 
 ---
 
@@ -521,6 +526,7 @@ class AttendanceBleServer(
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
+            .addManufacturerData(0x6969, "source:PHONE".toByteArray(Charsets.UTF_8))
             .build()
 
         // Set adapter name to ensure discovery by laptop filter

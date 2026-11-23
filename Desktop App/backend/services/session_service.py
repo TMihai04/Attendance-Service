@@ -105,9 +105,6 @@ class SessionService:
             )
         )
 
-        # Automatically select the new session ONLY IF there is no currently selected active session
-        if not self.get_selected_session():
-            self.select_session(session.session_id, timestamp=now)
         return session
 
     def select_session(

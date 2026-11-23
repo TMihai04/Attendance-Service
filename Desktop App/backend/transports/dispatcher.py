@@ -4,6 +4,8 @@ import logging
 from typing import Any, Callable, Dict, Optional, Union
 
 from backend.core.config import DEVICE_AUTH_TOKEN
+from backend.core.events import ScansDroppedEvent
+from backend.core.time_utils import get_current_epoch
 from backend.services.attendance_service import AttendanceService
 from backend.services.session_service import SessionService
 from backend.services.student_service import StudentService
@@ -277,7 +279,9 @@ class ActionDispatcher:
             }
 
         session_id = payload.get("session_id")
-        scan_time = payload.get("scan_time")
+        # Live scans arriving at the server are instantaneous events:
+        # overwrite timestamp to the authoritative current system epoch.
+        scan_time = get_current_epoch()
         source = payload.get("source", "ESP32" if rfid else "PHONE")
 
         res = self.attendance_service.record_scan(
@@ -291,10 +295,13 @@ class ActionDispatcher:
         raw_status = ack.get("status")
         if raw_status in ("OK", "RECORDED", "SUCCESS"):
             ack["status"] = "SUCCESS"
+            ack["action"] = "SCAN_ACK"
         else:
             ack["status"] = "ERROR"
-            ack["reason"] = raw_status
-        ack["action"] = "SCAN_ACK"
+            if not ack.get("reason"):
+                ack["reason"] = raw_status
+            if not ack.get("action"):
+                ack["action"] = "SCAN_ACK"
         return ack
 
     def _handle_buffer_flush(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -333,6 +340,8 @@ class ActionDispatcher:
         accepted_count = 0
         duplicate_count = 0
         rejected_count = 0
+        has_invalid_timestamp = False
+        dropped_details = []
 
         for item in scans:
             student_serial = None
@@ -351,6 +360,12 @@ class ActionDispatcher:
 
             if not student_serial and not rfid:
                 rejected_count += 1
+                dropped_details.append({
+                    "identifier": "Unknown",
+                    "scan_time": scan_time,
+                    "reason": "Missing student serial and RFID",
+                    "session_id": target_session_id,
+                })
                 continue
 
             res = self.attendance_service.record_scan(
@@ -368,16 +383,42 @@ class ActionDispatcher:
                 duplicate_count += 1
             else:
                 rejected_count += 1
+                reason = res.get("reason") or res.get("message") or "Unknown error"
+                if reason == "Invalid timestamp" or res.get("reason") == "Invalid timestamp":
+                    has_invalid_timestamp = True
+                dropped_details.append({
+                    "identifier": student_serial or rfid or "Unknown",
+                    "scan_time": scan_time,
+                    "reason": reason,
+                    "session_id": target_session_id,
+                })
 
-        return {
+        if dropped_details and getattr(self.attendance_service, "event_bus", None):
+            device_label = payload.get("port") or payload.get("address") or "ESP32"
+            self.attendance_service.event_bus.publish(
+                ScansDroppedEvent(
+                    source="ESP32",
+                    dropped_items=dropped_details,
+                    timestamp=get_current_epoch(),
+                    session_id=target_session_id,
+                    device_label=str(device_label),
+                )
+            )
+
+        ack = {
             "action": "BUFFER_FLUSH_ACK",
-            "status": "SUCCESS",
+            "status": "ERROR" if has_invalid_timestamp else "SUCCESS",
             "session_id": target_session_id,
             "processed_count": len(scans),
             "accepted_count": accepted_count,
             "duplicate_count": duplicate_count,
             "rejected_count": rejected_count,
         }
+        if has_invalid_timestamp:
+            ack["reason"] = "INVALID_TIMESTAMP"
+            ack["message"] = "At least one scan was sent with a timestamp earlier than the session start timestamp."
+
+        return ack
 
     def _handle_register_student(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         rfid = payload.get("rfid")

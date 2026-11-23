@@ -202,3 +202,13 @@ class EspDiscoveryUpdatedEvent:
     """Emitted when nearby ESP32 readers change state (Free, Busy, Discovered, Stale)."""
     discovered_esps: List[Dict[str, Any]]
     timestamp: int
+
+
+@dataclass
+class ScansDroppedEvent:
+    """Emitted when offline buffered scans or sync attendances/items are dropped."""
+    source: str  # "ESP32" or "PHONE"
+    dropped_items: List[Dict[str, Any]]
+    timestamp: int
+    session_id: Optional[str] = None
+    device_label: Optional[str] = None

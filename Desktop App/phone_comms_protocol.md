@@ -45,6 +45,24 @@ sequenceDiagram
 ### 1.1 Physical & Virtual Transport Mechanics
 - **Transport Mediums**:
   1. **Bluetooth Low Energy (BLE - Primary Production Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (Phone GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full architectural details and Kotlin implementation.
+     - **Phone Identification & Auto-Connection Marker**: To distinguish mobile phones from ESP32 readers during BLE scanning, the Phone includes Manufacturer Specific Data in its BLE advertisement:
+       - **Company Identifier (Manufacturer ID)**: `0x6969` (decimal `26985`).
+       - **Marker Payload**: `"source:PHONE"` (`b"source:PHONE"` in UTF-8).
+       - **Android BLE Advertiser Implementation**:
+         ```kotlin
+         val settings = AdvertiseSettings.Builder()
+             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+             .setConnectable(true)
+             .build()
+
+         val data = AdvertiseData.Builder()
+             .setIncludeDeviceName(true)
+             .addServiceUuid(ParcelUuid(UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")))
+             .addManufacturerData(0x6969, "source:PHONE".toByteArray(Charsets.UTF_8))
+             .build()
+         ```
+       - **Laptop Classification & Seamless Connect**: When the Laptop's BLE transport receives an advertisement containing Company ID `0x6969` and payload `b"source:PHONE"`, it identifies the peripheral as a Mobile Phone. The Laptop **automatically establishes a GATT connection** and transmits `LAPTOP_ANNOUNCE`. Peripherals lacking this marker are classified as ESP32 devices and require manual operator connection.
   2. **TCP Socket Bridge (Development & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by `emulators/phone_emulator.py` without requiring virtual COM port drivers or Bluetooth dongles.
   3. **Serial Connection**: Standard COM port (`COMx` on Windows, `/dev/ttyUSBx` or `/dev/rfcommx` on Linux) at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1).
 - **Line Framing**: Every message is serialized as a single UTF-8 encoded **JSON object terminated by a single newline character (`\n`)**.
@@ -227,7 +245,7 @@ Sends all buffered offline closed sessions, attendances, and student records (un
 | `sessions_accepted` | `integer` | Count of offline sessions successfully ingested into master database. |
 | `attendances_accepted` | `integer` | Count of offline scans successfully stored in master database. |
 | `rejected_registrations` | `array[string]` | Flat list of RFID strings rejected because the RFID already belonged to another student: `["CARD-CONFLICT-01"]`. |
-| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to late scan rejection (`scan_time > scheduled_end`) or non-existent session ID: `["att-uuid-late-001"]`. |
+| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to invalid timestamp (`scan_time < started_at`), late scan rejection (`scan_time > scheduled_end`), or non-existent session ID: `["att-uuid-late-001"]`. |
 | `server_updates` | `object` | Contains reference entities modified on server: `classes`, `students`, `rfids` (Phone does not maintain a `Subjects` or `Rooms` table; subject changes propagate to `classes`). Computed as a pre-modification snapshot prior to applying inbound push data to prevent echoing. The `pending_delete` field is omitted from all objects, and soft-deleted entities are strictly excluded. When `full_resync_required` is `true`, this contains the complete active master database. |
 | `tombstones_to_delete` | `object` | IDs flagged as `pending_delete`: `{"classes": [...], "students": [...], "rfids": [...]}`. Sent as empty arrays when `full_resync_required` is `true`. |
 | `attendance_metrics` | `object` | Student attendance counts per subject and class type: `{"<serial>": {"<subject>": {"course": X, "lab": Y, "seminar": Z}}}`. |
@@ -848,6 +866,10 @@ sequenceDiagram
     participant P as Mobile Phone App
     participant L as Laptop App
 
+    Note over P,L: Step 0: BLE Discovery & Auto-Connection (Wireless Mode)
+    Note over P: Phone advertises NUS Service UUID<br/>+ Manufacturer Data (0x6969, "source:PHONE")
+    Note over L: Laptop scans, detects 0x6969 marker,<br/>auto-connects link layer & sends LAPTOP_ANNOUNCE
+
     Note over P,L: Step 1: Decoupled Authentication Handshake
     P->>L: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE", "device_id": "Pixel-8"}
     L-->>P: {"action": "CONN_ACK", "status": "AUTHENTICATED", "token": "...", "device_type": "PHONE"}
@@ -1006,16 +1028,16 @@ sequenceDiagram
 
 ---
 
-### 5.2 Offline Scans $\to$ Reconnection Reconcile $\to$ Late Scan Dropper
+### 5.2 Offline Scans $\to$ Reconnection Reconcile $\to$ Timestamp Window Validation
 
 When the Phone is disconnected from the Laptop:
 1. Scans are validated against the local `Phone_RFIDs` mirror.
 2. Verified scans are queued in `Phone_OfflineScans`.
 3. Unregistered cards and duplicate taps are rejected immediately on the Phone.
 4. Upon reconnecting, the Phone transmits queued scans in `SYNC_PUSH`.
-5. **Laptop Late Scan Filter**:
-   - If a scan occurred at $T_{\text{scan}} \le T_{\text{scheduled\_end}}$, the Laptop records the scan and returns `attendances_accepted += 1`.
-   - If $T_{\text{scan}} > T_{\text{scheduled\_end}}$, the scan is **dropped**, and its attendance ID is reported in `dropped_attendances`:
+5. **Laptop Session Window Filter**:
+   - If a scan occurred within the session window ($T_{\text{started\_at}} \le T_{\text{scan}} \le T_{\text{scheduled\_end}}$), the Laptop records the scan and returns `attendances_accepted += 1`.
+   - If $T_{\text{scan}} < T_{\text{started\_at}}$ (invalid timestamp) or $T_{\text{scan}} > T_{\text{scheduled\_end}}$ (late scan), the scan is **dropped**, and its attendance ID is reported in `dropped_attendances`:
      ```json
      [
        "att-uuid-late-99"

@@ -80,6 +80,7 @@ The ESP32 is a resource-constrained embedded microcontroller (typically 520 KB S
 ### 1.2 Physical & Virtual Transport Mechanics
 - **Transport Mediums**:
   1. **Bluetooth Low Energy (BLE - Primary Wireless Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (ESP32 GATT Server) roles.
+     - **Discovery & Connection Policy**: The ESP32 advertises the NUS service UUID without the Phone manufacturer identification marker (`0x6969` / `"source:PHONE"`). The Laptop **never automatically connects** to ESP32 devices upon detecting their BLE advertisements. Instead, discovered ESPs are listed under "Discovered Nearby ESPs" (gray badge) in the sidebar. The Laptop connects **strictly upon explicit operator click**. When disconnected manually via the UI (`✕`), the ESP connection drops cleanly and returns to the discovered list without auto-reconnecting.
   2. **Serial Connection (USB Hardware Transport)**: Silicon Labs CP2102 or CH340 USB-to-UART bridge running at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1). Enabled via `--serial` CLI flag or `ENABLE_SERIAL=true` in `.env`.
   3. **TCP Socket Bridge (Testing & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by [`emulators/esp32_emulator.py`](file:///c:/Users/deepo/Desktop/Poli%20Stuff/An4/Sem1/ER/Attendance-Service/Desktop%20App/ignore/emulators/esp32_emulator.py).
 - **Line Framing**: Every message is serialized as a single UTF-8 encoded **JSON object terminated by a single newline character (`\n`)**.
@@ -128,6 +129,8 @@ When a request fails dispatcher validation or business rule checks, the Laptop r
 | `DUPLICATE` | Student has already checked into this session | Yellow LED + Double Beep |
 | `UNREGISTERED` | Card UID not mapped to any student serial | Red LED + Error Beep |
 | `NO_ACTIVE_SESSION` | Scan submitted while scanner or server is Idle | Red LED + Error Beep |
+| `Invalid timestamp` | Scan timestamp is earlier than session `started_at` (live `SCAN`) | Red LED + Error Tone |
+| `INVALID_TIMESTAMP` | At least one scan in `BUFFER_FLUSH` has a timestamp earlier than session `started_at` | Red LED + Error Tone |
 | `LATE_REJECTED` | Scan occurred after session `scheduled_end` | Red LED + Long Error Tone |
 | `ERROR` | Malformed JSON or unhandled internal backend exception | Red LED + Error Tone |
 
@@ -235,7 +238,7 @@ Submits an RFID scan event directly to the Laptop backend for database recording
 | `rfid` | `string` | **Yes** | — | Scanned RFID card UID (e.g. `"CARD-001"`). |
 | `session_id` | `string` \| `null` | No | Current server selection | Target session UUID (or `last_session_id`). |
 | `student_serial` | `string` \| `null` | No | Server resolves via card | Student serial if resolved locally from in-RAM roster. |
-| `scan_time` | `integer` | No | Server current epoch | Unix epoch timestamp when card tapped. |
+| `scan_time` | `integer` | No | Server current epoch | Unix epoch timestamp when card tapped. Note: For live `SCAN` requests arriving at the Laptop, the server authoritatively overwrites `scan_time` to the current system epoch (`time.time()`), preventing uncalibrated microcontroller clocks from corrupting records. |
 | `source` | `string` | No | `"ESP32"` | Origin identifier. Must be `"ESP32"`. |
 
 #### Accepted Responses (`action: "SCAN_ACK"`)
@@ -246,6 +249,7 @@ The response status is strictly `"SUCCESS"` or `"ERROR"`:
 | `SUCCESS` | — | `student_name`, `student_serial`, `scan_time`, `session_id`, `attendance_id` | Check-in recorded in master SQLite DB. | Green LED + Success Beep |
 | `ERROR` | `DUPLICATE` | `student_name`, `student_serial`, `message` | Student has already checked into this session. | Yellow LED + Double Beep |
 | `ERROR` | `UNREGISTERED` | `rfid`, `message` | Card UID is not assigned to any registered student. | Red LED + Error Beep |
+| `ERROR` | `Invalid timestamp` | `session_id`, `scan_time`, `message` | Scan timestamp is earlier than session `started_at`. | Red LED + Error Tone |
 | `ERROR` | `LATE_REJECTED` | `session_id`, `scan_time`, `message` | Scan occurred after session `scheduled_end`. | Red LED + Error Tone |
 | `ERROR` | `NO_ACTIVE_SESSION`| `message` | No active session selected on server or scanner. | Red LED + Error Beep |
 | `ERROR` | `ERROR` | `message` | Internal backend error. | Red LED |
@@ -323,12 +327,13 @@ When disconnected from the Laptop PC, the ESP32 operates autonomously:
 | `source` | `string` | No | `"ESP32"` | Origin identifier. Must be `"ESP32"`. |
 
 #### Accepted Responses (`action: "BUFFER_FLUSH_ACK"`)
-| Status | Additional Fields | Description | Microcontroller Feedback |
-| :--- | :--- | :--- | :--- |
-| `SUCCESS` | `processed_count`, `accepted_count`, `duplicate_count`, `rejected_count`, `session_id` | All buffered scans evaluated and recorded in master SQLite DB. | Green LED + Success Beep |
-| `ERROR` | `reason`, `message` | Missing or invalid session ID, or malformed payload. | Red LED + Error Beep |
+| Status | Reason | Additional Fields | Description | Microcontroller Feedback |
+| :--- | :--- | :--- | :--- | :--- |
+| `SUCCESS` | — | `processed_count`, `accepted_count`, `duplicate_count`, `rejected_count`, `session_id` | All buffered scans evaluated and recorded in master SQLite DB. | Green LED + Success Beep |
+| `ERROR` | `INVALID_TIMESTAMP` | `processed_count`, `accepted_count`, `duplicate_count`, `rejected_count`, `session_id`, `message` | At least one scan had a timestamp earlier than session `started_at`. Valid scans in the batch are still recorded in SQLite DB. | Red LED + Error Tone |
+| `ERROR` | `NO_ACTIVE_SESSION` / `MALFORMED_PAYLOAD` | `message` | Missing or invalid session ID, or malformed payload. | Red LED + Error Beep |
 
-#### Wire Example
+#### Wire Example (All Scans Valid)
 **Request (ESP32 $\to$ Laptop):**
 ```json
 {
@@ -352,6 +357,35 @@ When disconnected from the Laptop PC, the ESP32 operates autonomously:
   "accepted_count": 2,
   "duplicate_count": 0,
   "rejected_count": 0
+}
+```
+
+#### Wire Example (Timestamp Error Encountered in Batch)
+**Request (ESP32 $\to$ Laptop):**
+```json
+{
+  "action": "BUFFER_FLUSH",
+  "session_id": "550e8400-e29b-41d4-a716-446655440000",
+  "source": "ESP32",
+  "scans": [
+    ["202404", 1700001600],
+    ["202405", 946677961]
+  ]
+}
+```
+
+**Response (Laptop $\to$ ESP32):**
+```json
+{
+  "action": "BUFFER_FLUSH_ACK",
+  "status": "ERROR",
+  "reason": "INVALID_TIMESTAMP",
+  "message": "At least one scan was sent with a timestamp earlier than the session start timestamp.",
+  "session_id": "550e8400-e29b-41d4-a716-446655440000",
+  "processed_count": 2,
+  "accepted_count": 1,
+  "duplicate_count": 0,
+  "rejected_count": 1
 }
 ```
 
@@ -398,10 +432,14 @@ These asynchronous push commands are transmitted by the Laptop over the serial/B
 ### 4.1 `START_SESSION` (Remote Session Activation & Provisioning)
 
 #### Trigger
-Emitted when an active session is started or provisioned on the Laptop.
+Emitted when an active session is explicitly provisioned to one or more connected ESP32 readers on the Laptop.
+- **No Automatic Session Broadcast**: Creating or starting a session on the Laptop does **not** automatically push `START_SESSION` to idle ESP readers. Sessions are dispatched strictly when explicitly bound/provisioned by the operator.
 - **Decoupled Multi-ESP Targeting**: Each connected ESP32 reader can independently run a different session or remain Idle.
 - When $\ge 2$ ESP32 devices are connected, the desktop displays **`TargetDevicesDialog`**, allowing the operator to selectively pick which connected scanners receive and run that session.
 - When an ESP connects while active sessions exist, **`ConnectEspSessionDialog`** provisions the selected session directly on connection.
+- **Session Binding & Management from Sessions Tab**:
+  - The Sessions tab (`SessionsView`) displays bound ESP devices directly on active session cards (`🔗 Bound: <devices>`).
+  - Active session cards provide a **`Bind ESP`** (or **`Manage ESPs`**) button to open `TargetDevicesDialog` and dynamically assign/unassign connected ESP readers. Deselected ESP readers receive `END_SESSION` and revert to Idle.
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -443,9 +481,11 @@ Emitted when an active session is started or provisioned on the Laptop.
 
 #### Trigger
 Emitted by the Laptop to an assigned ESP32 reader under any of the following conditions:
-1. **`Unbind Session` Action**: The operator clicks the `Unbind Session` button on an ESP32 card in the Main tab. The Laptop sends `END_SESSION` specifically to that individual ESP32 reader to clear the session from its local RAM memory and revert it to Idle state, without terminating or unbinding the session on other ESP readers or the desktop.
-2. **Session Expiration**: The running session reaches its `scheduled_end` timestamp.
-3. **Session Stopped / Closed**: The operator actively closes or stops the session in the desktop application (e.g. from the Main tab or Active Sessions dialog).
+1. **`Unbind Session` Action from Main Tab**: The operator clicks the `Unbind Session` button on an ESP32 card in the Main tab. The Laptop sends `END_SESSION` specifically to that individual ESP32 reader to clear the session from its local RAM memory and revert it to Idle state, without terminating or unbinding the session on other ESP readers or the desktop.
+2. **`Unbind ESP` Action from Sessions Tab**: The operator clicks the `Unbind ESP` button on an active session card in the Sessions tab (`SessionsView`). The Laptop sends `END_SESSION` to all ESP readers currently running that session, reverting them to Idle.
+3. **Desubscription via `TargetDevicesDialog`**: When updating device assignments via `Manage ESPs`, any ESP reader that is unselected is sent `END_SESSION` to clear its active session and revert to Idle.
+4. **Session Expiration**: The running session reaches its `scheduled_end` timestamp.
+5. **Session Stopped / Closed**: The operator actively closes or stops the session in the desktop application (e.g. from the Main tab or Active Sessions dialog).
 
 #### Parameters / Payload
 | Field | Type | Description |

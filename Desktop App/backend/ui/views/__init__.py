@@ -4,6 +4,7 @@ from backend.ui.views.active_sessions_dialog import ActiveSessionsDialog
 from backend.ui.views.advanced_view import AdvancedView
 from backend.ui.views.attendance_view import AttendanceView
 from backend.ui.views.connect_esp_session_dialog import ConnectEspSessionDialog
+from backend.ui.views.dropped_scans_dialog import DroppedScansDialog
 from backend.ui.views.erase_database_dialog import EraseDatabaseDialog
 from backend.ui.views.main_view import MainView
 from backend.ui.views.sessions_view import SessionsView
@@ -16,6 +17,7 @@ __all__ = [
     "AdvancedView",
     "AttendanceView",
     "ConnectEspSessionDialog",
+    "DroppedScansDialog",
     "EraseDatabaseDialog",
     "MainView",
     "TimetableView",

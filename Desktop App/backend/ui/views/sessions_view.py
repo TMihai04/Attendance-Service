@@ -1048,13 +1048,15 @@ class SessionCard(QFrame):
         session: ClassSessionModel,
         class_obj: ClassModel,
         is_active: bool,
-        is_selected: bool,
-        is_inspected: bool,
-        attendee_count: int,
-        on_select_callback,
-        on_end_callback,
-        on_delete_callback,
-        on_checkin_callback=None,
+        is_selected: bool = False,
+        is_inspected: bool = False,
+        attendee_count: int = 0,
+        bound_esps: Optional[List[Dict[str, Any]]] = None,
+        on_select_callback = None,
+        on_unbind_callback = None,
+        on_end_callback = None,
+        on_delete_callback = None,
+        on_checkin_callback = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -1063,6 +1065,7 @@ class SessionCard(QFrame):
         self.is_active = is_active
         self.is_selected = is_selected
         self.is_inspected = is_inspected
+        self.bound_esps = bound_esps or []
         self.class_color = class_obj.color or "#2563eb"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1161,28 +1164,89 @@ class SessionCard(QFrame):
             self.checkin_btn.clicked.connect(lambda ch=False, s_id=sid: on_checkin_callback(s_id))
 
         if is_active:
-            # Select button: hidden if already selected
-            self.select_btn = QPushButton("Select")
-            self.select_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.select_btn.setStyleSheet("""
-                QPushButton {
+            if self.bound_esps:
+                bound_names = [e.get("port", "").replace("BLE:", "") or "ESP" for e in self.bound_esps]
+                ports_str = ", ".join(bound_names)
+                self.bound_badge = QLabel(f"🔗 Bound: {ports_str}")
+                self.bound_badge.setToolTip(f"Assigned ESP reader(s): {ports_str}")
+                self.bound_badge.setStyleSheet("""
                     background-color: #064e3b;
-                    border: 1px solid #059669;
-                    border-radius: 6px;
-                    padding: 5px 12px;
-                    color: #6ee7b7;
-                    font-size: 11px;
+                    color: #a7f3d0;
+                    font-size: 10px;
                     font-weight: 600;
-                }
-                QPushButton:hover {
-                    background-color: #047857;
-                    color: #ffffff;
-                }
-            """)
-            self.select_btn.clicked.connect(lambda ch=False, s_id=sid: on_select_callback(s_id))
-            if self.is_selected:
-                self.select_btn.hide()
-            main_layout.addWidget(self.select_btn)
+                    padding: 4px 8px;
+                    border-radius: 4px;
+                    border: 1px solid #059669;
+                """)
+                main_layout.addWidget(self.bound_badge)
+
+                # Unbind ESP Button
+                self.unbind_btn = QPushButton("Unbind ESP")
+                self.unbind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.unbind_btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #450a0a;
+                        border: 1px solid #dc2626;
+                        border-radius: 6px;
+                        padding: 5px 10px;
+                        color: #fca5a5;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                    QPushButton:hover {
+                        background-color: #7f1d1d;
+                        border-color: #ef4444;
+                        color: #ffffff;
+                    }
+                """)
+                if on_unbind_callback:
+                    self.unbind_btn.clicked.connect(lambda ch=False, s_id=sid: on_unbind_callback(s_id))
+                main_layout.addWidget(self.unbind_btn)
+
+                # Manage ESPs button to adjust target device bindings
+                self.bind_btn = QPushButton("Manage ESPs")
+                self.bind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.bind_btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #1e3a5f;
+                        border: 1px solid #2563eb;
+                        border-radius: 6px;
+                        padding: 5px 10px;
+                        color: #93c5fd;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                    QPushButton:hover {
+                        background-color: #1d4ed8;
+                        border-color: #3b82f6;
+                        color: #ffffff;
+                    }
+                """)
+                if on_select_callback:
+                    self.bind_btn.clicked.connect(lambda ch=False, s_id=sid: on_select_callback(s_id))
+                main_layout.addWidget(self.bind_btn)
+            else:
+                # Bind ESP Button: Opens dialog to assign connected ESP(s)
+                self.bind_btn = QPushButton("Bind ESP")
+                self.bind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.bind_btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #064e3b;
+                        border: 1px solid #059669;
+                        border-radius: 6px;
+                        padding: 5px 12px;
+                        color: #6ee7b7;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                    QPushButton:hover {
+                        background-color: #047857;
+                        color: #ffffff;
+                    }
+                """)
+                if on_select_callback:
+                    self.bind_btn.clicked.connect(lambda ch=False, s_id=sid: on_select_callback(s_id))
+                main_layout.addWidget(self.bind_btn)
 
             main_layout.addWidget(self.checkin_btn)
 
@@ -1257,16 +1321,7 @@ class SessionCard(QFrame):
             self.sub_lbl.setText(f"{line1}\n{line2}\n{line3}")
 
     def _apply_style(self) -> None:
-        if self.is_selected and self.is_active:
-            # Green outline on outer box, matching main tab
-            self.setStyleSheet("""
-                QFrame {
-                    background-color: #222222;
-                    border: 1.5px solid #10b981;
-                    border-radius: 8px;
-                }
-            """)
-        elif self.is_inspected:
+        if self.is_inspected:
             # Inspection highlight when drawer is open on this session
             self.setStyleSheet("""
                 QFrame {
@@ -1292,12 +1347,9 @@ class SessionCard(QFrame):
         """Dynamically updates the checked-in counter badge."""
         self.count_badge.setText(f"{count} Checked-in")
 
-    def update_highlights(self, is_selected: bool, is_inspected: bool) -> None:
-        if self.is_selected != is_selected or self.is_inspected != is_inspected:
-            self.is_selected = is_selected
+    def update_highlights(self, is_selected: bool = False, is_inspected: bool = False) -> None:
+        if self.is_inspected != is_inspected:
             self.is_inspected = is_inspected
-            if hasattr(self, "select_btn"):
-                self.select_btn.setVisible(not is_selected)
             self._apply_style()
 
     def mousePressEvent(self, event) -> None:
@@ -1321,18 +1373,21 @@ class SessionsView(QWidget):
 
     session_changed = Signal()
     session_selected_requested = Signal(str)
+    unbind_session_requested = Signal(str)
 
     def __init__(
         self,
         session_service: SessionService,
         attendance_service: AttendanceService,
         student_service: StudentService,
+        app: Optional[Any] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self.session_service = session_service
         self.attendance_service = attendance_service
         self.student_service = student_service
+        self.app = app
 
         self._inspected_session_id: Optional[str] = None
         self.rendered_cards: List[SessionCard] = []
@@ -1592,9 +1647,8 @@ class SessionsView(QWidget):
                 inactive_list.append(s)
 
         # Ordering:
-        # Active: Currently selected session first (index 0), then scheduled_end ASC
-        selected_id = self.session_service.selected_session_id
-        active_list.sort(key=lambda x: (0 if x.session_id == selected_id else 1, x.scheduled_end))
+        # Active: scheduled_end ASC
+        active_list.sort(key=lambda x: x.scheduled_end)
 
         # Inactive: started_at DESC (newest past sessions first)
         inactive_list.sort(key=lambda x: x.started_at, reverse=True)
@@ -1650,17 +1704,25 @@ class SessionsView(QWidget):
             return None
 
         attendances = self.attendance_service.attendance_repo.get_by_session(session.session_id)
-        is_selected = (session.session_id == self.session_service.selected_session_id and is_active)
         is_inspected = (session.session_id == self._inspected_session_id)
+
+        # Find connected ESPs currently assigned to this session
+        bound_esps = []
+        if self.app and hasattr(self.app, "get_connected_esps"):
+            for esp in self.app.get_connected_esps():
+                if esp.get("assigned_session_id") == session.session_id:
+                    bound_esps.append(esp)
 
         card = SessionCard(
             session=session,
             class_obj=class_obj,
             is_active=is_active,
-            is_selected=is_selected,
+            is_selected=False,
             is_inspected=is_inspected,
             attendee_count=len(attendances),
+            bound_esps=bound_esps,
             on_select_callback=self._on_select_session,
+            on_unbind_callback=self._on_unbind_session,
             on_end_callback=self._on_end_session,
             on_delete_callback=self._on_delete_session,
             on_checkin_callback=self._on_checkin_students,
@@ -1698,12 +1760,17 @@ class SessionsView(QWidget):
         self._update_all_card_styles()
 
     def _update_all_card_styles(self) -> None:
-        """Updates highlight states and Select button visibility on all rendered cards."""
-        selected_id = self.session_service.selected_session_id
+        """Updates highlight states on all rendered cards."""
         for card in self.rendered_cards:
-            is_sel = (card.session.session_id == selected_id and card.is_active)
             is_insp = (card.session.session_id == self._inspected_session_id)
-            card.update_highlights(is_sel, is_insp)
+            card.update_highlights(is_selected=False, is_inspected=is_insp)
+
+    def _on_unbind_session(self, session_id: str) -> None:
+        self.unbind_session_requested.emit(session_id)
+        if self.parent() is None and self.app and hasattr(self.app, "unbind_session_from_all_devices"):
+            self.app.unbind_session_from_all_devices(session_id)
+            self.refresh()
+            self.session_changed.emit()
 
     def _on_select_session(self, session_id: str) -> None:
         self.session_selected_requested.emit(session_id)

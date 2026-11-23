@@ -32,6 +32,8 @@ from backend.core.config import (
     DEFAULT_BLE_DEV_SERVICE_UUID,
     DEFAULT_ROOM,
     LAPTOP_NAME,
+    PHONE_BLE_MANUFACTURER_ID,
+    PHONE_BLE_MARKER_BYTES,
 )
 from backend.core.events import DeviceConnectionEvent, EspDiscoveryUpdatedEvent, EventBus
 from backend.core.time_utils import get_current_epoch
@@ -263,15 +265,31 @@ class BLEManager:
             if not is_target:
                 continue
 
-            # Classify device as ESP32 or Phone based on name and manufacturer payload
-            is_esp = bool(
-                "ESP" in name.upper()
-                or "READER" in name.upper()
-                or addr in self.discovered_esps
-                or (adv and adv.manufacturer_data and any(k in (0xFFFF, 65535) for k in adv.manufacturer_data))
-            )
+            # Classify device: Check if advertisement contains designated Phone marker signature
+            is_phone = False
+            if adv and adv.manufacturer_data:
+                mfg_payload = adv.manufacturer_data.get(PHONE_BLE_MANUFACTURER_ID)
+                if mfg_payload and (PHONE_BLE_MARKER_BYTES in mfg_payload or b"source:PHONE" in mfg_payload or b"PHONE" in mfg_payload):
+                    is_phone = True
+                else:
+                    for mfg_id, raw_bytes in adv.manufacturer_data.items():
+                        if PHONE_BLE_MARKER_BYTES in raw_bytes or b"source:PHONE" in raw_bytes:
+                            is_phone = True
+                            break
 
-            if is_esp:
+            if is_phone:
+                # Phones: auto-connect link layer so teacher can receive LAPTOP_ANNOUNCE
+                # Cooldown strictly prevents immediate auto-reconnect loops when manually disconnected
+                if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 5.0:
+                    continue
+
+                with self._registry_lock:
+                    self._connecting.add(addr)
+                logger.info(f"[BLEManager] Discovered matching Phone with marker: '{name or addr}' ({addr})")
+                asyncio.create_task(self._connect_and_manage_device(d))
+            else:
+                # ESP32: Default classification for all peripherals advertising NUS without Phone marker.
+                # NEVER auto-connect. Listed under Discovered Nearby ESPs; requires explicit operator click.
                 # Parse Busy vs Free state from manufacturer data (0x01 = BUSY, 0x00 = FREE)
                 is_busy = False
                 if adv and adv.manufacturer_data:
@@ -313,16 +331,6 @@ class BLEManager:
                         self._connecting.add(addr)
                     logger.info(f"[BLEManager] Connecting to requested ESP32: '{name or addr}' ({addr})")
                     asyncio.create_task(self._connect_and_manage_device(d))
-            else:
-                # Phones: auto-connect link layer so teacher can receive LAPTOP_ANNOUNCE
-                # Cooldown strictly prevents immediate auto-reconnect loops when manually disconnected
-                if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 5.0:
-                    continue
-
-                with self._registry_lock:
-                    self._connecting.add(addr)
-                logger.info(f"[BLEManager] Discovered matching Phone: '{name or addr}' ({addr})")
-                asyncio.create_task(self._connect_and_manage_device(d))
 
         # Prune stale discovered ESPs not seen for > 10.0 seconds
         # (Preserve devices actively connecting or connected awaiting authentication)
