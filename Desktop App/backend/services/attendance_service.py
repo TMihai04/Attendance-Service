@@ -52,18 +52,13 @@ class AttendanceService:
         6. Publishes ScanReceivedEvent.
         """
         rfid_clean = (rfid or "").strip()
-        if not rfid_clean and student_serial:
-            rfid_cards = self.student_repo.get_by_serial(student_serial)
-            if rfid_cards:
-                rfid_clean = getattr(rfid_cards[0], "rfid", None) or getattr(rfid_cards[0], "RFID", f"SERIAL-{student_serial}")
-            else:
-                rfid_clean = f"SERIAL-{student_serial}"
+        serial_clean = (student_serial or "").strip()
         scan_ts = scan_time or get_current_epoch()
 
         # 1. Resolve Target Session
         target_session_id = session_id or self.session_service.selected_session_id
         if not target_session_id:
-            logger.debug("[AttendanceService] Scan rejected: NO_ACTIVE_SESSION (rfid='%s')", rfid_clean)
+            logger.debug("[AttendanceService] Scan rejected: NO_ACTIVE_SESSION (rfid='%s', serial='%s')", rfid_clean, serial_clean)
             return {
                 "status": "NO_ACTIVE_SESSION",
                 "message": "No session is currently selected. Please start or select a session first.",
@@ -77,8 +72,9 @@ class AttendanceService:
         # 2. Expiry Validation
         if scan_ts > session.scheduled_end:
             logger.debug(
-                "[AttendanceService] Scan LATE_REJECTED: card='%s', session='%s' ended at %s (scan_time=%s)",
+                "[AttendanceService] Scan LATE_REJECTED: card='%s', serial='%s', session='%s' ended at %s (scan_time=%s)",
                 rfid_clean,
+                serial_clean,
                 target_session_id,
                 session.scheduled_end,
                 scan_ts,
@@ -86,7 +82,7 @@ class AttendanceService:
             self.event_bus.publish(
                 ScanReceivedEvent(
                     session_id=target_session_id,
-                    student_serial=student_serial or "",
+                    student_serial=serial_clean,
                     rfid=rfid_clean,
                     student_name="Unknown",
                     faculty="",
@@ -103,20 +99,28 @@ class AttendanceService:
                 "scan_time": scan_ts,
             }
 
-        # 3. Card Validation
-        student = self.student_repo.get_by_rfid(rfid_clean)
-        if not student and student_serial:
-            student = self.student_repo.get_student_by_serial(student_serial)
+        # 3. Student Validation (check by serial first, or fallback to RFID card)
+        student = None
+        if serial_clean:
+            student = self.student_repo.get_student_by_serial(serial_clean)
+        if not student and rfid_clean:
+            student = self.student_repo.get_by_rfid(rfid_clean)
 
         if not student:
-            logger.debug("[AttendanceService] Scan UNREGISTERED: card='%s' has no student mapping", rfid_clean)
+            ident = serial_clean or rfid_clean
+            logger.debug("[AttendanceService] Scan UNREGISTERED: ident='%s' has no student mapping", ident)
             return {
                 "status": "UNREGISTERED",
-                "message": f"Card '{rfid_clean}' is not registered to any student.",
+                "message": f"Card or student '{ident}' is not registered to any student.",
                 "rfid": rfid_clean,
+                "student_serial": serial_clean,
             }
 
-        resolved_serial = student_serial or student.student_serial_number
+        resolved_serial = student.student_serial_number
+        if not rfid_clean:
+            rfid_cards = self.student_repo.get_by_serial(resolved_serial)
+            if rfid_cards:
+                rfid_clean = getattr(rfid_cards[0], "rfid", None) or getattr(rfid_cards[0], "RFID", "")
 
         # 4. Insert Attendance Record
         attendance_model = AttendanceModel(
@@ -198,8 +202,7 @@ class AttendanceService:
         """
         Manually checks in one or more students into a session.
         Works for both active and completed/past sessions.
-        For active sessions, scan_time = current_epoch.
-        For past sessions, scan_time = min(current_epoch, session.scheduled_end).
+        The scan_time is always set to the current time (now).
         Returns:
             Tuple of (count_added, list_of_added_serials).
         """
@@ -208,7 +211,7 @@ class AttendanceService:
             return 0, []
 
         now = get_current_epoch()
-        scan_ts = now if session.scheduled_end > now else min(now, session.scheduled_end)
+        scan_ts = now
         added_serials: List[str] = []
 
         for serial in student_serials:

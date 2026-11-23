@@ -67,6 +67,7 @@ class BleDeviceContext:
     port_label: str
     device_type: Optional[str] = None
     device_id: Optional[str] = None
+    device_name: Optional[str] = None
     is_authenticated: bool = False
     assigned_session_id: Optional[str] = None
     assigned_session_title: Optional[str] = None
@@ -74,6 +75,9 @@ class BleDeviceContext:
     buffer: str = ""
     rx_char: Optional[str] = None
     tx_char: Optional[str] = None
+    auto_sync_enabled: bool = False
+    write_response: bool = True
+    consecutive_write_failures: int = 0
 
 
 class BLEManager:
@@ -91,6 +95,7 @@ class BLEManager:
         char_rx_uuid: Optional[str] = None,
         char_tx_uuid: Optional[str] = None,
         scan_interval: float = 3.0,
+        write_response: bool = True,
     ):
         self.dispatcher = dispatcher
         self.event_bus = event_bus
@@ -98,6 +103,7 @@ class BLEManager:
         self.char_rx_uuid = normalize_ble_uuid(char_rx_uuid or COMMS_CHAR_RX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.char_tx_uuid = normalize_ble_uuid(char_tx_uuid or COMMS_CHAR_TX_UUID, DEFAULT_BLE_DEV_CHAR_UUID)
         self.scan_interval = scan_interval
+        self.write_response = write_response
 
         # Silence third-party bleak scanner from flooding debug logs with raw radio packets
         logging.getLogger("bleak").setLevel(logging.INFO)
@@ -112,6 +118,7 @@ class BLEManager:
         self.current_room: str = DEFAULT_ROOM
         self._registry_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self._loop_ready = threading.Event()
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -122,6 +129,7 @@ class BLEManager:
         if self._is_running:
             return
         self.stop_event.clear()
+        self._loop_ready.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_event_loop,
@@ -129,6 +137,7 @@ class BLEManager:
             daemon=True,
         )
         self._thread.start()
+        self._loop_ready.wait(timeout=2.0)
         logger.info(f"BLEManager started with Service UUID: {self.service_uuid}")
 
     def stop(self) -> None:
@@ -142,12 +151,12 @@ class BLEManager:
         if self._loop and self._loop.is_running():
             try:
                 future = asyncio.run_coroutine_threadsafe(self._disconnect_all(), self._loop)
-                future.result(timeout=1.0)
+                future.result(timeout=2.0)
             except Exception:
                 pass
 
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+            self._thread.join(timeout=2.5)
 
         with self._registry_lock:
             for task in list(self._active_connect_tasks.values()):
@@ -161,6 +170,7 @@ class BLEManager:
         """Background thread target maintaining the asyncio event loop."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        self._loop_ready.set()
         try:
             self._loop.run_until_complete(self._main_async_supervisor())
         except (Exception, asyncio.CancelledError) as e:
@@ -255,8 +265,9 @@ class BLEManager:
 
             # Classify device as ESP32 or Phone based on name and manufacturer payload
             is_esp = bool(
-                name.upper().startswith("ESP")
-                or name.upper().startswith("READER")
+                "ESP" in name.upper()
+                or "READER" in name.upper()
+                or addr in self.discovered_esps
                 or (adv and adv.manufacturer_data and any(k in (0xFFFF, 65535) for k in adv.manufacturer_data))
             )
 
@@ -271,7 +282,8 @@ class BLEManager:
                 if "[BUSY]" in name.upper() or "BUSY" in name.upper():
                     is_busy = True
 
-                friendly_name = name if (name and name != addr) else (f"ESP32 ({addr[-5:]})" if len(addr) >= 5 else "ESP32 Scanner")
+                prev_name = self.discovered_esps.get(addr, {}).get("name")
+                friendly_name = name if (name and name != addr) else (prev_name or (f"ESP32 ({addr[-5:]})" if len(addr) >= 5 else "ESP32 Scanner"))
                 with self._registry_lock:
                     self.discovered_esps[addr] = {
                         "address": addr,
@@ -355,11 +367,67 @@ class BLEManager:
             )
         )
 
+    async def _deduplicate_device_by_name(self, name: str, new_addr: str) -> None:
+        """
+        Disconnects and prunes stale unauthenticated connections or in-flight tasks
+        sharing the same device name to prevent BLE peripheral slot exhaustion on RPA rotation.
+        """
+        if not name or name.strip().lower() == new_addr.strip().lower():
+            return
+
+        target_name = name.strip().lower()
+        stale_addrs = []
+
+        with self._registry_lock:
+            for addr, ctx in list(self.devices.items()):
+                if addr.strip().lower() == new_addr.strip().lower():
+                    continue
+                dev_name = getattr(ctx, "port_label", "").replace("BLE:", "").strip().lower()
+                if dev_name == target_name and not ctx.is_authenticated:
+                    stale_addrs.append(addr)
+
+            for c_addr in list(self._connecting):
+                if c_addr.strip().lower() == new_addr.strip().lower():
+                    continue
+                disc_info = self.discovered_esps.get(c_addr, {})
+                c_name = str(disc_info.get("name", "")).strip().lower()
+                if c_name == target_name and c_addr not in stale_addrs:
+                    stale_addrs.append(c_addr)
+
+        for stale_addr in stale_addrs:
+            logger.info(
+                f"[BLEManager] Deduplicating device '{name}': terminating stale unauthenticated connection "
+                f"on {stale_addr} to make room for new address {new_addr}"
+            )
+            with self._registry_lock:
+                task = self._active_connect_tasks.pop(stale_addr, None)
+                self._connecting.discard(stale_addr)
+                ctx = self.devices.get(stale_addr)
+
+            if task and not task.done():
+                task.cancel()
+
+            if ctx and ctx.client:
+                try:
+                    if getattr(ctx.client, "is_connected", False):
+                        await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                except Exception as disc_err:
+                    logger.debug(f"[BLEManager] Disconnect error during deduplication of {stale_addr}: {disc_err}")
+
+            self._cleanup_device(stale_addr)
+
     async def _connect_and_manage_device(self, ble_device: Any) -> None:
         """Connects to a single BLE device, subscribes to notifications, and manages communication."""
         addr = getattr(ble_device, "address", str(ble_device))
         name = getattr(ble_device, "name", None) or addr
         port_label = f"BLE:{name}"
+        with self._registry_lock:
+            existing_labels = {ctx.port_label for ctx in self.devices.values() if ctx.address != addr}
+            if port_label in existing_labels:
+                port_label = f"BLE:{name} ({addr[-5:]})" if len(addr) >= 5 else f"BLE:{name} ({addr})"
+
+        # Deduplicate existing unauthenticated connections for the same device name
+        await self._deduplicate_device_by_name(name, addr)
 
         with self._registry_lock:
             if addr not in self._connecting and addr not in self.pending_esp_connections:
@@ -385,13 +453,18 @@ class BLEManager:
         if winrt_kwargs:
             client_kwargs["winrt"] = winrt_kwargs
 
-        client = BleakClient(ble_device, **client_kwargs)
+        client = BleakClient(
+            ble_device,
+            disconnected_callback=lambda c, a=addr: self._on_device_disconnected_callback(a),
+            **client_kwargs,
+        )
         ctx = BleDeviceContext(
             client=client,
             address=addr,
             port_label=port_label,
             rx_char=self.char_rx_uuid,
             tx_char=self.char_tx_uuid,
+            write_response=self.write_response,
         )
 
         with self._registry_lock:
@@ -417,7 +490,11 @@ class BLEManager:
                                 f_kwargs["winrt"] = {"address_type": "random"}
                             elif f_val == 0 and sys.platform.startswith("win"):
                                 f_kwargs["winrt"] = {"address_type": "public"}
-                    client = BleakClient(fresh_dev, **f_kwargs)
+                    client = BleakClient(
+                        fresh_dev,
+                        disconnected_callback=lambda c, a=addr: self._on_device_disconnected_callback(a),
+                        **f_kwargs,
+                    )
                     ctx.client = client
                     await client.connect()
                 else:
@@ -435,6 +512,13 @@ class BLEManager:
                 self._connecting.discard(addr)
 
             logger.info(f"[BLEManager] Connected to {port_label}. Subscribing to notifications...")
+
+            # Dump discovered services for clear diagnostic visibility
+            services_summary = []
+            for s in client.services:
+                c_info = [f"{c.uuid} [{','.join(c.properties)}]" for c in s.characteristics]
+                services_summary.append(f"{s.uuid} -> {c_info}")
+            logger.info(f"[BLEManager] GATT services discovered on {port_label}: {'; '.join(services_summary)}")
 
             # Automatically resolve TX and RX characteristics from target service
             target_service = None
@@ -458,9 +542,40 @@ class BLEManager:
                         if "write" in c.properties or "write-without-response" in c.properties:
                             rx_char = c.uuid
                             break
+            else:
+                logger.warning(
+                    f"[BLEManager] Service UUID {self.service_uuid} not found in GATT table of {port_label}. "
+                    "Searching other custom services for notify/write characteristics..."
+                )
+                for s in client.services:
+                    if s.uuid.lower().startswith("00001800") or s.uuid.lower().startswith("00001801"):
+                        continue
+                    for c in s.characteristics:
+                        if "notify" in c.properties or "indicate" in c.properties:
+                            tx_char = c.uuid
+                        if "write" in c.properties or "write-without-response" in c.properties:
+                            rx_char = c.uuid
 
             ctx.tx_char = tx_char
             ctx.rx_char = rx_char
+
+            # Automatically resolve write_response mode based on rx_char properties
+            rx_obj = None
+            for s in client.services:
+                for c in s.characteristics:
+                    if str(c.uuid).lower() == str(rx_char).lower():
+                        rx_obj = c
+                        break
+                if rx_obj:
+                    break
+
+            if rx_obj:
+                if "write-without-response" in rx_obj.properties:
+                    ctx.write_response = False
+                    logger.info(f"[BLEManager] Configured write-without-response (no ACK) for {port_label} on {rx_char}")
+                elif "write" in rx_obj.properties:
+                    ctx.write_response = True
+                    logger.info(f"[BLEManager] Configured write-with-response (ACK required) for {port_label} on {rx_char}")
 
             # Subscribe to inbound notifications on TX characteristic
             try:
@@ -470,7 +585,17 @@ class BLEManager:
                 )
                 logger.info(f"[BLEManager] Subscribed to TX notifications on {tx_char}")
             except Exception as notify_err:
-                logger.debug(f"[BLEManager] Could not subscribe to {tx_char}: {notify_err}")
+                logger.warning(
+                    f"[BLEManager] Could not subscribe to {tx_char} on {port_label}: {notify_err}. "
+                    f"Discovered GATT services: {'; '.join(services_summary)}. "
+                    "Terminating broken connection to free peripheral slot."
+                )
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                self._cleanup_device(addr)
+                return
 
             # Outbound LAPTOP_ANNOUNCE (Option B: broadcast laptop name and classroom room to Phone/ESP)
             announce_payload = {
@@ -533,17 +658,29 @@ class BLEManager:
             line = line.strip()
             if not line:
                 continue
-            self._process_inbound_line(ctx, line)
+            try:
+                self._process_inbound_line(ctx, line)
+            except Exception as e:
+                logger.exception(f"[BLEManager] Error processing inbound line from {ctx.port_label}: {e}")
 
         # Also support standalone complete JSON payloads sent without a trailing newline (e.g. BLE GATT packets / nRF Connect)
         stripped = ctx.buffer.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
+            is_valid_json = False
             try:
                 json.loads(stripped)
-                ctx.buffer = ""
-                self._process_inbound_line(ctx, stripped)
-            except Exception:
+                is_valid_json = True
+            except (json.JSONDecodeError, ValueError):
+                # Buffer contains an incomplete JSON fragment (e.g. inner object ended with '}');
+                # wait for subsequent BLE chunks to arrive without emitting a false-alarm traceback.
                 pass
+
+            if is_valid_json:
+                ctx.buffer = ""
+                try:
+                    self._process_inbound_line(ctx, stripped)
+                except Exception as e:
+                    logger.exception(f"[BLEManager] Error processing standalone inbound JSON from {ctx.port_label}: {e}")
 
     def _process_inbound_line(self, ctx: BleDeviceContext, line: str) -> None:
         """Processes a single complete JSON line from a BLE client."""
@@ -552,16 +689,38 @@ class BLEManager:
             try:
                 parsed = json.loads(line)
                 if not isinstance(parsed, dict) or str(parsed.get("action", "")).strip().upper() != "CONN_REQ":
+                    if isinstance(parsed, dict) and str(parsed.get("action", "")).strip().upper() == "DISCONNECT":
+                        logger.info(f"[BLEManager] Unauthenticated device on {ctx.port_label} requested DISCONNECT.")
+                        if self._loop and self._loop.is_running() and ctx.client:
+                            asyncio.run_coroutine_threadsafe(ctx.client.disconnect(), self._loop)
+                        return
                     logger.debug(f"[BLEManager] Dropping pre-handshake non-CONN_REQ packet from {ctx.port_label}: {line}")
                     return
             except Exception:
                 return
 
+            parsed["port"] = ctx.port_label
+            parsed["address"] = ctx.address
             response = self.dispatcher.dispatch(parsed)
             if response.get("status") == "AUTHENTICATED":
                 ctx.is_authenticated = True
                 ctx.device_type = str(response.get("device_type", "")).strip().upper()
                 ctx.device_id = str(parsed.get("device_id", ctx.port_label))
+                raw_name = parsed.get("device_name")
+                ctx.device_name = str(raw_name).strip() if raw_name else None
+
+                # Deduplicate by device_id: if an older connection exists with the same device_id, clean it up
+                stale_auth_addrs = []
+                with self._registry_lock:
+                    for other_addr, other_ctx in list(self.devices.items()):
+                        if other_addr != ctx.address and other_ctx.device_id == ctx.device_id:
+                            stale_auth_addrs.append(other_addr)
+
+                for old_addr in stale_auth_addrs:
+                    logger.info(
+                        f"[BLEManager] Superseding previous connection for device_id '{ctx.device_id}' ({old_addr})"
+                    )
+                    self._cleanup_device(old_addr)
 
                 active_sess = response.get("active_session")
                 if isinstance(active_sess, dict):
@@ -580,6 +739,7 @@ class BLEManager:
                         is_connected=True,
                         timestamp=get_current_epoch(),
                         device_id=ctx.device_id,
+                        display_name=ctx.device_name,
                     )
                 )
                 logger.info(f"[BLEManager] Authenticated {ctx.device_type} on {ctx.port_label}")
@@ -588,6 +748,48 @@ class BLEManager:
                 logger.warning(f"[BLEManager] Handshake failed for {ctx.port_label}: status={response.get('status')}")
         else:
             # 2. Authenticated Normal Processing
+            try:
+                parsed_msg = json.loads(line)
+                if isinstance(parsed_msg, dict):
+                    act = str(parsed_msg.get("action", "")).strip().upper()
+                    if act == "DISCONNECT":
+                        logger.info(f"[BLEManager] Client on {ctx.port_label} requested graceful DISCONNECT.")
+                        response_str = self.dispatcher.dispatch_raw(line)
+
+                        async def _graceful_disconnect():
+                            try:
+                                if response_str and ctx.rx_char and ctx.client and ctx.client.is_connected:
+                                    payload = (response_str.strip() + "\n").encode("utf-8")
+                                    await ctx.client.write_gatt_char(ctx.rx_char, payload, response=ctx.write_response)
+                            except Exception as write_err:
+                                logger.debug(f"[BLEManager] Error writing DISCONNECT_ACK on {ctx.port_label}: {write_err}")
+
+                            # Brief 100ms pause to ensure radio packet flush
+                            await asyncio.sleep(0.1)
+
+                            try:
+                                if ctx.client and getattr(ctx.client, "is_connected", False):
+                                    await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                            except Exception:
+                                pass
+                            self._cleanup_device(ctx.address)
+
+                        if self._loop and self._loop.is_running():
+                            asyncio.run_coroutine_threadsafe(_graceful_disconnect(), self._loop)
+                        return
+                    elif act == "AUTO_SYNC_ON":
+                        ctx.auto_sync_enabled = True
+                        logger.info(f"[BLEManager] AUTO_SYNC enabled for {ctx.port_label}")
+                    elif act == "AUTO_SYNC_OFF":
+                        ctx.auto_sync_enabled = False
+                        logger.info(f"[BLEManager] AUTO_SYNC disabled for {ctx.port_label}")
+                    elif act == "SCAN":
+                        if not parsed_msg.get("session_id") and ctx.assigned_session_id:
+                            parsed_msg["session_id"] = ctx.assigned_session_id
+                            line = json.dumps(parsed_msg)
+            except Exception:
+                pass
+
             response_str = self.dispatcher.dispatch_raw(line)
             if response_str:
                 self._write_raw(ctx, response_str)
@@ -600,11 +802,47 @@ class BLEManager:
 
         async def _do_write():
             try:
-                await ctx.client.write_gatt_char(ctx.rx_char, payload, response=False)
+                # BLE ATT MTU chunking:
+                # Typically MTU is 247 on Windows/Android, payload size max is MTU - 3.
+                # If mtu_size is not available or large, clamp chunk size to max 240 bytes.
+                mtu_val = getattr(ctx.client, "mtu_size", 247)
+                if not isinstance(mtu_val, int):
+                    mtu_val = 247
+                chunk_size = max(20, min(mtu_val - 3, 240))
+
+                for offset in range(0, len(payload), chunk_size):
+                    chunk = payload[offset : offset + chunk_size]
+                    await asyncio.wait_for(
+                        ctx.client.write_gatt_char(ctx.rx_char, chunk, response=ctx.write_response),
+                        timeout=5.0,
+                    )
+                    if offset + chunk_size < len(payload):
+                        await asyncio.sleep(0.005)
+
+                ctx.consecutive_write_failures = 0
             except Exception as e:
-                logger.debug(f"[BLEManager] Write error on {ctx.port_label}: {e}")
+                ctx.consecutive_write_failures += 1
+                logger.warning(
+                    f"[BLEManager] Write error on {ctx.port_label} "
+                    f"({ctx.consecutive_write_failures}/3): {e}"
+                )
+                if ctx.consecutive_write_failures >= 3:
+                    logger.error(
+                        f"[BLEManager] Persistent write failures on {ctx.port_label} (threshold 3 reached). "
+                        "Terminating broken connection to free peripheral slot."
+                    )
+                    try:
+                        await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                    except Exception:
+                        pass
+                    self._cleanup_device(ctx.address)
 
         asyncio.run_coroutine_threadsafe(_do_write(), self._loop)
+
+    def _on_device_disconnected_callback(self, addr: str) -> None:
+        """Callback invoked immediately by Bleak/WinRT when a device disconnects at the Link Layer."""
+        logger.info(f"[BLEManager] Device {addr} disconnected at Link Layer.")
+        self._cleanup_device(addr)
 
     def _cleanup_device(self, addr: str) -> None:
         """Cleans up disconnected BLE client and emits disconnection event."""
@@ -622,11 +860,12 @@ class BLEManager:
                     is_connected=False,
                     timestamp=get_current_epoch(),
                     device_id=ctx.device_id,
+                    display_name=ctx.device_name,
                 )
             )
             logger.info(f"[BLEManager] Disconnected {dev_type} on {ctx.port_label}")
 
-        if ctx and ctx.client:
+        if ctx and ctx.client and getattr(ctx.client, "is_connected", False):
             try:
                 if self._loop and self._loop.is_running():
                     asyncio.run_coroutine_threadsafe(ctx.client.disconnect(), self._loop)
@@ -637,14 +876,20 @@ class BLEManager:
         self._publish_esp_discovery()
 
     async def _disconnect_all(self) -> None:
-        """Async routine to disconnect all active BLE clients."""
+        """Async routine to disconnect all active BLE clients in parallel."""
         with self._registry_lock:
-            active_clients = [c.client for c in self.devices.values() if c.client and c.client.is_connected]
-        for c in active_clients:
-            try:
-                await c.disconnect()
-            except Exception:
-                pass
+            active_clients = [
+                c.client for c in self.devices.values()
+                if c.client and getattr(c.client, "is_connected", False)
+            ]
+        if not active_clients:
+            return
+        logger.info(f"[BLEManager] Disconnecting {len(active_clients)} active BLE client(s) in parallel...")
+        await asyncio.gather(
+            *[c.disconnect() for c in active_clients],
+            return_exceptions=True
+        )
+        logger.info("[BLEManager] All active BLE clients disconnected cleanly.")
 
     def disconnect_device(self, port: str) -> bool:
         """Explicitly disconnects or interrupts connection to a BLE client by port label, address, or device_id."""
@@ -761,11 +1006,11 @@ class BLEManager:
     # -------------------------------------------------------------------------
 
     def send_to_port(self, port: str, payload: Dict[str, Any]) -> bool:
-        """Sends a JSON payload to a specific BLE device matching port_label."""
+        """Sends a JSON payload to a specific BLE device matching port_label, device_id, or address."""
         msg = json.dumps(payload)
         with self._registry_lock:
             for ctx in self.devices.values():
-                if ctx.port_label == port and ctx.is_authenticated:
+                if (ctx.port_label == port or ctx.device_id == port or ctx.address == port) and ctx.is_authenticated:
                     self._write_raw(ctx, msg)
                     return True
         return False
@@ -778,6 +1023,8 @@ class BLEManager:
         with self._registry_lock:
             for ctx in self.devices.values():
                 if ctx.is_authenticated and ctx.device_type == target_type:
+                    if target_type == "PHONE" and not getattr(ctx, "auto_sync_enabled", False):
+                        continue
                     self._write_raw(ctx, msg)
                     sent = True
         return sent
@@ -816,7 +1063,7 @@ class BLEManager:
         """Updates the tracked session running on a specific BLE worker."""
         with self._registry_lock:
             for ctx in self.devices.values():
-                if ctx.port_label == port:
+                if ctx.port_label == port or ctx.device_id == port or ctx.address == port:
                     ctx.assigned_session_id = session_id
                     ctx.assigned_session_title = title
                     ctx.assigned_session_end = scheduled_end
@@ -831,6 +1078,7 @@ class BLEManager:
                         "device_type": "ESP32",
                         "port": ctx.port_label,
                         "device_id": ctx.device_id,
+                        "display_name": ctx.device_name,
                         "is_authenticated": True,
                         "assigned_session_id": ctx.assigned_session_id,
                         "assigned_session_title": ctx.assigned_session_title,
@@ -848,6 +1096,7 @@ class BLEManager:
                         "device_type": "PHONE",
                         "port": ctx.port_label,
                         "device_id": ctx.device_id,
+                        "display_name": ctx.device_name,
                         "is_authenticated": True,
                     })
         return phones

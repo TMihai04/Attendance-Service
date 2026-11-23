@@ -4,7 +4,7 @@ import logging
 import signal
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.core.config import DEFAULT_DB_PATH, ENABLE_SERIAL
 from backend.core.events import (
@@ -12,13 +12,15 @@ from backend.core.events import (
     ClassCreatedEvent,
     ClassDeletedEvent,
     ClassUpdatedEvent,
-    SubjectUpdatedEvent,
-    SubjectDeletedEvent,
     EventBus,
+    RfidDeletedEvent,
     ScanReceivedEvent,
     SessionEndedEvent,
     SessionSelectedEvent,
+    StudentDeletedEvent,
     StudentRegisteredEvent,
+    SubjectDeletedEvent,
+    SubjectUpdatedEvent,
 )
 from backend.database.connection import DatabaseConnection
 from backend.database.repositories import (
@@ -27,6 +29,7 @@ from backend.database.repositories import (
     SessionRepository,
     StudentRepository,
     SubjectRepository,
+    SyncedDeviceRepository,
 )
 from backend.database.schema import init_database
 from backend.services import (
@@ -62,6 +65,7 @@ class AttendanceApp:
         self.scan_interval = scan_interval
         self.is_running = False
         self._provisioned_session_ports: Dict[str, List[str]] = {}
+        self._pending_esp_sessions: Dict[str, Optional[str]] = {}
 
         # 1. Database & Repositories Layer
         self.db_conn = DatabaseConnection(self.db_path)
@@ -70,6 +74,7 @@ class AttendanceApp:
         self.student_repo = StudentRepository(self.db_conn)
         self.session_repo = SessionRepository(self.db_conn)
         self.attendance_repo = AttendanceRepository(self.db_conn)
+        self.device_repo = SyncedDeviceRepository(self.db_conn)
 
         # 2. Event Bus
         self.event_bus = EventBus()
@@ -94,6 +99,7 @@ class AttendanceApp:
             attendance_repo=self.attendance_repo,
             event_bus=self.event_bus,
             subject_repo=self.subject_repo,
+            device_repo=self.device_repo,
         )
 
         # 4. Transport & Dispatcher Layer
@@ -104,6 +110,7 @@ class AttendanceApp:
             timetable_service=self.timetable_service,
             sync_service=self.sync_service,
         )
+        self.dispatcher.session_resolver = self._resolve_esp_conn_session
 
         if self.enable_serial:
             self.serial_manager: Optional[SerialManager] = SerialManager(
@@ -128,6 +135,8 @@ class AttendanceApp:
         self.event_bus.subscribe(SessionEndedEvent, self._on_session_ended)
         self.event_bus.subscribe(ScanReceivedEvent, self._on_scan_received)
         self.event_bus.subscribe(StudentRegisteredEvent, self._on_student_registered)
+        self.event_bus.subscribe(StudentDeletedEvent, self._on_student_deleted)
+        self.event_bus.subscribe(RfidDeletedEvent, self._on_rfid_deleted)
         self.event_bus.subscribe(AttendanceDeletedEvent, self._on_attendance_deleted)
         self.event_bus.subscribe(ClassCreatedEvent, self._on_class_created)
         self.event_bus.subscribe(ClassUpdatedEvent, self._on_class_updated)
@@ -247,6 +256,99 @@ class AttendanceApp:
             return self.ble_manager.get_discovered_esps()
         return []
 
+    def set_pending_esp_session(self, address_or_port: str, session_id: Optional[str]) -> None:
+        """Registers the active session (or None for Idle) to assign to an ESP on connect."""
+        if address_or_port:
+            key = str(address_or_port).strip().upper()
+            self._pending_esp_sessions[key] = session_id
+            logger.info(f"[Orchestrator] Registered pending session for ESP '{key}': {session_id}")
+
+    def get_pending_esp_session(self, address_or_port: str) -> Tuple[bool, Optional[str]]:
+        """Checks if a pending session is registered for the device."""
+        if not address_or_port:
+            return False, None
+        key = str(address_or_port).strip().upper()
+        if key in self._pending_esp_sessions:
+            return True, self._pending_esp_sessions[key]
+        return False, None
+
+    def consume_pending_esp_session(self, address_or_port: str) -> Tuple[bool, Optional[str]]:
+        """Consumes and returns (has_pending, session_id) for the device."""
+        if not address_or_port:
+            return False, None
+        key = str(address_or_port).strip().upper()
+        if key in self._pending_esp_sessions:
+            sid = self._pending_esp_sessions.pop(key)
+            return True, sid
+        return False, None
+
+    def _resolve_esp_conn_session(self, payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+        """
+        Resolves which session an ESP should receive in CONN_ACK.
+        Checks pending sessions registered by address, port, or device_id.
+        Returns (has_explicit_session, session_id or None).
+        """
+        candidates = [
+            payload.get("address"),
+            payload.get("port"),
+            payload.get("device_id"),
+        ]
+        for cand in candidates:
+            if cand:
+                has_pending, sid = self.consume_pending_esp_session(str(cand))
+                if has_pending:
+                    return True, sid
+        # If no pending session was explicitly registered, default to None (Idle)
+        return True, None
+
+    def unbind_session_from_device(self, port: str) -> bool:
+        """
+        Sends END_SESSION to a specific ESP port/context and resets its tracked session to None (Idle).
+        """
+        if not self.serial_manager and not self.ble_manager:
+            return False
+
+        # Find target session currently assigned to this worker
+        target_sid = None
+        if self.serial_manager:
+            workers = getattr(self.serial_manager, "workers", {})
+            reg_lock = getattr(self.serial_manager, "_registry_lock", None)
+            if reg_lock is not None and isinstance(workers, dict):
+                with reg_lock:
+                    for p, worker in workers.items():
+                        if p == port or getattr(worker, "device_id", None) == port:
+                            target_sid = getattr(worker, "assigned_session_id", None)
+                            break
+
+        if not target_sid and self.ble_manager:
+            reg_lock = getattr(self.ble_manager, "_registry_lock", None)
+            devices = getattr(self.ble_manager, "devices", {})
+            if reg_lock is not None and isinstance(devices, dict):
+                with reg_lock:
+                    for ctx in devices.values():
+                        if port in (getattr(ctx, "port_label", None), getattr(ctx, "device_id", None), getattr(ctx, "address", None)):
+                            target_sid = getattr(ctx, "assigned_session_id", None)
+                            break
+
+        payload = {
+            "action": "END_SESSION",
+            "session_id": target_sid or "",
+        }
+
+        sent = False
+        if self.serial_manager:
+            if self.serial_manager.send_to_port(port, payload):
+                sent = True
+            self.serial_manager.assign_session_to_port(port, None, None, None)
+
+        if self.ble_manager:
+            if self.ble_manager.send_to_port(port, payload):
+                sent = True
+            self.ble_manager.assign_session_to_port(port, None, None, None)
+
+        logger.info(f"[Orchestrator] Unbound session '{target_sid}' from device {port} (sent: {sent})")
+        return True
+
     def set_current_room(self, room: str) -> None:
         """Sets the active room identifier for laptop announcements."""
         if self.ble_manager:
@@ -265,8 +367,6 @@ class AttendanceApp:
             return False
 
         display_title = self.session_service.get_session_display_name(session_id)
-        raw_att = self.attendance_repo.get_by_session(session_id)
-        attendances = [a.student_serial_number for a in raw_att]
         roster = self.student_repo.get_compact_roster()
 
         payload = {
@@ -275,7 +375,6 @@ class AttendanceApp:
             "display_title": display_title,
             "scheduled_end": session.scheduled_end,
             "roster": roster,
-            "attendances": attendances,
         }
 
         self._provisioned_session_ports[session_id] = list(target_ports)
@@ -312,60 +411,37 @@ class AttendanceApp:
 
     def _on_session_selected(self, event: SessionSelectedEvent) -> None:
         """
-        When a session is started or selected, automatically pushes the active
-        session details, compact roster, and current attendances to ESP32 and Phone.
+        When a session is started or selected, checks if it was provisioned to specific targets.
+        Does not broadcast announcements over BLE and does not modify laptop room.
         """
         if not self.serial_manager and not self.ble_manager:
             return
-
-        # Dynamically align laptop's active room with the selected session's room
-        if event.session_id:
-            try:
-                disp_name = self.session_service.get_session_display_name(event.session_id)
-                import re
-                m = re.search(r"Room\s+([A-Za-z0-9_-]+)", disp_name)
-                if m:
-                    self.set_current_room(m.group(1))
-            except Exception:
-                pass
 
         # If already provisioned to specific target ports, consume and return
         if event.session_id in self._provisioned_session_ports:
             self._provisioned_session_ports.pop(event.session_id)
             return
 
-        # Fallback: broadcast to all connected ESP32s and update their state
-        raw_att = self.attendance_repo.get_by_session(event.session_id)
-        attendances = [a.student_serial_number for a in raw_att]
-
+        # If not provisioned to specific ports, only send if no ESPs are currently running other sessions
         payload_esp = {
             "action": "START_SESSION",
             "session_id": event.session_id,
             "display_title": event.display_title,
             "scheduled_end": event.scheduled_end,
             "roster": event.compact_roster,
-            "attendances": attendances,
         }
         sent_esp = False
         if self.serial_manager:
-            sent_esp = self.serial_manager.send_to_device("ESP32", payload_esp) or sent_esp
-            reg_lock = getattr(self.serial_manager, "_registry_lock", None)
             workers = getattr(self.serial_manager, "workers", {})
-            if reg_lock is not None and isinstance(workers, dict):
-                with reg_lock:
-                    for worker in workers.values():
-                        if getattr(worker, "is_authenticated", False) and getattr(worker, "device_type", "") == "ESP32":
-                            worker.assigned_session_id = event.session_id
-                            worker.assigned_session_title = event.display_title
-                            worker.assigned_session_end = event.scheduled_end
+            has_assigned = any(getattr(w, "assigned_session_id", None) is not None for w in workers.values()) if isinstance(workers, dict) else False
+            if not has_assigned:
+                sent_esp = self.serial_manager.send_to_device("ESP32", payload_esp) or sent_esp
 
         if self.ble_manager:
-            sent_esp = self.ble_manager.send_to_device("ESP32", payload_esp) or sent_esp
-
-        if sent_esp:
-            logger.info(f"[Orchestrator] Pushed START_SESSION to ESP32: '{event.display_title}' ({len(attendances)} attendances)")
-        else:
-            logger.debug("[Orchestrator] ESP32 not connected; session push held in state.")
+            devices = getattr(self.ble_manager, "devices", {})
+            has_assigned = any(getattr(d, "assigned_session_id", None) is not None for d in devices.values()) if isinstance(devices, dict) else False
+            if not has_assigned:
+                sent_esp = self.ble_manager.send_to_device("ESP32", payload_esp) or sent_esp
 
     def _on_session_ended(self, event: SessionEndedEvent) -> None:
         """Pushes an END_SESSION command to ESP32 workers running this session."""
@@ -395,46 +471,27 @@ class AttendanceApp:
 
         if self.ble_manager:
             self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
+            reg_lock = getattr(self.ble_manager, "_registry_lock", None)
+            devices = getattr(self.ble_manager, "devices", {})
+            if reg_lock is not None and isinstance(devices, dict):
+                with reg_lock:
+                    for ctx in devices.values():
+                        if getattr(ctx, "is_authenticated", False) and getattr(ctx, "assigned_session_id", None) == event.session_id:
+                            ctx.assigned_session_id = None
+                            ctx.assigned_session_title = None
+                            ctx.assigned_session_end = None
 
         logger.info(f"[Orchestrator] Pushed END_SESSION to ESP32 for session {event.session_id}")
 
     def _on_scan_received(self, event: ScanReceivedEvent) -> None:
         """
-        When an attendance scan is successfully recorded, updates ESP32 RAM attendances set.
+        Attendance scan recorded. ESP32 does not hold live attendances, so no push is needed.
         """
-        if not self.serial_manager and not self.ble_manager:
-            return
-
-        if not event.is_duplicate and not event.is_late_rejected:
-            payload = {
-                "action": "ATTENDANCE_RECORDED",
-                "session_id": event.session_id,
-                "student_serial": event.student_serial,
-                "rfid": event.rfid,
-                "student_name": event.student_name,
-                "faculty": event.faculty,
-                "scan_time": event.scan_time,
-                "source": event.source,
-            }
-            if self.serial_manager:
-                sent = 0
-                if hasattr(self.serial_manager, "send_to_session_workers"):
-                    sent = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-                if not (isinstance(sent, int) and sent > 0):
-                    self.serial_manager.send_to_device("ESP32", payload)
-                self.serial_manager.send_to_device("PHONE", payload)
-
-            if self.ble_manager:
-                self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-                self.ble_manager.send_to_device("PHONE", payload)
-
-            logger.info(
-                f"[Orchestrator] Propagated ATTENDANCE_RECORDED to devices for student {event.student_serial} in session {event.session_id}"
-            )
+        pass
 
     def _on_student_registered(self, event: StudentRegisteredEvent) -> None:
         """
-        Pushes new student registration to Phone (to update mirror) and updated compact roster to ESP32.
+        Pushes new student registration to Phone (full details) and to ESP32 (strictly serial and rfids).
         """
         if not self.serial_manager and not self.ble_manager:
             return
@@ -451,40 +508,77 @@ class AttendanceApp:
         if self.ble_manager:
             self.ble_manager.send_to_device("PHONE", payload_phone)
 
+        # For ESP32: strictly student_serial and its rfids (no PII)
+        rfids = self.student_repo.get_rfids_for_student(event.student_serial)
         payload_esp = {
-            "action": "ROSTER_UPDATED",
-            "roster": self.student_repo.get_compact_roster(),
+            "action": "STUDENT_UPDATED",
+            "student_serial": event.student_serial,
+            "rfids": rfids,
         }
         if self.serial_manager:
             self.serial_manager.send_to_device("ESP32", payload_esp)
         if self.ble_manager:
             self.ble_manager.send_to_device("ESP32", payload_esp)
 
-    def _on_attendance_deleted(self, event: AttendanceDeletedEvent) -> None:
-        """Pushes an ATTENDANCE_REMOVED command to both ESP32 and Phone when an attendance is deleted."""
+    def _on_student_deleted(self, event: StudentDeletedEvent) -> None:
+        """
+        Pushes student deletion to Phone (to update mirror) and to ESP32 (to prune RAM roster).
+        """
         if not self.serial_manager and not self.ble_manager:
             return
 
         payload = {
-            "action": "ATTENDANCE_REMOVED",
-            "session_id": event.session_id,
+            "action": "STUDENT_DELETED",
             "student_serial": event.student_serial,
-            "attendance_id": event.attendance_id,
         }
         if self.serial_manager:
-            sent = 0
-            if hasattr(self.serial_manager, "send_to_session_workers"):
-                sent = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-            if not (isinstance(sent, int) and sent > 0):
-                self.serial_manager.send_to_device("ESP32", payload)
             self.serial_manager.send_to_device("PHONE", payload)
-
+            self.serial_manager.send_to_device("ESP32", payload)
         if self.ble_manager:
-            self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
             self.ble_manager.send_to_device("PHONE", payload)
+            self.ble_manager.send_to_device("ESP32", payload)
+
+        logger.info(f"[Orchestrator] Pushed STUDENT_DELETED for student {event.student_serial}")
+
+    def _on_rfid_deleted(self, event: RfidDeletedEvent) -> None:
+        """
+        Pushes individual RFID card deletion to Phone, and updated student cards to ESP32.
+        """
+        if not self.serial_manager and not self.ble_manager:
+            return
+
+        payload_phone = {
+            "action": "RFID_DELETED",
+            "rfid": event.rfid,
+            "student_serial": event.student_serial,
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("PHONE", payload_phone)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("PHONE", payload_phone)
+
+        # For ESP32: update the remaining cards for this student
+        remaining_rfids = self.student_repo.get_rfids_for_student(event.student_serial)
+        payload_esp = {
+            "action": "STUDENT_UPDATED",
+            "student_serial": event.student_serial,
+            "rfids": remaining_rfids,
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("ESP32", payload_esp)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("ESP32", payload_esp)
+
+        logger.info(f"[Orchestrator] Pushed RFID deletion updates for card {event.rfid}")
+
+    def _on_attendance_deleted(self, event: AttendanceDeletedEvent) -> None:
+        """
+        Attendance deleted. ESP32 does not hold live attendances, so no push is needed.
+        """
+        pass
 
         logger.info(
-            f"[Orchestrator] Propagated ATTENDANCE_REMOVED to devices for student {event.student_serial} in session {event.session_id}"
+            f"[Orchestrator] Propagated ATTENDANCE_REMOVED to ESP32 for student {event.student_serial} in session {event.session_id}"
         )
 
     def _on_class_created(self, event: ClassCreatedEvent) -> None:
@@ -532,9 +626,9 @@ class AttendanceApp:
     def _on_class_deleted(self, event: ClassDeletedEvent) -> None:
         """Pushes a CLASS_DELETED broadcast to Phone when a class is deleted."""
         if self.session_service:
-            active_s = self.session_repo.get_by_class_id(event.class_id)
+            active_s = self.session_repo.get_by_class_id(event.class_id, include_deleted=True)
             for s in active_s:
-                if s.is_active:
+                if s.is_active or s.session_id == self.session_service.selected_session_id:
                     self.session_service.delete_session(s.session_id)
 
         if not self.serial_manager and not self.ble_manager:
@@ -550,33 +644,12 @@ class AttendanceApp:
         logger.info(f"[Orchestrator] Pushed CLASS_DELETED to Phone for class {event.class_id}")
 
     def _on_subject_updated(self, event: SubjectUpdatedEvent) -> None:
-        """Pushes a SUBJECT_UPDATED broadcast to Phone when a subject color changes."""
-        if not self.serial_manager and not self.ble_manager:
-            return
-        payload = {
-            "action": "SUBJECT_UPDATED",
-            "subject_name": event.subject_name,
-            "color": event.color,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload)
-        logger.info(f"[Orchestrator] Pushed SUBJECT_UPDATED to Phone for subject '{event.subject_name}'")
+        """Internal handler when a subject is updated. (Phone does not use Subjects table; updates propagate via CLASS_UPDATED)."""
+        logger.debug(f"[Orchestrator] Subject '{event.subject_name}' updated (color: {event.color})")
 
     def _on_subject_deleted(self, event: SubjectDeletedEvent) -> None:
-        """Pushes a SUBJECT_DELETED broadcast to Phone when a subject is deleted."""
-        if not self.serial_manager and not self.ble_manager:
-            return
-        payload = {
-            "action": "SUBJECT_DELETED",
-            "subject_name": event.subject_name,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload)
-        logger.info(f"[Orchestrator] Pushed SUBJECT_DELETED to Phone for subject '{event.subject_name}'")
+        """Internal handler when a subject is deleted. (Phone does not use Subjects table; deletions propagate via CLASS_DELETED)."""
+        logger.debug(f"[Orchestrator] Subject '{event.subject_name}' deleted")
 
     def erase_all_tables(self, complete_wipe: bool = False) -> None:
         """Erases all application tables (Subjects, Classes, Students, RFIDs, Sessions, Attendances)."""

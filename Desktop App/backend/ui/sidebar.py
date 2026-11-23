@@ -116,11 +116,11 @@ class SidebarWidget(QWidget):
         target_layout.setContentsMargins(8, 6, 8, 6)
         target_layout.setSpacing(6)
 
-        target_title = QLabel("TARGET SESSION")
+        target_title = QLabel("ACTIVE SESSIONS")
         target_title.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {COLOR_TEXT_MUTED}; border: none; background: transparent;")
         target_layout.addWidget(target_title)
 
-        # Target Session Button (clickable card opening active sessions dialog)
+        # Active Sessions Button (clickable card opening active sessions dialog)
         self.session_button = QPushButton("No Active Sessions")
         self.session_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.session_button.setStyleSheet(f"""
@@ -148,7 +148,7 @@ class SidebarWidget(QWidget):
         self.session_button.clicked.connect(self.open_active_sessions_requested.emit)
         target_layout.addWidget(self.session_button)
 
-        # Stop Current Session Button
+        # Stop Current Session Button (kept for API compatibility, hidden in multi-ESP mode)
         self.stop_session_button = QPushButton("Stop Current Session")
         self.stop_session_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_session_button.setStyleSheet("""
@@ -175,6 +175,7 @@ class SidebarWidget(QWidget):
         """)
         self.stop_session_button.setEnabled(False)
         self.stop_session_button.clicked.connect(self.stop_current_session_requested.emit)
+        self.stop_session_button.hide()
         target_layout.addWidget(self.stop_session_button)
 
         main_layout.addWidget(self.target_card)
@@ -228,6 +229,7 @@ class SidebarWidget(QWidget):
         status_layout.addWidget(self.phone_container)
 
         # Initial render of empty device lists
+        self._esp_countdown_labels: Dict[str, Any] = {}
         self.update_esp_devices([])
         self.update_phone_devices([])
 
@@ -314,10 +316,10 @@ class SidebarWidget(QWidget):
     def update_active_sessions(
         self,
         active_sessions: List[Dict[str, Any]],
-        selected_session_id: Optional[str],
+        selected_session_id: Optional[str] = None,
         selected_session_name: Optional[str] = None,
     ) -> None:
-        """Refreshes the target session button and stop button states."""
+        """Refreshes the active sessions button state."""
         if not active_sessions:
             self.session_button.setText("No Active Sessions")
             self.session_button.setIcon(QIcon())
@@ -327,36 +329,12 @@ class SidebarWidget(QWidget):
             self.stop_session_button.setToolTip("No active session to stop.")
             return
 
-        # Active sessions exist -> Session button is enabled
+        # Active sessions exist -> Session button is enabled with neutral styling
         self.session_button.setEnabled(True)
-        self.session_button.setToolTip(f"{len(active_sessions)} active session(s). Click to switch target.")
-
-        # Find selected session details
-        selected_sess = None
-        for s in active_sessions:
-            if s.get("session_id") == selected_session_id:
-                selected_sess = s
-                break
-
-        if selected_sess:
-            sub_name = selected_sess.get("subject_name")
-            room = selected_sess.get("class_room")
-            set_h = selected_sess.get("set_hours")
-            if sub_name and room and set_h:
-                title = f"{sub_name} ({room}, {set_h}h)"
-            else:
-                title = selected_sess.get("display_title", "Session")
-            color = selected_sess.get("color") or "#2563eb"
-            icon = self._create_color_icon(color)
-            self.session_button.setText(title)
-            self.session_button.setIcon(icon)
-            self.stop_session_button.setEnabled(True)
-            self.stop_session_button.setToolTip(f"Stop current session: {title}")
-        else:
-            self.session_button.setText("Select Target Session")
-            self.session_button.setIcon(QIcon())
-            self.stop_session_button.setEnabled(False)
-            self.stop_session_button.setToolTip("No session currently selected.")
+        count = len(active_sessions)
+        self.session_button.setText(f"{count} Active Session{'s' if count != 1 else ''}")
+        self.session_button.setToolTip(f"{count} active session(s) running. Click to view or assign.")
+        self.session_button.setIcon(QIcon())
 
     def _session_box_style(self, is_idle: bool) -> str:
         if is_idle:
@@ -384,17 +362,26 @@ class SidebarWidget(QWidget):
         """
 
     def _check_esp_expiry(self) -> None:
-        """Periodic tick checking if any assigned session has passed its scheduled_end."""
+        """Periodic tick checking if any assigned session has passed its scheduled_end or updating countdowns."""
         if self._esps_info:
             now = int(time.time())
             needs_update = False
             for esp in self._esps_info:
                 end = esp.get("assigned_session_end")
-                if end and now > end and esp.get("assigned_session_title") != "Idle":
+                if end and now >= end and esp.get("assigned_session_title") != "Idle":
                     needs_update = True
                     break
             if needs_update:
                 self.update_esp_devices(self._esps_info)
+            else:
+                for target_id, (lbl, clean_title, end) in list(self._esp_countdown_labels.items()):
+                    rem = max(0, end - now)
+                    hours = rem // 3600
+                    mins = (rem % 3600) // 60
+                    cnt_str = f"({hours:02d}h {mins:02d}m remaining)" if hours > 0 else f"({mins:02d}m remaining)"
+                    txt = f"{clean_title} {cnt_str}"
+                    lbl.setText(txt)
+                    lbl.setToolTip(txt)
 
     def update_discovered_esps(self, discovered: List[Dict[str, Any]]) -> None:
         """Updates list of passively discovered nearby ESPs and refreshes the container."""
@@ -406,6 +393,39 @@ class SidebarWidget(QWidget):
                 self._connecting_esps.discard(addr)
         self.update_esp_devices(self._esps_info)
 
+    @staticmethod
+    def _disambiguate_labels(devices: List[Dict[str, Any]], default_type: str = "Device") -> List[str]:
+        """
+        Computes display labels for a list of devices.
+        Uses 'display_name' (device_name) if available, falling back to 'device_id'.
+        If multiple devices share the same base name, the first keeps the name,
+        and subsequent ones are numbered (2), (3), etc. according to connection order.
+        """
+        from collections import Counter
+
+        base_names = []
+        for d in devices:
+            port = d.get("port", "")
+            name = d.get("display_name") or d.get("device_name") or d.get("device_id")
+            if not name:
+                name = f"{default_type} ({port})" if port else default_type
+            base_names.append(str(name).strip())
+
+        counts = Counter(base_names)
+        seen: Dict[str, int] = {}
+        labels = []
+        for name in base_names:
+            if counts[name] > 1:
+                idx = seen.get(name, 0) + 1
+                seen[name] = idx
+                if idx == 1:
+                    labels.append(name)
+                else:
+                    labels.append(f"{name} ({idx})")
+            else:
+                labels.append(name)
+        return labels
+
     def update_esp_devices(self, esps_info: List[Dict[str, Any]]) -> None:
         """
         Dynamically renders ESP32 scanners under the 'ESP32s' section:
@@ -414,6 +434,7 @@ class SidebarWidget(QWidget):
         3. Discovered Busy ESPs (🔴 Red with 🔒 Busy indicator)
         """
         self._esps_info = list(esps_info)
+        self._esp_countdown_labels.clear()
         now = int(time.time())
 
         # Clear existing widgets and layouts from esp_layout into hidden sink to detach cleanly without top-level window flashing
@@ -452,21 +473,29 @@ class SidebarWidget(QWidget):
             return
 
         # 1. Render Connected ESPs (🟢 Green Badge with 2-line layout: Name + Session)
-        for esp in self._esps_info:
+        esp_labels = self._disambiguate_labels(self._esps_info, default_type="ESP32")
+
+        for idx, esp in enumerate(self._esps_info):
             port = esp.get("port", "")
             dev_id = esp.get("device_id")
             assigned_title = esp.get("assigned_session_title")
             assigned_end = esp.get("assigned_session_end")
 
             is_expired = bool(assigned_end and now > assigned_end)
+            clean_title = ""
             if not assigned_title or is_expired:
                 session_text = "Idle"
                 is_idle = True
             else:
-                session_text = assigned_title
                 is_idle = False
+                clean_title = re.sub(r"\s*\(\d+\s+hours?\s+set\s+duration\)", "", assigned_title).strip()
+                rem = max(0, assigned_end - now) if assigned_end else 0
+                hours = rem // 3600
+                mins = (rem % 3600) // 60
+                cnt_str = f"({hours:02d}h {mins:02d}m remaining)" if hours > 0 else f"({mins:02d}m remaining)"
+                session_text = f"{clean_title} {cnt_str}"
 
-            label_text = dev_id if dev_id else (f"ESP32 ({port})" if port else "ESP32 Scanner")
+            label_text = esp_labels[idx]
             target_id = port or dev_id or ""
 
             card = QFrame()
@@ -503,7 +532,12 @@ class SidebarWidget(QWidget):
                     padding: 0px;
                 }
             """)
-            name_lbl.setToolTip(f"Connected on {port}" if port else "Connected")
+            tip_parts = [f"Device: {label_text}"]
+            if dev_id and dev_id != label_text:
+                tip_parts.append(f"ID: {dev_id}")
+            if port:
+                tip_parts.append(f"Port: {port}")
+            name_lbl.setToolTip("\n".join(tip_parts))
             text_layout.addWidget(name_lbl)
 
             session_lbl = QLabel(session_text)
@@ -531,6 +565,8 @@ class SidebarWidget(QWidget):
                     }
                 """)
             text_layout.addWidget(session_lbl)
+            if not is_idle and assigned_end:
+                self._esp_countdown_labels[target_id] = (session_lbl, clean_title, assigned_end)
 
             card_layout.addWidget(text_container)
             card_layout.addStretch()
@@ -787,10 +823,12 @@ class SidebarWidget(QWidget):
             self.phone_layout.addWidget(none_lbl)
             return
 
-        for phone in self._phones_info:
+        phone_labels = self._disambiguate_labels(self._phones_info, default_type="Phone")
+
+        for idx, phone in enumerate(self._phones_info):
             port = phone.get("port", "")
             dev_id = phone.get("device_id")
-            label_text = dev_id if dev_id else (f"Phone ({port})" if port else "Mobile App")
+            label_text = phone_labels[idx]
             target_id = port or dev_id or ""
 
             # Emerald pill container matching the New Session button styling
@@ -810,7 +848,12 @@ class SidebarWidget(QWidget):
             card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
             name_lbl = QLabel(label_text)
-            name_lbl.setToolTip(f"Device: {label_text}\nPort: {port}" if port else f"Device: {label_text}")
+            tip_parts = [f"Device: {label_text}"]
+            if dev_id and dev_id != label_text:
+                tip_parts.append(f"ID: {dev_id}")
+            if port:
+                tip_parts.append(f"Port: {port}")
+            name_lbl.setToolTip("\n".join(tip_parts))
             name_lbl.setStyleSheet("""
                 QLabel {
                     color: #6ee7b7;
@@ -858,52 +901,73 @@ class SidebarWidget(QWidget):
         is_connected: bool,
         port: str = "",
         device_id: Optional[str] = None,
+        display_name: Optional[str] = None,
     ) -> None:
         """Updates connection status lists for ESP32 and Phone."""
         dev_upper = device_name.strip().upper()
         if dev_upper == "ESP32":
             if is_connected:
+                if device_id:
+                    self._esps_info = [e for e in self._esps_info if e.get("device_id") != device_id or e.get("port") == port]
+
                 found = False
                 for e in self._esps_info:
-                    if e.get("port") == port:
+                    if (device_id and e.get("device_id") == device_id) or (not device_id and e.get("port") == port):
                         found = True
                         if device_id:
                             e["device_id"] = device_id
+                        if display_name:
+                            e["display_name"] = display_name
+                        if port:
+                            e["port"] = port
                         break
                 if not found:
                     self._esps_info.append({
                         "device_type": "ESP32",
                         "port": port,
                         "device_id": device_id or None,
+                        "display_name": display_name or None,
                         "is_authenticated": True,
                         "assigned_session_id": None,
                         "assigned_session_title": None,
                         "assigned_session_end": None,
                     })
             else:
-                if port:
+                if device_id:
+                    self._esps_info = [e for e in self._esps_info if e.get("device_id") != device_id]
+                elif port:
                     self._esps_info = [e for e in self._esps_info if e.get("port") != port]
                 else:
                     self._esps_info = []
             self.update_esp_devices(self._esps_info)
         else:
             if is_connected:
+                if device_id:
+                    self._phones_info = [p for p in self._phones_info if p.get("device_id") != device_id or p.get("port") == port]
+
                 found = False
                 for p in self._phones_info:
-                    if p.get("port") == port:
+                    if (device_id and p.get("device_id") == device_id) or (not device_id and p.get("port") == port):
                         found = True
                         if device_id:
                             p["device_id"] = device_id
+                        if display_name:
+                            p["display_name"] = display_name
+                        if port:
+                            p["port"] = port
                         break
                 if not found:
                     self._phones_info.append({
                         "device_type": "PHONE",
                         "port": port,
                         "device_id": device_id or None,
+                        "display_name": display_name or None,
                         "is_authenticated": True,
                     })
             else:
-                if port:
+                if device_id:
+                    self._phones_info = [p for p in self._phones_info if p.get("device_id") != device_id]
+                elif port:
                     self._phones_info = [p for p in self._phones_info if p.get("port") != port]
                 else:
                     self._phones_info = []

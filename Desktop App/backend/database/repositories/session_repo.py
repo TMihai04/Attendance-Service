@@ -35,6 +35,32 @@ class SessionRepository(BaseRepository):
         item.updated_at = updated_at
         return item
 
+    def update(self, item: ClassSessionModel) -> bool:
+        """Updates an existing session record in the ClassSessions table."""
+        query = """
+        UPDATE ClassSessions SET
+            class_id = ?,
+            started_at = ?,
+            scheduled_end = ?,
+            updated_at = ?,
+            pending_delete = ?
+        WHERE session_id = ?
+        """
+        updated_at = item.updated_at or int(time.time())
+        cursor = self._execute(
+            query,
+            (
+                item.class_id,
+                item.started_at,
+                item.scheduled_end,
+                updated_at,
+                int(item.pending_delete),
+                item.session_id,
+            ),
+        )
+        item.updated_at = updated_at
+        return cursor.rowcount > 0
+
     def get_by_id(
         self, session_id: str, include_deleted: bool = False
     ) -> Optional[ClassSessionModel]:
@@ -185,14 +211,26 @@ class SessionRepository(BaseRepository):
 
     def mark_pending_delete(self, session_id: str, updated_at: Optional[int] = None) -> bool:
         updated_at = updated_at or int(time.time())
+        # Cascade tombstone to all attendances in this session
+        self._execute(
+            "UPDATE Attendances SET pending_delete = 1, updated_at = ? WHERE session_id = ? AND pending_delete = 0",
+            (updated_at, session_id),
+        )
         query = "UPDATE ClassSessions SET pending_delete = 1, updated_at = ? WHERE session_id = ?"
         cursor = self._execute(query, (updated_at, session_id))
         return cursor.rowcount > 0
 
     def hard_delete(self, session_id: str) -> bool:
+        self._execute("DELETE FROM Attendances WHERE session_id = ?", (session_id,))
         query = "DELETE FROM ClassSessions WHERE session_id = ?"
         cursor = self._execute(query, (session_id,))
         return cursor.rowcount > 0
+
+    def purge_tombstones_before(self, cutoff_timestamp: int) -> int:
+        """Permanently purges class sessions marked pending_delete with updated_at <= cutoff_timestamp."""
+        query = "DELETE FROM ClassSessions WHERE pending_delete = 1 AND updated_at <= ?"
+        cursor = self._execute(query, (cutoff_timestamp,))
+        return cursor.rowcount
 
     def truncate_sessions(self) -> int:
         """Completely purges all rows from the ClassSessions table without cascading."""

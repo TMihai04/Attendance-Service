@@ -126,20 +126,21 @@ class MockTransport:
 
     def simulate_card_tap(
         self,
-        rfid: str,
+        rfid: Optional[str] = None,
         session_id: Optional[str] = None,
         student_serial: Optional[str] = None,
         scan_time: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Simulates an RFID card tap originating from an ESP32 or phone scanner."""
-        payload = {
+        """Simulates a card or student scan originating from an ESP32 or phone scanner."""
+        payload: Dict[str, Any] = {
             "action": "SCAN",
-            "rfid": rfid,
             "session_id": session_id,
             "student_serial": student_serial,
             "scan_time": scan_time,
             "source": self.device_name,
         }
+        if rfid is not None:
+            payload["rfid"] = rfid
         return self.send_action(payload)
 
     def simulate_student_registration(

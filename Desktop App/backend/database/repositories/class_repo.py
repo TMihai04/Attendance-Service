@@ -287,29 +287,170 @@ class ClassRepository(BaseRepository):
 
     def mark_pending_delete(self, class_id: str, updated_at: Optional[int] = None) -> bool:
         updated_at = updated_at or int(time.time())
+        # 1. Cascade tombstone to attendances for all sessions of this class
+        self._execute(
+            """
+            UPDATE Attendances SET pending_delete = 1, updated_at = ?
+            WHERE session_id IN (
+                SELECT session_id FROM ClassSessions WHERE class_id = ?
+            ) AND pending_delete = 0
+            """,
+            (updated_at, class_id),
+        )
+        # 2. Cascade tombstone to sessions of this class
+        self._execute(
+            "UPDATE ClassSessions SET pending_delete = 1, updated_at = ? WHERE class_id = ? AND pending_delete = 0",
+            (updated_at, class_id),
+        )
+        # 3. Mark class as pending_delete
         query = "UPDATE Classes SET pending_delete = 1, updated_at = ? WHERE class_id = ?"
         cursor = self._execute(query, (updated_at, class_id))
         return cursor.rowcount > 0
 
     def hard_delete(self, class_id: str) -> bool:
+        self._execute(
+            """
+            DELETE FROM Attendances
+            WHERE session_id IN (
+                SELECT session_id FROM ClassSessions WHERE class_id = ?
+            )
+            """,
+            (class_id,),
+        )
+        self._execute("DELETE FROM ClassSessions WHERE class_id = ?", (class_id,))
         query = "DELETE FROM Classes WHERE class_id = ?"
         cursor = self._execute(query, (class_id,))
         return cursor.rowcount > 0
 
+    def purge_tombstones_before(self, cutoff_timestamp: int) -> int:
+        """Permanently purges classes marked pending_delete with updated_at <= cutoff_timestamp."""
+        query = "DELETE FROM Classes WHERE pending_delete = 1 AND updated_at <= ?"
+        cursor = self._execute(query, (cutoff_timestamp,))
+        return cursor.rowcount
+
     def delete_by_subject(self, subject_name: str, complete_wipe: bool = False, updated_at: Optional[int] = None) -> int:
-        """Deletes or marks pending_delete all classes belonging to a subject."""
+        """Deletes or marks pending_delete all classes belonging to a subject, cascading to sessions and attendances."""
         clean = subject_name.strip()
         if not clean:
             return 0
         if complete_wipe:
+            self._execute(
+                """
+                DELETE FROM Attendances
+                WHERE session_id IN (
+                    SELECT session_id FROM ClassSessions WHERE class_id IN (
+                        SELECT class_id FROM Classes WHERE subject_name = ? COLLATE NOCASE
+                    )
+                )
+                """,
+                (clean,),
+            )
+            self._execute(
+                """
+                DELETE FROM ClassSessions
+                WHERE class_id IN (
+                    SELECT class_id FROM Classes WHERE subject_name = ? COLLATE NOCASE
+                )
+                """,
+                (clean,),
+            )
             query = "DELETE FROM Classes WHERE subject_name = ? COLLATE NOCASE"
             cursor = self._execute(query, (clean,))
             return cursor.rowcount
         else:
             updated_at = updated_at or int(time.time())
+            # 1. Cascade tombstone to attendances for all sessions of classes belonging to this subject
+            self._execute(
+                """
+                UPDATE Attendances SET pending_delete = 1, updated_at = ?
+                WHERE session_id IN (
+                    SELECT session_id FROM ClassSessions WHERE class_id IN (
+                        SELECT class_id FROM Classes WHERE subject_name = ? COLLATE NOCASE
+                    )
+                ) AND pending_delete = 0
+                """,
+                (updated_at, clean),
+            )
+            # 2. Cascade tombstone to sessions for all classes belonging to this subject
+            self._execute(
+                """
+                UPDATE ClassSessions SET pending_delete = 1, updated_at = ?
+                WHERE class_id IN (
+                    SELECT class_id FROM Classes WHERE subject_name = ? COLLATE NOCASE
+                ) AND pending_delete = 0
+                """,
+                (updated_at, clean),
+            )
+            # 3. Mark classes as pending_delete
             query = "UPDATE Classes SET pending_delete = 1, updated_at = ? WHERE subject_name = ? COLLATE NOCASE AND pending_delete = 0"
             cursor = self._execute(query, (updated_at, clean))
             return cursor.rowcount
+
+    def delete_by_room(self, room_name: str, complete_wipe: bool = False, updated_at: Optional[int] = None) -> int:
+        """Deletes or marks pending_delete all classes in a room, cascading to sessions and attendances."""
+        clean = room_name.strip()
+        if not clean:
+            return 0
+        if complete_wipe:
+            self._execute(
+                """
+                DELETE FROM Attendances
+                WHERE session_id IN (
+                    SELECT session_id FROM ClassSessions WHERE class_id IN (
+                        SELECT class_id FROM Classes WHERE class_room = ? COLLATE NOCASE
+                    )
+                )
+                """,
+                (clean,),
+            )
+            self._execute(
+                """
+                DELETE FROM ClassSessions
+                WHERE class_id IN (
+                    SELECT class_id FROM Classes WHERE class_room = ? COLLATE NOCASE
+                )
+                """,
+                (clean,),
+            )
+            query = "DELETE FROM Classes WHERE class_room = ? COLLATE NOCASE"
+            cursor = self._execute(query, (clean,))
+            return cursor.rowcount
+        else:
+            updated_at = updated_at or int(time.time())
+            # 1. Cascade tombstone to attendances for all sessions of classes in this room
+            self._execute(
+                """
+                UPDATE Attendances SET pending_delete = 1, updated_at = ?
+                WHERE session_id IN (
+                    SELECT session_id FROM ClassSessions WHERE class_id IN (
+                        SELECT class_id FROM Classes WHERE class_room = ? COLLATE NOCASE
+                    )
+                ) AND pending_delete = 0
+                """,
+                (updated_at, clean),
+            )
+            # 2. Cascade tombstone to sessions for all classes in this room
+            self._execute(
+                """
+                UPDATE ClassSessions SET pending_delete = 1, updated_at = ?
+                WHERE class_id IN (
+                    SELECT class_id FROM Classes WHERE class_room = ? COLLATE NOCASE
+                ) AND pending_delete = 0
+                """,
+                (updated_at, clean),
+            )
+            # 3. Mark classes as pending_delete
+            query = "UPDATE Classes SET pending_delete = 1, updated_at = ? WHERE class_room = ? COLLATE NOCASE AND pending_delete = 0"
+            cursor = self._execute(query, (updated_at, clean))
+            return cursor.rowcount
+
+    def delete_room(self, room_name: str) -> bool:
+        """Removes a classroom name from the Rooms table."""
+        clean = room_name.strip()
+        if not clean:
+            return False
+        cursor = self._execute("DELETE FROM Rooms WHERE room_name = ? COLLATE NOCASE", (clean,))
+        return cursor.rowcount > 0
 
     def truncate_classes(self) -> int:
         """Completely purges all rows from the Classes table without cascading."""
@@ -321,6 +462,32 @@ class ClassRepository(BaseRepository):
         updated_at = updated_at or int(time.time())
         query = "UPDATE Classes SET pending_delete = 1, updated_at = ? WHERE pending_delete = 0"
         cursor = self._execute(query, (updated_at,))
+        return cursor.rowcount
+
+    def get_by_subject(self, subject_name: str, include_deleted: bool = False) -> List[ClassModel]:
+        """Returns all classes associated with a specific subject name."""
+        clauses = ["c.subject_name = ? COLLATE NOCASE"]
+        params = [subject_name.strip()]
+        if not include_deleted:
+            clauses.append("c.pending_delete = 0")
+        sql = f"""
+        SELECT c.*, COALESCE(s.color, '#2563eb') AS color, COALESCE(s.color, '#2563eb') AS subject_color
+        FROM Classes c
+        LEFT JOIN Subjects s ON c.subject_name = s.subject_name COLLATE NOCASE
+        WHERE {' AND '.join(clauses)}
+        ORDER BY c.scheduled_start_hours ASC
+        """
+        rows = self._query_all(sql, tuple(params))
+        return [ClassModel.from_row(r) for r in rows]
+
+    def update_timestamp_by_subject(self, subject_name: str, updated_at: Optional[int] = None) -> int:
+        """Updates updated_at for all active classes belonging to a subject."""
+        clean = subject_name.strip()
+        if not clean:
+            return 0
+        updated_at = updated_at or int(time.time())
+        query = "UPDATE Classes SET updated_at = ? WHERE subject_name = ? COLLATE NOCASE AND pending_delete = 0"
+        cursor = self._execute(query, (updated_at, clean))
         return cursor.rowcount
 
     def get_modified_since(self, timestamp: int) -> List[ClassModel]:

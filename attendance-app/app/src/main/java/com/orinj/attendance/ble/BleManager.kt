@@ -1,0 +1,628 @@
+package com.orinj.attendance.ble
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.Context
+import android.os.ParcelUuid
+import android.util.Log
+import androidx.annotation.RequiresPermission
+import com.orinj.attendance.ble.message.MessageJSONable
+import com.orinj.attendance.ble.request.peripheric.AuthRequest
+import com.orinj.attendance.ble.request.peripheric.DeleteAck
+import com.orinj.attendance.ble.request.central.LaptopAnnounce
+import com.orinj.attendance.ble.request.peripheric.AutoSyncStart
+import com.orinj.attendance.ble.request.peripheric.AutoSyncStop
+import com.orinj.attendance.ble.response.central.AuthAck
+import com.orinj.attendance.ble.response.central.AutoSyncAck
+import com.orinj.attendance.ble.response.central.DeleteAckResponse
+import com.orinj.attendance.ble.response.central.SyncReply
+import com.orinj.attendance.ble.response.central.toEntity
+import com.orinj.attendance.persistence.LocalDatabase
+import com.orinj.attendance.persistence.OfflineDataRepository
+import com.orinj.attendance.persistence.entity.Attendance
+import com.orinj.attendance.persistence.entity.Card
+import com.orinj.attendance.persistence.entity.Course
+import com.orinj.attendance.persistence.entity.Student
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
+import com.orinj.attendance.utils.Constants
+import com.orinj.attendance.utils.datastore
+import com.orinj.attendance.utils.setPreferencesSyncTimestamp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.util.UUID
+import kotlin.reflect.KClass
+
+object BleManager {
+    val TAG = "BleManager"
+
+    private val _bleState = MutableStateFlow(BleConnectorViewModel.DEFAULT_BLE_STATE)
+    val bleState = _bleState.asStateFlow()
+
+    private val _isAutoSyncEnabled = MutableStateFlow(BleConnectorViewModel.DEFAULT_AUTO_SYNC)
+    val isAutoSyncEnabled = _isAutoSyncEnabled.asStateFlow()
+
+    private val _isProcessingAutoSync = MutableStateFlow(BleConnectorViewModel.DEFAULT_AUTO_SYNC_PROCESSING)
+    val isProcessingAutoSync = _isProcessingAutoSync.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(BleConnectorViewModel.DEFAULT_IS_SYNCING)
+    val isSyncing = _isSyncing.asStateFlow()
+
+    private var methods: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>? = null
+    private var appId: String? = null
+
+    private var bluetoothManager: BluetoothManager? = null
+    private var bluetoothAdapter: BluetoothAdapter? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var gattServer: BluetoothGattServer? = null
+    private var bleWorker: BleBackgroundWorker? = null
+
+    private val SERVICE_UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+    private val CHARACTERISTIC_UUID_RX = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+    private val CHARACTERISTIC_UUID_TX = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
+    private val parcelServiceUuid = ParcelUuid(SERVICE_UUID)
+
+    private var connectedDevice: BluetoothDevice? = null
+
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            super.onStartSuccess(settingsInEffect)
+
+            Log.d(TAG, "Successfully started advertiser")
+            setBleState(BleConnectorViewModel.BLE_STATE_ADVERTISE)
+        }
+
+        override fun onStartFailure(errorCode: Int) {
+            super.onStartFailure(errorCode)
+
+            Log.w(TAG, "Failed to start advertiser - code: $errorCode")
+            setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+        }
+    }
+
+    private val serverCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            super.onServiceAdded(status, service)
+
+            Log.d(TAG, "Added service - ${service?.uuid}")
+
+            gattServer?.services?.forEach { svc ->
+                Log.d(TAG, "SVC ${svc.uuid}")
+                svc.characteristics.forEach { ch ->
+                    Log.d(TAG, "  CHAR ${ch.uuid} props=${ch.properties} perms=${ch.permissions}")
+                }
+            }
+
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                bleWorker = BleBackgroundWorker(
+                    methods = methods!!,
+                    gattServer = gattServer!!,
+                    serviceUuid = SERVICE_UUID,
+                    characteristicUuid = CHARACTERISTIC_UUID_TX,
+                    appId = appId!!,
+                )
+
+                startAdvertising()
+            }
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
+            super.onConnectionStateChange(device, status, newState)
+
+            if (device == null) return
+
+            Log.d(TAG, "status GATT_SUCCESS: ${status == BluetoothGatt.GATT_SUCCESS}")
+            Log.d(TAG, "status: $status")
+            Log.d(TAG, "state: $newState")
+            Log.d(TAG, "mac: ${device.address}")
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    if (connectedDevice == device) return
+                    if (connectedDevice != null) {
+                        gattServer?.cancelConnection(device)
+                        return
+                    }
+                    Log.d(TAG, "Connected a device")
+
+                    setBleState(BleConnectorViewModel.BLE_STATE_CONNECTING)
+                    connectedDevice = device
+                    stopAdvertising()
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    Log.d(TAG, "Disconnected a device")
+                    if (connectedDevice == device) {
+                        setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+                        setIsSyncing(false)
+                        setAutoSync(false)
+                        connectedDevice = null
+                    }
+                }
+            }
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice?,
+            requestId: Int,
+            descriptor: BluetoothGattDescriptor?,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?
+        ) {
+            super.onDescriptorWriteRequest(
+                device,
+                requestId,
+                descriptor,
+                preparedWrite,
+                responseNeeded,
+                offset,
+                value
+            )
+
+            if (device == null) return
+
+            if (CCCD_UUID == descriptor?.uuid) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(
+                        device,
+                        requestId,
+                        BluetoothGatt.GATT_SUCCESS,
+                        offset,
+                        null //byteArrayOf(0x00.toByte())
+                    )
+                }
+            } else {
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED,
+                    offset,
+                    null
+                )
+            }
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onDescriptorReadRequest(
+            device: BluetoothDevice?,
+            requestId: Int,
+            offset: Int,
+            descriptor: BluetoothGattDescriptor?
+        ) {
+            super.onDescriptorReadRequest(device, requestId, offset, descriptor)
+
+            if (device == null) return
+
+            if (CCCD_UUID == descriptor?.uuid) {
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_SUCCESS,
+                    offset,
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                )
+            } else {
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED,
+                    offset,
+                    null
+                )
+            }
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice?,
+            requestId: Int,
+            offset: Int,
+            characteristic: BluetoothGattCharacteristic?
+        ) {
+            super.onCharacteristicReadRequest(device, requestId, offset, characteristic)
+
+            Log.d(TAG, "r: $requestId, of: $offset, ch: ${characteristic?.service?.uuid}")
+
+            if (device == null) return
+
+            if (characteristic?.uuid != CHARACTERISTIC_UUID_TX) {
+                Log.w(TAG, "Tried reading unavailable characteristic - ${characteristic?.uuid}")
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED,
+                    offset,
+                    null
+                )
+            }
+
+            gattServer?.sendResponse(
+                device,
+                requestId,
+                BluetoothGatt.GATT_SUCCESS,
+                offset,
+                null
+            )
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice?,
+            requestId: Int,
+            characteristic: BluetoothGattCharacteristic?,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?
+        ) {
+            super.onCharacteristicWriteRequest(
+                device,
+                requestId,
+                characteristic,
+                preparedWrite,
+                responseNeeded,
+                offset,
+                value
+            )
+
+            if (device == null) return
+
+            if (characteristic == null || characteristic.uuid != CHARACTERISTIC_UUID_RX) {
+                Log.w(TAG, "Tried writing unavailable characteristic - ${characteristic?.uuid}")
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED,
+                    offset,
+                    null
+                )
+            }
+
+            if (responseNeeded) {
+                Log.d(TAG, "Sent back response in CharacteristicWriteRequest()")
+                gattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_SUCCESS,
+                    offset,
+                    null
+                )
+            }
+
+            val jsonString = value?.decodeToString()
+            Log.d(TAG, "r=$requestId, ch=${characteristic?.uuid}, pw=$preparedWrite, rn=$responseNeeded, of=$offset, v=$jsonString")
+
+            bleWorker?.handleRequest(device, offset, value)
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
+            super.onNotificationSent(device, status)
+
+            if (device == null) return
+
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.d(TAG, "Successfully sent notification")
+            } else {
+                Log.w(TAG, "Failed to send notification")
+            }
+        }
+    }
+
+    suspend fun init(context: Context) {
+        // For `BleManager`
+        appId = context.datastore.data.map { preferences -> preferences[Constants.Preferences.APP_ID] }.first()
+        bluetoothManager = context.getSystemService(BluetoothManager::class.java)
+        bluetoothAdapter = bluetoothManager?.adapter
+        advertiser = bluetoothAdapter?.bluetoothLeAdvertiser
+
+        if (bluetoothAdapter == null) Log.w(TAG, "BluetoothAdapter is null")
+        if (advertiser == null) Log.w(TAG, "bluetoothLeAdvertiser is null")
+
+        // For `BleBackgroundWorker`
+        val db = LocalDatabase.getDatabase(context)
+        val dataRepository = OfflineDataRepository(
+            db.cardDao(),
+            db.studentDao(),
+            db.attendanceDao(),
+            db.courseDao(),
+            db.sessionDao(),
+            db.attendanceCountDao()
+        )
+
+        // Auth
+        methods = mapOf(
+            LaptopAnnounce::class to { _ ->
+                try {
+                    sendMessage(AuthRequest(deviceId = appId!!))
+                } catch (_: SecurityException) { }
+            },
+            AuthAck::class to { _ ->
+                setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
+            },
+            SyncReply::class to { m ->
+                val msg = m as SyncReply
+
+                runBlocking {
+                    if (msg.fullResyncRequired) {
+                        launch {
+                            dataRepository.deleteAllCourses()
+                            dataRepository.deleteAllStudents()
+                        }
+                    } else {
+                        launch {
+                            Log.d(TAG, "rejecting att and reg - START")
+                            msg.rejectedAttendances.forEach {
+                                dataRepository.deleteAttendance(
+                                    Attendance(
+                                        id = it,
+                                        sessionId = "",
+                                        studentId = ""
+                                    )
+                                )
+                            }
+                            msg.rejectedRegistrations.forEach {
+                                dataRepository.deleteCard(
+                                    Card(
+                                        rfid = it,
+                                        studentId = ""
+                                    )
+                                )
+                            }
+                            Log.d(TAG, "rejecting att and reg - DONE")
+                        }
+
+                        launch {
+                            Log.d(TAG, "deleting tombstones - START")
+                            msg.tombstones.classes.forEach {
+                                dataRepository.deleteCourse(
+                                    Course(
+                                        id = it,
+                                        subject = "",
+                                        type = "",
+                                        room = "",
+                                        weekParity = null,
+                                        startInHours = 0,
+                                        duration = 0,
+                                    )
+                                )
+                            }
+                            msg.tombstones.rfids.forEach {
+                                dataRepository.deleteCard(
+                                    Card(
+                                        rfid = it,
+                                        studentId = ""
+                                    )
+                                )
+                            }
+                            msg.tombstones.students.forEach {
+                                dataRepository.deleteStudent(
+                                    Student(
+                                        serial = it,
+                                        name = "",
+                                        faculty = ""
+                                    )
+                                )
+                            }
+                            Log.d(TAG, "deleting tombstones - DONE")
+                        }
+                    }
+
+                    launch {
+                        msg.serverUpdates.classes.forEach {
+                            dataRepository.upsertCourse(it.toEntity())
+                        }
+                        msg.serverUpdates.students.forEach {
+                            dataRepository.upsertStudent(it.toEntity())
+                        }
+                        msg.serverUpdates.rfids.forEach {
+                            dataRepository.upsertCard(it.toEntity())
+                        }
+
+                        msg.attendanceMetrics.forEach { (serial, metricsByCourse) ->
+                            metricsByCourse.forEach { (course, metrics) ->
+                                dataRepository.upsertAttendanceCount(metrics.toEntity(serial, course))
+                            }
+                        }
+                    }
+                }
+
+                runBlocking {
+                    setPreferencesSyncTimestamp(context, msg.serverTimestamp)
+                }
+
+                try {
+                    sendMessage(
+                        DeleteAck.fromData(
+                            classes = msg.tombstones.classes,
+                            students = msg.tombstones.students,
+                            rfids = msg.tombstones.rfids,
+                        )
+                    )
+                } catch(_: SecurityException) { }
+            },
+            DeleteAckResponse::class to {
+                setIsSyncing(false)
+            },
+            AutoSyncAck::class to { m ->
+                val msg = m as AutoSyncAck
+
+                setAutoSync(msg.autoSync)
+                setAutoSyncProcessing(false)
+            }
+        )
+    }
+
+    fun canAdvertise(): Boolean = bluetoothAdapter?.isEnabled == true
+            && advertiser != null
+            && _bleState.value != BleConnectorViewModel.BLE_STATE_CONNECTING
+            && _bleState.value != BleConnectorViewModel.BLE_STATE_CONNECTED
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun sendMessage(message: MessageJSONable): Boolean {
+        if (connectedDevice == null) return false
+
+        bleWorker?.sendRequest(connectedDevice!!, message) ?: return false
+        return true
+    }
+
+    fun startAdvertising() {
+        if (!canAdvertise()) return
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setConnectable(true)
+            .setTimeout(0)
+            .build()
+
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(parcelServiceUuid)
+            .build()
+
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .build()
+
+        try {
+            advertiser?.startAdvertising(settings, data, scanResponse, advertiseCallback)
+        } catch (e: SecurityException) {
+            e.message?.let { Log.e(TAG, it) }
+        }
+    }
+
+    fun stopAdvertising() {
+        try {
+            advertiser?.stopAdvertising(advertiseCallback)
+        } catch (e: SecurityException) {
+            e.message?.let { Log.e(TAG, it) }
+        }
+        if (_bleState.value != BleConnectorViewModel.BLE_STATE_CONNECTING) {
+            setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+        }
+
+        Log.d(TAG, "Advertising stopped")
+    }
+
+    fun startGattServer(context: Context) {
+        Log.d(TAG, "Starting GATT server")
+
+        if (gattServer != null) {
+            startAdvertising()
+            return
+        }
+
+        Log.d(TAG, "Initializing GATT server")
+        try {
+            val characteristicRx = BluetoothGattCharacteristic(
+                CHARACTERISTIC_UUID_RX,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or
+                        BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE
+            )
+
+            val descriptorTx = BluetoothGattDescriptor(
+                CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or
+                        BluetoothGattDescriptor.PERMISSION_WRITE
+            )
+            val characteristicTx = BluetoothGattCharacteristic(
+                CHARACTERISTIC_UUID_TX,
+                BluetoothGattCharacteristic.PROPERTY_READ or
+                        BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_READ
+            ).apply { addDescriptor(descriptorTx) }
+
+            val service = BluetoothGattService(
+                SERVICE_UUID,
+                BluetoothGattService.SERVICE_TYPE_PRIMARY
+            ).apply {
+                addCharacteristic(characteristicRx)
+                addCharacteristic(characteristicTx)
+            }
+
+            gattServer = bluetoothManager?.openGattServer(context, serverCallback)?.apply {
+                clearServices()
+                addService(service)
+            }
+        } catch (e: SecurityException) {
+            e.message?.let { Log.e(TAG, it) }
+        }
+    }
+
+    fun stopGattServer() {
+        Log.d(TAG, "Stopping GATT server")
+
+        disconnectDevice()
+        try {
+            gattServer?.close().let { bleWorker = null }
+            gattServer = null
+            bleWorker = null
+        } catch (e: SecurityException) {
+            e.message?.let { Log.e(TAG, it) }
+        }
+
+        setBleState(BleConnectorViewModel.BLE_STATE_DISCONNECTED)
+    }
+
+    fun disconnectDevice() {
+        Log.d(TAG, "Disconnecting device")
+
+        connectedDevice?.let { it ->
+            Log.d(TAG, "Changing device flags")
+
+            try {
+                Log.d(TAG, "Canceling device connection from server")
+
+                bleWorker?.disconnectDevice(it)
+            } catch (e: SecurityException) {
+                e.message?.let { Log.e(TAG, it) }
+            }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun startAutoSync() {
+        sendMessage(AutoSyncStart())
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun stopAutoSync() {
+        sendMessage(AutoSyncStop())
+    }
+
+    fun setBleState(newState: Int) {
+        _bleState.value = newState
+    }
+
+    fun setIsSyncing(newState: Boolean) {
+        _isSyncing.value = newState
+    }
+
+    fun setAutoSync(newState: Boolean) {
+        _isAutoSyncEnabled.value = newState
+    }
+
+    fun setAutoSyncProcessing(newState: Boolean) {
+        _isProcessingAutoSync.value = newState
+    }
+}

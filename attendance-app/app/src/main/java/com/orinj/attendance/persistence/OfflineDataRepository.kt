@@ -33,6 +33,8 @@ class OfflineDataRepository(
 
     override suspend fun updateCard(card: Card) = cardDao.update(card.copy(updatedAt = getUtcNow()))
 
+    override suspend fun upsertCard(card: Card) = cardDao.upsert(card)
+
     override suspend fun deleteCard(card: Card) = cardDao.delete(card)
 
     override fun getCardWithStudent(rfid: String): Flow<Map<Card, Student>> = cardDao.getCardWithStudent(rfid)
@@ -56,13 +58,19 @@ class OfflineDataRepository(
 
     override suspend fun updateStudent(student: Student) = studentDao.update(student.copy(updatedAt = getUtcNow()))
 
+    override suspend fun upsertStudent(student: Student) = studentDao.upsert(student)
+
     override suspend fun deleteStudent(student: Student) = studentDao.delete(student)
+
+    override suspend fun deleteAllStudents() = studentDao.deleteAllStudents()
 
     override fun getStudent(serial: String) = studentDao.getStudentById(serial)
 
     override fun getStudentEntries(serial: String): Flow<List<Student>> = studentDao.getStudentEntriesBySerial(serial)
 
     override fun getAllStudentsWithFaculty(): Flow<Map<String, List<Student>>> = studentDao.getAllStudentsWithFaculty()
+
+    override fun getStudentsWithCardAfterTimestamp(timestamp: Long): Flow<Map<Student, List<Card>>> = studentDao.getStudentsWithCardAfterTimestamp(timestamp)
 
     // Attendance operations
     override suspend fun insertAttendance(attendance: Attendance): Long = attendanceDao.insert(attendance)
@@ -71,21 +79,29 @@ class OfflineDataRepository(
 
     override suspend fun deleteAttendance(attendance: Attendance) = attendanceDao.delete(attendance)
 
+    override fun getAttendancesAfterTimestamp(timestamp: Long): Flow<List<Attendance>> = attendanceDao.getAttendancesAfterTimestamp(timestamp)
+
     // Attendance count operations
     override suspend fun insertAttendanceCount(attendanceCount: AttendanceCount): Long = attendanceCountDao.insert(attendanceCount)
 
     override suspend fun updateAttendanceCount(attendanceCount: AttendanceCount) = attendanceCountDao.update(attendanceCount.copy(updatedAt = getUtcNow()))
 
+    override suspend fun upsertAttendanceCount(attendanceCount: AttendanceCount) = attendanceCountDao.upsert(attendanceCount)
+
     override suspend fun deleteAttendanceCount(attendanceCount: AttendanceCount) = attendanceCountDao.delete(attendanceCount)
 
-    override fun getAllAttendanceCountsByStudentId(studentId: String): Flow<List<AttendanceCount>> = attendanceCountDao.getAllAttendanceCountsByStudentId(studentId)
+    override fun getAllAttendanceCountsByStudentId(serial: String): Flow<List<AttendanceCount>> = attendanceCountDao.getAllAttendanceCountsByStudentId(serial)
 
     // Course operations
     override suspend fun insertCourse(course: Course): Long = courseDao.insert(course)
 
     override suspend fun updateCourse(course: Course) = courseDao.update(course.copy(updatedAt = getUtcNow()))
 
+    override suspend fun upsertCourse(course: Course) = courseDao.upsert(course)
+
     override suspend fun deleteCourse(course: Course) = courseDao.delete(course)
+
+    override suspend fun deleteAllCourses() = courseDao.deleteAllCourses()
 
     override fun getCourse(id: String): Flow<Course> = courseDao.getCourse(id)
 
@@ -111,4 +127,6 @@ class OfflineDataRepository(
     override fun getAllSessions(): Flow<List<Session>> = sessionDao.getAllSessions()
 
     override fun getSessionsForCourse(courseId: String): Flow<List<Session>> = sessionDao.getSessionsForCourse(courseId)
+
+    override fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>> = sessionDao.getSessionsAfterTimestamp(timestamp)
 }

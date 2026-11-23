@@ -165,6 +165,19 @@ class StudentRegisteredEvent:
 
 
 @dataclass
+class StudentDeletedEvent:
+    """Emitted when a student profile is deleted."""
+    student_serial: str
+
+
+@dataclass
+class RfidDeletedEvent:
+    """Emitted when an RFID card tag is deleted / unassigned."""
+    rfid: str
+    student_serial: Optional[str] = None
+
+
+@dataclass
 class SyncCompletedEvent:
     """Emitted after a successful 2-phase sync handshake with the mobile app."""
     attendances_added: int
@@ -181,6 +194,7 @@ class DeviceConnectionEvent:
     is_connected: bool
     timestamp: int
     device_id: Optional[str] = None
+    display_name: Optional[str] = None
 
 
 @dataclass

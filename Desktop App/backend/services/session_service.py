@@ -6,6 +6,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from backend.core.events import (
+    ClassDeletedEvent,
     EventBus,
     SessionEndedEvent,
     SessionReopenedEvent,
@@ -47,6 +48,15 @@ class SessionService:
 
         self.selected_session_id: Optional[str] = None
         self.selected_session_updated_at: int = 0
+
+        self.event_bus.subscribe(ClassDeletedEvent, self._on_class_deleted)
+
+    def _on_class_deleted(self, event: ClassDeletedEvent) -> None:
+        """Automatically closes and cleans up active sessions when their parent class is deleted."""
+        sessions = self.session_repo.get_by_class_id(event.class_id, include_deleted=True)
+        for s in sessions:
+            if s.is_active or s.session_id == self.selected_session_id:
+                self.delete_session(s.session_id)
 
     def start_session(
         self, class_id: str, duration_hours: Optional[float] = None
@@ -220,18 +230,17 @@ class SessionService:
         active session with the soonest scheduled end time (or unselects if none remain).
         """
         session = self.session_repo.get_by_id(session_id, include_deleted=True)
-        if not session or session.pending_delete:
-            # Deduplicate: session is already marked pending delete or does not exist
+        if not session:
             return False
 
         now = get_current_epoch()
         was_selected = (self.selected_session_id == session_id)
         success = self.session_repo.mark_pending_delete(session_id, updated_at=now)
-        if success:
-            logger.debug("[SessionService] Session marked pending delete: id='%s'", session_id)
-            if was_selected:
-                self._fallback_select_next_active(exclude_session_id=session_id, timestamp=now)
-            self.event_bus.publish(SessionEndedEvent(session_id=session_id, ended_at=now))
+        if was_selected:
+            self._fallback_select_next_active(exclude_session_id=session_id, timestamp=now)
+        if session.is_active:
+            self.session_repo.close_session(session_id, close_time=now)
+        self.event_bus.publish(SessionEndedEvent(session_id=session_id, ended_at=now))
         return success
 
     def get_active_sessions(self) -> List[Dict[str, Any]]:

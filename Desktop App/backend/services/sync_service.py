@@ -12,6 +12,7 @@ from backend.database.repositories import (
     SessionRepository,
     StudentRepository,
     SubjectRepository,
+    SyncedDeviceRepository,
 )
 from backend.services.attendance_service import AttendanceService
 from backend.services.session_service import SessionService
@@ -44,6 +45,7 @@ class SyncService:
         attendance_repo: AttendanceRepository,
         event_bus: EventBus,
         subject_repo: Optional[SubjectRepository] = None,
+        device_repo: Optional[SyncedDeviceRepository] = None,
     ):
         self.session_service = session_service
         self.attendance_service = attendance_service
@@ -53,10 +55,74 @@ class SyncService:
         self.attendance_repo = attendance_repo
         self.event_bus = event_bus
         self.subject_repo = subject_repo
+        self.device_repo = device_repo
 
     def process_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Processes Step 1 of the synchronization handshake."""
         now = get_current_epoch()
+        last_sync = payload.get("last_sync_timestamp", 0)
+        device_id = payload.get("device_id")
+        device_name = payload.get("device_name")
+
+        # 0. Check Multi-Device Tracking & 30-day eviction for full_resync_required upfront
+        active_cutoff = now - (30 * 86400)
+        full_resync_required = False
+
+        if self.device_repo and device_id:
+            dev = self.device_repo.get_device(device_id)
+            if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
+                full_resync_required = True
+            elif last_sync > 0 and last_sync < active_cutoff:
+                full_resync_required = True
+        elif last_sync > 0 and last_sync < active_cutoff:
+            full_resync_required = True
+
+        if self.device_repo and device_id:
+            self.device_repo.upsert_device_sync(
+                device_id=device_id,
+                device_name=device_name,
+                last_sync_timestamp=now,
+            )
+
+        # When a full resync is required, query with effective timestamp 0 to dump the complete active master DB
+        effective_sync_ts = 0 if full_resync_required else last_sync
+
+        def _strip_pending_delete(d: Dict[str, Any]) -> Dict[str, Any]:
+            res = dict(d)
+            res.pop("pending_delete", None)
+            return res
+
+        # Snapshot server delta updates & active tombstones BEFORE applying phone's inbound modifications
+        # (Prevents echoing inbound students, classes, or RFIDs back in server_updates, omits subjects,
+        # completely strips pending_delete field, and strictly excludes soft-deleted items from updates)
+        updated_classes = [
+            _strip_pending_delete(c.to_dict())
+            for c in self.class_repo.get_modified_since(effective_sync_ts)
+            if not c.pending_delete
+        ]
+        updated_students = [
+            _strip_pending_delete(s.to_dict())
+            for s in self.student_repo.get_modified_since(effective_sync_ts)
+            if not s.pending_delete
+        ]
+        updated_rfids = [
+            _strip_pending_delete(r.to_dict())
+            for r in self.student_repo.get_modified_rfids_since(effective_sync_ts)
+            if not r.pending_delete
+        ]
+
+        if full_resync_required:
+            tombstones_to_delete = {
+                "classes": [],
+                "students": [],
+                "rfids": [],
+            }
+        else:
+            tombstones_to_delete = {
+                "classes": self.class_repo.get_pending_deletion_ids(),
+                "students": self.student_repo.get_pending_deletion_serials(),
+                "rfids": self.student_repo.get_pending_deletion_rfids(),
+            }
 
         # 1. Ingest Offline Sessions Uploaded by Phone
         sessions_in = payload.get("sessions", [])
@@ -105,93 +171,92 @@ class SyncService:
                     )
                     sessions_accepted += 1
 
-        # 2. Process Student Profile Edits (Name and Faculty only, serial immutable)
-        modified = payload.get("modified_entries", {})
-        for st in modified.get("students", []):
-            serial_val = st.get("student_serial_number") or st.get("student_serial")
-            if not serial_val:
-                continue
-            existing_st = self.student_repo.get_student_by_serial(serial_val, include_deleted=True)
-            if existing_st and not existing_st.pending_delete:
-                if st.get("updated_at", 0) > existing_st.updated_at:
-                    self.student_repo.update_student_profile(
-                        serial=serial_val,
-                        name=st.get("student_name", existing_st.student_name),
-                        faculty=st.get("faculty", existing_st.faculty),
-                        updated_at=st.get("updated_at", now),
-                    )
-
-        # 3. Ingest Offline New Student Registrations (First-Write-Wins on RFID)
+        # 2. Ingest Students (Unified Upsert for Registrations & Profile Edits)
         rejected_registrations = []
-        new_students = payload.get("new_students", []) or modified.get("new_students", [])
-        for st in new_students:
-            rfid = (st.get("rfid") or st.get("RFID") or "").strip()
+        if "students" in payload:
+            target_students = payload.get("students", [])
+        else:
+            # Backward-compatibility fallback for legacy payloads
+            modified = payload.get("modified_entries", {})
+            legacy_news = payload.get("new_students", []) or modified.get("new_students", [])
+            legacy_edits = modified.get("students", [])
+            target_students = legacy_news + legacy_edits
+
+        for st in target_students:
             serial = (st.get("student_serial_number") or st.get("student_serial") or "").strip()
             name = (st.get("student_name") or "").strip()
             faculty = (st.get("faculty") or "").strip()
+            st_updated = st.get("updated_at", now)
+            st_created = st.get("created_at", st_updated)
 
-            if not rfid or not serial:
+            # Normalize RFIDs: supports both 'rfids: List[str]' and fallback 'rfid: str'
+            raw_rfids = st.get("rfids")
+            if isinstance(raw_rfids, list):
+                card_list = [str(r).strip() for r in raw_rfids if str(r).strip()]
+            else:
+                single_rfid = (st.get("rfid") or st.get("RFID") or "").strip()
+                card_list = [single_rfid] if single_rfid else []
+
+            if not serial:
                 continue
 
-            # Check 1: First-Write-Wins on RFID
-            existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
-            if existing_card_owner:
-                if existing_card_owner.student_serial_number != serial:
-                    # RFID already mapped to a different student: REJECT!
-                    rejected_registrations.append({
-                        "rfid": rfid,
-                        "student_serial": serial,
-                        "student_name": name,
-                        "reason": f"RFID '{rfid}' already belongs to student {existing_card_owner.student_name} ({existing_card_owner.student_serial_number}).",
-                    })
-                    continue
-                else:
-                    # Card already assigned to this exact student
-                    continue
+            existing_st = self.student_repo.get_student_by_serial(serial, include_deleted=True)
 
-            # Check 2: Serial matches an existing student -> Attach RFID to existing serial
-            existing_student = self.student_repo.get_student_by_serial(serial, include_deleted=False)
-            if existing_student:
-                card_rec = self.student_repo.get_rfid_record(rfid, include_deleted=True)
-                if not card_rec:
-                    self.student_repo.create_rfid(
-                        RFIDModel(
-                            rfid=rfid,
-                            student_serial_number=serial,
-                            created_at=st.get("updated_at", now),
-                            updated_at=st.get("updated_at", now),
-                            pending_delete=False,
-                        )
-                    )
-                elif card_rec.pending_delete:
-                    card_rec.pending_delete = False
-                    card_rec.updated_at = now
-                    card_rec.student_serial_number = serial
-                    self.student_repo._execute(
-                        "UPDATE RFIDs SET pending_delete = 0, updated_at = ?, student_serial_number = ? WHERE RFID = ?",
-                        (now, serial, rfid),
+            # Tombstone Protection: deleted students stay deleted
+            if existing_st and existing_st.pending_delete:
+                continue
+
+            # Upsert Student Profile
+            if existing_st:
+                # Existing student: update profile if newer (LWW)
+                if st_updated > existing_st.updated_at:
+                    self.student_repo.update_student_profile(
+                        serial=serial,
+                        name=name or existing_st.student_name,
+                        faculty=faculty or existing_st.faculty,
+                        updated_at=st_updated,
                     )
             else:
-                # Check 3: Brand new student + fresh RFID
+                # Brand new student: insert record
                 if name:
                     new_st_obj = StudentModel(
                         student_serial_number=serial,
                         student_name=name,
                         faculty=faculty or "General",
-                        created_at=st.get("updated_at", now),
-                        updated_at=st.get("updated_at", now),
+                        created_at=st_created,
+                        updated_at=st_updated,
                         pending_delete=False,
                     )
                     self.student_repo.create_student(new_st_obj)
+
+            # Process and attach each card in the received list
+            for rfid in card_list:
+                existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
+                if existing_card_owner:
+                    if existing_card_owner.student_serial_number != serial:
+                        # FWW: Card belongs to another student (record RFID string in rejected_registrations)
+                        if rfid not in rejected_registrations:
+                            rejected_registrations.append(rfid)
+                        continue
+                    else:
+                        # Already bound to this student
+                        continue
+
+                card_rec = self.student_repo.get_rfid_record(rfid, include_deleted=True)
+                if not card_rec:
+                    # Fresh new card for this student
                     self.student_repo.create_rfid(
                         RFIDModel(
                             rfid=rfid,
                             student_serial_number=serial,
-                            created_at=st.get("updated_at", now),
-                            updated_at=st.get("updated_at", now),
+                            created_at=st_created,
+                            updated_at=st_updated,
                             pending_delete=False,
                         )
                     )
+                elif card_rec.pending_delete:
+                    # Tombstone Wins: offline sync must not resurrect soft-deleted card
+                    pass
 
         # 4. Ingest Uploaded Attendances & Filter Late Scans
         attendances_in = payload.get("attendances", [])
@@ -199,34 +264,21 @@ class SyncService:
         dropped_attendances = []
 
         for scan in attendances_in:
+            att_id = scan.get("attendance_id") or scan.get("id")
             sid = scan.get("session_id")
             scan_ts = scan.get("scan_time")
-            rfid = scan.get("scanned_rfid") or scan.get("rfid")
+            rfid = scan.get("scanned_rfid") or scan.get("rfid") or ""
             serial = scan.get("student_serial_number") or scan.get("student_serial")
 
-            if not rfid and serial:
-                rfid_cards = self.student_repo.get_by_serial(serial)
-                if rfid_cards:
-                    rfid = rfid_cards[0].RFID
-                else:
-                    rfid = f"SERIAL-{serial}"
+            # Fallback to serial / RFID string identifier only if phone omitted attendance_id
+            drop_id = str(att_id) if att_id is not None else (str(serial) if serial else str(rfid))
 
             session = self.session_repo.get_by_id(sid, include_deleted=True)
             if not session:
-                dropped_attendances.append({
-                    "student_serial": serial,
-                    "rfid": rfid,
-                    "scan_time": scan_ts,
-                    "reason": f"Session '{sid}' does not exist on server.",
-                })
+                dropped_attendances.append(drop_id)
             elif scan_ts > session.scheduled_end:
                 # Late Scan Dropper
-                dropped_attendances.append({
-                    "student_serial": serial,
-                    "rfid": rfid,
-                    "scan_time": scan_ts,
-                    "reason": f"Scan occurred at {scan_ts}, after session ended at {session.scheduled_end}.",
-                })
+                dropped_attendances.append(drop_id)
             else:
                 result = self.attendance_service.record_scan(
                     session_id=sid,
@@ -237,22 +289,10 @@ class SyncService:
                 )
                 if result.get("status") == "OK":
                     accepted_count += 1
+                else:
+                    dropped_attendances.append(drop_id)
 
-        # 5. Compile Server Updates & Active Tombstones (NO sessions/attendances sent to phone)
-        last_sync = payload.get("last_sync_timestamp", 0)
-        updated_subjects = [s.to_dict() for s in self.subject_repo.get_modified_since(last_sync) if not s.pending_delete] if self.subject_repo else []
-        updated_classes = [c.to_dict() for c in self.class_repo.get_modified_since(last_sync) if not c.pending_delete]
-        updated_students = [s.to_dict() for s in self.student_repo.get_modified_since(last_sync) if not s.pending_delete]
-        updated_rfids = [r.to_dict() for r in self.student_repo.get_modified_rfids_since(last_sync) if not r.pending_delete]
-
-        tombstones_to_delete = {
-            "subjects": self.subject_repo.get_pending_deletion_names() if self.subject_repo else [],
-            "classes": self.class_repo.get_pending_deletion_ids(),
-            "students": self.student_repo.get_pending_deletion_serials(),
-            "rfids": self.student_repo.get_pending_deletion_rfids(),
-        }
-
-        # 6. Calculate Student Attendance Metrics (Option A)
+        # 5. Calculate Student Attendance Metrics (Option A)
         attendance_metrics = self.attendance_repo.get_all_student_attendance_metrics()
 
         logger.debug(
@@ -263,6 +303,17 @@ class SyncService:
             len(rejected_registrations),
         )
 
+        # Publish SyncCompletedEvent so desktop UI views refresh live on SYNC_PUSH
+        if self.event_bus:
+            self.event_bus.publish(
+                SyncCompletedEvent(
+                    attendances_added=accepted_count,
+                    dropped_count=len(dropped_attendances),
+                    records_purged=0,
+                    timestamp=now,
+                )
+            )
+
         return {
             "status": "SUCCESS",
             "server_timestamp": now,
@@ -271,60 +322,70 @@ class SyncService:
             "dropped_attendances": dropped_attendances,
             "rejected_registrations": rejected_registrations,
             "server_updates": {
-                "subjects": updated_subjects,
                 "classes": updated_classes,
                 "students": updated_students,
                 "rfids": updated_rfids,
             },
             "tombstones_to_delete": tombstones_to_delete,
             "attendance_metrics": attendance_metrics,
+            "full_resync_required": full_resync_required,
         }
 
     def process_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
         Processes Step 2 of the synchronization handshake:
-        Permanently purges confirmed tombstones from the master SQLite DB.
+        Purges tombstones that have been safely acknowledged across all active devices.
+        Uses 30-day active window eviction to avoid blocking on abandoned devices.
         """
         confirmed = payload.get("deleted_confirmed", {})
+        device_id = payload.get("device_id")
+        now = get_current_epoch()
+
+        if self.device_repo and device_id:
+            self.device_repo.upsert_device_sync(device_id=device_id, last_sync_timestamp=now)
+
         purged_count = 0
 
-        if isinstance(confirmed, dict):
-            for item in confirmed.get("students", []):
-                if self.student_repo.hard_delete(item):
-                    purged_count += 1
-                elif self.student_repo.hard_delete_student(item):
-                    purged_count += 1
-            for rfid in confirmed.get("rfids", []):
-                if self.student_repo.hard_delete(rfid):
-                    purged_count += 1
-            for cid in confirmed.get("classes", []):
-                if self.class_repo.hard_delete(cid):
-                    purged_count += 1
-            for sname in confirmed.get("subjects", []):
-                if self.subject_repo and self.subject_repo.hard_delete(sname):
-                    purged_count += 1
-            for sid in confirmed.get("sessions", []):
-                if self.session_repo.hard_delete(sid):
-                    purged_count += 1
-            for aid in confirmed.get("attendances", []):
-                if self.attendance_repo.hard_delete(aid):
-                    purged_count += 1
-        elif isinstance(confirmed, list):
-            for item_id in confirmed:
-                if self.student_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.student_repo.hard_delete_student(item_id):
-                    purged_count += 1
-                elif self.class_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.subject_repo and self.subject_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.session_repo.hard_delete(item_id):
-                    purged_count += 1
-                elif self.attendance_repo.hard_delete(item_id):
-                    purged_count += 1
+        # Multi-device tombstone garbage collection:
+        # Determine the earliest sync timestamp among devices active within the last 30 days.
+        min_sync = None
+        if self.device_repo:
+            min_sync = self.device_repo.get_active_min_sync_timestamp(active_window_seconds=30 * 86400)
 
-        now = get_current_epoch()
+        if min_sync is not None:
+            # Purge tombstones that are older than or equal to min_sync (safe across all active devices)
+            if self.subject_repo:
+                purged_count += self.subject_repo.purge_tombstones_before(min_sync)
+            purged_count += self.class_repo.purge_tombstones_before(min_sync)
+            purged_count += self.student_repo.purge_tombstones_before(min_sync)
+        else:
+            # Fallback to immediate purge of confirmed items if device tracking is not active
+            # Confirmed tombstones only cover reference entities: students, rfids, classes
+            if isinstance(confirmed, dict):
+                for serial in confirmed.get("students", []):
+                    if self.student_repo.hard_delete_student(serial):
+                        purged_count += 1
+                for rfid in confirmed.get("rfids", []):
+                    if self.student_repo.hard_delete(rfid):
+                        purged_count += 1
+                for cid in confirmed.get("classes", []):
+                    if self.class_repo.hard_delete(cid):
+                        purged_count += 1
+                for sname in confirmed.get("subjects", []):
+                    if self.subject_repo and self.subject_repo.hard_delete(sname):
+                        purged_count += 1
+            elif isinstance(confirmed, list):
+                for item_id in confirmed:
+                    if self.student_repo.hard_delete_student(item_id):
+                        purged_count += 1
+                    elif self.student_repo.hard_delete(item_id):
+                        purged_count += 1
+                    elif self.class_repo.hard_delete(item_id):
+                        purged_count += 1
+                    elif self.subject_repo and self.subject_repo.hard_delete(item_id):
+                        purged_count += 1
+
+        logger.debug("[SyncService] Phase 2 DELETE_ACK completed: %d tombstones purged (min_sync=%s)", purged_count, min_sync)
         logger.debug("[SyncService] Phase 2 DELETE_ACK completed: %d tombstones purged", purged_count)
         self.event_bus.publish(
             SyncCompletedEvent(

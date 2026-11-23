@@ -1,42 +1,56 @@
 package com.orinj.attendance.ui.components.navigator
 
-import android.util.Log
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.asIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.orinj.attendance.ble.BleManager
+import com.orinj.attendance.ble.request.peripheric.SyncPush
 import com.orinj.attendance.persistence.DataRepository
 import com.orinj.attendance.persistence.LocalDatabase
 import com.orinj.attendance.persistence.OfflineDataRepository
 import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.ui.components.AttendanceSession
+import com.orinj.attendance.ui.components.BleConnector
 import com.orinj.attendance.ui.components.CourseSchedule
 import com.orinj.attendance.ui.components.MainMenu
 import com.orinj.attendance.ui.components.NfcAttendance
 import com.orinj.attendance.ui.components.NfcRegister
 import com.orinj.attendance.ui.components.StudentMenu
 import com.orinj.attendance.ui.components.viewmodel.AttendanceSessionViewModel
-import com.orinj.attendance.ui.components.viewmodel.CourseScheduleViewModel
+import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcAttendanceViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcRegisterViewModel
 import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.components.viewmodel.StudentMenuViewModel
+import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.getActivityOrNull
+import com.orinj.attendance.utils.getPreferencesSyncTimestamp
 import com.orinj.attendance.utils.getUtcNow
 import com.orinj.attendance.utils.makeToast
 import com.orinj.attendance.utils.toEntity
-import com.orinj.attendance.utils.toState
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
@@ -72,7 +86,8 @@ fun AppNavigator(
                 onNfcAttendance = { navController.navigate(NfcAttendanceRoute) },
                 onCourseSchedule = { navController.navigate(CourseScheduleRoute) },
                 onAttendanceSession = { navController.navigate(AttendanceSessionRoute) },
-                onStudentMenu = { navController.navigate(StudentMenuRoute) }
+                onStudentMenu = { navController.navigate(StudentMenuRoute) },
+                onBleConnector = { navController.navigate(BleConnectorRoute) }
             )
         }
 
@@ -141,7 +156,10 @@ fun AppNavigator(
                     dataRepository.getCardWithStudent(it.id)
                 } ?: flowOf(null)
             }.collectAsState(null)
-            Log.d("android-nfc", cardWithStudent.toString())
+
+            if (coursesWithActiveSessions.isEmpty()) {
+                attendanceViewModel.setSelectorState(true)
+            }
 
             DisposableEffect(Unit) {
                 onDispose {
@@ -182,51 +200,12 @@ fun AppNavigator(
         }
 
         composable<CourseScheduleRoute> {
-            val courseViewModel: CourseScheduleViewModel = viewModel(viewModelStoreOwner = activity)
-            val uiState by courseViewModel.uiState.collectAsState()
-            val isInForm by courseViewModel.isInForm.collectAsState()
-            val formPurpose by courseViewModel.formPurpose.asIntState()
-            val target by courseViewModel.targetCourse.collectAsState()
-
-            val coroutineScope = rememberCoroutineScope()
             val courses by remember {
                 dataRepository.getAllCourses()
             }.collectAsState(emptyList())
 
-            DisposableEffect(Unit) {
-                onDispose {
-                    courseViewModel.resetModel()
-                }
-            }
-
             CourseSchedule(
-                uiState = uiState,
                 courses = courses,
-                onOpenForm = { courseViewModel.setFormState(true) },
-                isInForm = isInForm,
-                formPurpose = formPurpose,
-                onValueChanged = courseViewModel::updateState,
-                onAcceptForm = {
-                    when (formPurpose) {
-                        CourseScheduleViewModel.INSERT -> coroutineScope.launch { dataRepository.insertCourse(uiState.toEntity()) }
-                        CourseScheduleViewModel.EDIT -> coroutineScope.launch { dataRepository.updateCourse(uiState.toEntity(target!!.id)) }
-                        CourseScheduleViewModel.DELETE -> coroutineScope.launch { dataRepository.deleteCourse(target!!) }
-                    }
-                    courseViewModel.resetModel()
-                },
-                onCancelForm = courseViewModel::resetModel,
-                onEditCourse = { course ->
-                    courseViewModel.setFormState(true)
-                    courseViewModel.setFormPurpose(CourseScheduleViewModel.EDIT)
-                    courseViewModel.updateState(course.toState())
-                    courseViewModel.setTarget(course)
-                },
-                onDeleteCourse = { course ->
-                    courseViewModel.setFormState(true)
-                    courseViewModel.setFormPurpose(CourseScheduleViewModel.DELETE)
-                    courseViewModel.updateState(course.toState())
-                    courseViewModel.setTarget(course)
-                },
             )
         }
 
@@ -288,6 +267,12 @@ fun AppNavigator(
                 } ?: flowOf(emptyList())
             }.collectAsState(emptyList())
 
+            DisposableEffect(Unit) {
+                onDispose {
+                    studentMenuViewModel.resetModel()
+                }
+            }
+
             StudentMenu(
                 uiState = uiState,
                 onValueChanged = studentMenuViewModel::updateState,
@@ -296,8 +281,115 @@ fun AppNavigator(
                 onAddStudents = { navController.navigate(NfcRegisterRoute) },
                 isDialogOpen = isDialogOpen,
                 onOpenDialog = { studentMenuViewModel.setDialog(true) },
-                onAcceptDialog = {}, // TODO: Maybe add some functionality here
                 onCancelDialog = studentMenuViewModel::resetModel
+            )
+        }
+
+        composable<BleConnectorRoute> {
+            val bleConnectorViewModel: BleConnectorViewModel = viewModel(viewModelStoreOwner = activity)
+            val hasPermissions by bleConnectorViewModel.hasPermissions.collectAsState()
+            val bleState by bleConnectorViewModel.bleState.collectAsState()
+            val isAutoSyncEnabled by bleConnectorViewModel.isAutoSyncEnabled.collectAsState()
+            val isProcessingAutoSync by bleConnectorViewModel.isProcessingAutoSync.collectAsState()
+            val isSyncing by bleConnectorViewModel.isSyncing.collectAsState()
+
+            val permissionsRequester = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) { permissions ->
+                bleConnectorViewModel.setHasPermissions(/*permissions.isNotEmpty() && */permissions.all { it.value })
+            }
+            val bluetoothActivator = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK) BleManager.startGattServer(context)
+            }
+
+            val coroutineScope = rememberCoroutineScope()
+
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                if (Constants.Permissions.RUNTIME_BLE_PERMISSIONS.all {
+                        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+                    }) {
+                    bleConnectorViewModel.setHasPermissions(true)
+                }
+            }
+
+            DisposableEffect(Unit) {
+                if (!hasPermissions) {
+                    permissionsRequester.launch(Constants.Permissions.RUNTIME_BLE_PERMISSIONS)
+                }
+
+                onDispose {
+                    bleConnectorViewModel.resetModel()
+                }
+            }
+
+            BleConnector(
+                hasPermissions = hasPermissions,
+                bleState = bleState,
+                onOpenSettings = {
+                    val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", activity.packageName, null)
+//                        flags = Intent.FLAG_ACTIVITY_NEW_TASK // Use this so Settings open in new window
+                    }
+                    activity.startActivity(settingsIntent)
+                },
+                onAdvertise = {
+                    if (bleState == BleConnectorViewModel.BLE_STATE_CONNECTED) {
+                        BleManager.disconnectDevice()
+                        // TODO: While disconnecting do something similar to `BLE_STATE_CONNECTING` ~ new state `BLE_STATE_DISCONNECTING`
+                    } else if (BleManager.canAdvertise()) {
+                        if (bleState != BleConnectorViewModel.BLE_STATE_ADVERTISE) {
+                            BleManager.startGattServer(context)
+                        } else {
+                            BleManager.stopAdvertising()
+                        }
+                    } else {
+                        val activateBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                        bluetoothActivator.launch(activateBtIntent)
+                    }
+                },
+                isAutoSyncEnabled = isAutoSyncEnabled,
+                isProcessingAutoSync = isProcessingAutoSync,
+                onToggleAutoSync = { value ->
+                    BleManager.setAutoSyncProcessing(true)
+
+                    if (value) {
+                        BleManager.startAutoSync()
+                    } else {
+                        BleManager.stopAutoSync()
+                    }
+                },
+                isSyncing = isSyncing,
+                onSync = {
+                    BleManager.setIsSyncing(true)
+
+                    coroutineScope.launch {
+                        val timestamp = getUtcNow()
+                        val syncTimestamp = getPreferencesSyncTimestamp(context)!!
+                        val sessionsAfterTimestamp = dataRepository.getSessionsAfterTimestamp(syncTimestamp).first()
+                        val attendancesAfterTimestamp = dataRepository.getAttendancesAfterTimestamp(syncTimestamp).first()
+                        val studentsWithCardAfterTimestamp = dataRepository.getStudentsWithCardAfterTimestamp(syncTimestamp).first()
+
+                        val result = BleManager.sendMessage(
+                            SyncPush.fromData(
+                                timestamp = syncTimestamp,
+                                sessions = sessionsAfterTimestamp,
+                                attendances = attendancesAfterTimestamp,
+                                students = studentsWithCardAfterTimestamp,
+                            )
+                        )
+
+                        if (!result) {
+                            makeToast(context, "Error syncing with central device")
+                            BleManager.setIsSyncing(false)
+                        } else {
+                            // TODO: Delete sessions and attendances after sending. Attendance delete after send, Session delete after send (if ended)
+                            attendancesAfterTimestamp.forEach { dataRepository.deleteAttendance(it) }
+                            sessionsAfterTimestamp.forEach { if (it.expiresAt <= timestamp) dataRepository.deleteSession(it) }
+                        }
+                    }
+                }
             )
         }
     }

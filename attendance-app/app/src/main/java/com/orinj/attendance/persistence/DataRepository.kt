@@ -15,6 +15,8 @@ interface DataRepository {
 
     suspend fun updateCard(card: Card)
 
+    suspend fun upsertCard(card: Card)
+
     suspend fun deleteCard(card: Card)
 
     fun getCardWithStudent(rfid: String): Flow<Map<Card, Student>>
@@ -30,9 +32,15 @@ interface DataRepository {
 
     suspend fun updateStudent(student: Student)
 
+    suspend fun upsertStudent(student: Student)
+
     suspend fun deleteStudent(student: Student)
 
+    suspend fun deleteAllStudents()
+
     suspend fun insertStudentAndCard(student: Student, card: Card): Long
+
+    fun getStudentsWithCardAfterTimestamp(timestamp: Long): Flow<Map<Student, List<Card>>>
 
     // Attendance methods
     suspend fun insertAttendance(attendance: Attendance): Long
@@ -41,22 +49,30 @@ interface DataRepository {
 
     suspend fun deleteAttendance(attendance: Attendance)
 
+    fun getAttendancesAfterTimestamp(timestamp: Long): Flow<List<Attendance>>
+
     // Attendance count methods
 
     suspend fun insertAttendanceCount(attendanceCount: AttendanceCount): Long
 
     suspend fun updateAttendanceCount(attendanceCount: AttendanceCount)
 
+    suspend fun upsertAttendanceCount(attendanceCount: AttendanceCount)
+
     suspend fun deleteAttendanceCount(attendanceCount: AttendanceCount)
 
-    fun getAllAttendanceCountsByStudentId(studentId: String): Flow<List<AttendanceCount>>
+    fun getAllAttendanceCountsByStudentId(serial: String): Flow<List<AttendanceCount>>
 
     // Course methods
     suspend fun insertCourse(course: Course): Long
 
     suspend fun updateCourse(course: Course)
 
+    suspend fun upsertCourse(course: Course)
+
     suspend fun deleteCourse(course: Course)
+
+    suspend fun deleteAllCourses()
 
     fun getCourse(id: String): Flow<Course>
 
@@ -82,4 +98,6 @@ interface DataRepository {
     fun getAllSessions(): Flow<List<Session>>
 
     fun getSessionsForCourse(courseId: String): Flow<List<Session>>
+
+    fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>>
 }
