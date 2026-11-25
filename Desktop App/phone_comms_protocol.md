@@ -52,9 +52,9 @@ sequenceDiagram
 
 ### 1.1 Physical & Virtual Transport Mechanics
 - **Transport Mediums**:
-  1. **Bluetooth Low Energy (BLE - Primary Production Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (Phone GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full architectural details and Kotlin implementation.
+  1. **Bluetooth Low Energy (BLE - Primary Production Transport)**: Custom Transparent UART GATT service (Service `0e262960-...`, RX `0e262961-...`, TX `0e262962-...`) using Central (Laptop) and Peripheral (Phone GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full architectural details and Kotlin implementation.
      - **Discovery & Click-to-Connect Architecture**:
-       - The Phone advertises the Nordic UART Service UUID (`6e400001-b5a3-f393-e0a9-e50e24dcca9e`) and optionally its local name. No custom manufacturer data or legacy markers are required, completely eliminating 31-byte legacy advertisement packet size constraints (such as `Legacy advertising data too big`).
+       - The Phone advertises the primary GATT Service UUID (`0e262960-ebfc-4437-9142-ae016b51a917`) and optionally its local name. No custom manufacturer data or legacy markers are required, completely eliminating 31-byte legacy advertisement packet size constraints (such as `Legacy advertising data too big`).
        - **Android BLE Advertiser Implementation**:
          ```kotlin
          val settings = AdvertiseSettings.Builder()
@@ -65,7 +65,7 @@ sequenceDiagram
 
          val data = AdvertiseData.Builder()
              .setIncludeDeviceName(true)
-             .addServiceUuid(ParcelUuid(UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")))
+             .addServiceUuid(ParcelUuid(UUID.fromString("0e262960-ebfc-4437-9142-ae016b51a917")))
              .build()
          ```
        - **Ready to Connect Discovery & Post-Handshake Classification**: When the Laptop's BLE transport detects the Phone advertising `COMMS_UUID`, it places the device into the **"Ready to connect"** section of the sidebar displaying its advertised local name (or `BLE Device (xx:xx)` if unnamed). The Laptop **never automatically connects** in the background. Connection is initiated explicitly when the operator clicks `+ Connect`.
@@ -945,7 +945,7 @@ sequenceDiagram
     participant L as Laptop App
 
     Note over P,L: Step 0: BLE Discovery & Operator Click-to-Connect
-    Note over P: Phone advertises NUS Service UUID (COMMS_UUID)
+    Note over P: Phone advertises primary GATT Service UUID (COMMS_UUID)
     Note over L: Laptop discovers peripheral into "Ready to connect";<br/>Operator clicks "+ Connect" -> establishes link layer & sends LAPTOP_ANNOUNCE
 
     Note over P,L: Step 1: Decoupled Authentication Handshake
