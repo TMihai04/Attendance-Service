@@ -285,7 +285,7 @@ class BLEManager:
             if "[BUSY]" in name.upper() or "BUSY" in name.upper():
                 is_busy = True
 
-            # All devices advertising NUS initially fall into 'Ready to connect'
+            # All devices advertising COMMS_UUID initially fall into 'Ready to connect'
             prev_name = self.discovered_devices.get(addr, {}).get("name")
             friendly_name = name if (name and name != addr) else (prev_name or (f"BLE Device ({addr[-5:]})" if len(addr) >= 5 else "BLE Device"))
 
