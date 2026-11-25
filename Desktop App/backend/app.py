@@ -2,6 +2,7 @@
 
 import logging
 import signal
+import sqlite3
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,6 +20,7 @@ from backend.core.events import (
     SessionSelectedEvent,
     StudentDeletedEvent,
     StudentRegisteredEvent,
+    StudentUpdatedEvent,
     SubjectDeletedEvent,
     SubjectUpdatedEvent,
 )
@@ -65,7 +67,6 @@ class AttendanceApp:
         self.scan_interval = scan_interval
         self.is_running = False
         self._provisioned_session_ports: Dict[str, List[str]] = {}
-        self._pending_esp_sessions: Dict[str, Optional[str]] = {}
 
         # 1. Database & Repositories Layer
         self.db_conn = DatabaseConnection(self.db_path)
@@ -110,7 +111,6 @@ class AttendanceApp:
             timetable_service=self.timetable_service,
             sync_service=self.sync_service,
         )
-        self.dispatcher.session_resolver = self._resolve_esp_conn_session
 
         if self.enable_serial:
             self.serial_manager: Optional[SerialManager] = SerialManager(
@@ -135,6 +135,7 @@ class AttendanceApp:
         self.event_bus.subscribe(SessionEndedEvent, self._on_session_ended)
         self.event_bus.subscribe(ScanReceivedEvent, self._on_scan_received)
         self.event_bus.subscribe(StudentRegisteredEvent, self._on_student_registered)
+        self.event_bus.subscribe(StudentUpdatedEvent, self._on_student_updated)
         self.event_bus.subscribe(StudentDeletedEvent, self._on_student_deleted)
         self.event_bus.subscribe(RfidDeletedEvent, self._on_rfid_deleted)
         self.event_bus.subscribe(AttendanceDeletedEvent, self._on_attendance_deleted)
@@ -244,62 +245,37 @@ class AttendanceApp:
                 disconnected = True
         return disconnected
 
-    def connect_to_esp(self, address_or_port: str) -> bool:
-        """Connects to a specific discovered BLE ESP32."""
+    def connect_device(self, address_or_port: str) -> bool:
+        """Connects to any discovered BLE device."""
         if self.ble_manager:
-            return self.ble_manager.connect_to_esp(address_or_port)
+            return self.ble_manager.connect_device(address_or_port)
         return False
 
+    def connect_to_esp(self, address_or_port: str) -> bool:
+        """Connects to a specific discovered BLE device (backward-compatible alias)."""
+        return self.connect_device(address_or_port)
+
+    def connect_to_phone(self, address_or_port: str) -> bool:
+        """Connects to a specific discovered BLE device (backward-compatible alias)."""
+        return self.connect_device(address_or_port)
+
+    def get_discovered_devices(self) -> List[Dict[str, Any]]:
+        """Returns metadata for all nearby discovered devices ready to connect."""
+        if self.ble_manager:
+            return self.ble_manager.get_discovered_devices()
+        return []
+
     def get_discovered_esps(self) -> List[Dict[str, Any]]:
-        """Returns metadata for all nearby discovered ESP32 devices."""
+        """Returns metadata for all nearby discovered devices (backward-compatible alias)."""
         if self.ble_manager:
             return self.ble_manager.get_discovered_esps()
         return []
 
-    def set_pending_esp_session(self, address_or_port: str, session_id: Optional[str]) -> None:
-        """Registers the active session (or None for Idle) to assign to an ESP on connect."""
-        if address_or_port:
-            key = str(address_or_port).strip().upper()
-            self._pending_esp_sessions[key] = session_id
-            logger.info(f"[Orchestrator] Registered pending session for ESP '{key}': {session_id}")
-
-    def get_pending_esp_session(self, address_or_port: str) -> Tuple[bool, Optional[str]]:
-        """Checks if a pending session is registered for the device."""
-        if not address_or_port:
-            return False, None
-        key = str(address_or_port).strip().upper()
-        if key in self._pending_esp_sessions:
-            return True, self._pending_esp_sessions[key]
-        return False, None
-
-    def consume_pending_esp_session(self, address_or_port: str) -> Tuple[bool, Optional[str]]:
-        """Consumes and returns (has_pending, session_id) for the device."""
-        if not address_or_port:
-            return False, None
-        key = str(address_or_port).strip().upper()
-        if key in self._pending_esp_sessions:
-            sid = self._pending_esp_sessions.pop(key)
-            return True, sid
-        return False, None
-
-    def _resolve_esp_conn_session(self, payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
-        """
-        Resolves which session an ESP should receive in CONN_ACK.
-        Checks pending sessions registered by address, port, or device_id.
-        Returns (has_explicit_session, session_id or None).
-        """
-        candidates = [
-            payload.get("address"),
-            payload.get("port"),
-            payload.get("device_id"),
-        ]
-        for cand in candidates:
-            if cand:
-                has_pending, sid = self.consume_pending_esp_session(str(cand))
-                if has_pending:
-                    return True, sid
-        # If no pending session was explicitly registered, default to None (Idle)
-        return True, None
+    def get_discovered_phones(self) -> List[Dict[str, Any]]:
+        """Returns metadata for all nearby discovered devices (backward-compatible alias)."""
+        if self.ble_manager:
+            return self.ble_manager.get_discovered_phones()
+        return []
 
     def unbind_session_from_device(self, port: str) -> bool:
         """
@@ -485,9 +461,11 @@ class AttendanceApp:
         if not self.serial_manager and not self.ble_manager:
             return
 
+        rfids = self.student_repo.get_rfids_for_student(event.student_serial)
         payload_phone = {
             "action": "STUDENT_UPDATED",
             "rfid": event.rfid,
+            "rfids": rfids,
             "student_serial": event.student_serial,
             "student_name": event.student_name,
             "faculty": event.faculty,
@@ -498,11 +476,43 @@ class AttendanceApp:
             self.ble_manager.send_to_device("PHONE", payload_phone)
 
         # For ESP32: strictly student_serial and its rfids (no PII)
-        rfids = self.student_repo.get_rfids_for_student(event.student_serial)
         payload_esp = {
             "action": "STUDENT_UPDATED",
             "student_serial": event.student_serial,
             "rfids": rfids,
+        }
+        if self.serial_manager:
+            self.serial_manager.send_to_device("ESP32", payload_esp)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("ESP32", payload_esp)
+
+    def _on_student_updated(self, event: StudentUpdatedEvent) -> None:
+        """
+        Pushes student profile/card updates to connected Phones (with AUTO_SYNC enabled)
+        and to connected ESP32 scanners (strictly serial and rfids).
+        """
+        if not self.serial_manager and not self.ble_manager:
+            return
+
+        payload_phone: Dict[str, Any] = {
+            "action": "STUDENT_UPDATED",
+            "student_serial": event.student_serial,
+            "student_name": event.student_name,
+            "faculty": event.faculty,
+            "rfids": event.rfids,
+        }
+        if event.rfids:
+            payload_phone["rfid"] = event.rfids[0]
+
+        if self.serial_manager:
+            self.serial_manager.send_to_device("PHONE", payload_phone)
+        if self.ble_manager:
+            self.ble_manager.send_to_device("PHONE", payload_phone)
+
+        payload_esp = {
+            "action": "STUDENT_UPDATED",
+            "student_serial": event.student_serial,
+            "rfids": event.rfids,
         }
         if self.serial_manager:
             self.serial_manager.send_to_device("ESP32", payload_esp)
@@ -655,6 +665,32 @@ class AttendanceApp:
             self.timetable_service.erase_classes(complete_wipe=False)
             self.timetable_service.erase_subjects(complete_wipe=False)
             self.session_service.selected_session_id = None
+
+    def import_database(self, file_path: str) -> None:
+        """
+        Safely imports an external SQLite database file into the active database
+        and rotates the DB generation state so synced devices perform a full resync.
+        """
+        from backend.database.schema import mark_database_reset
+        src_conn = sqlite3.connect(file_path)
+        target_conn = self.db_conn.get_connection()
+        try:
+            src_conn.backup(target_conn)
+            init_database(target_conn)
+            mark_database_reset(target_conn)
+        finally:
+            src_conn.close()
+            target_conn.close()
+
+        self.session_service.selected_session_id = None
+        self.student_repo.sync_pending_deletes_consistency()
+        self.attendance_repo._execute("""
+            UPDATE Attendances
+            SET pending_delete = 1
+            WHERE student_serial_number IN (
+                SELECT student_serial_number FROM Students WHERE pending_delete = 1
+            ) AND pending_delete = 0
+        """)
 
 
 def run_app_standalone():

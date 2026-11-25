@@ -40,7 +40,9 @@ class SidebarWidget(QWidget):
     open_active_sessions_requested = Signal()
     stop_current_session_requested = Signal()
     disconnect_device_requested = Signal(str)
+    connect_device_requested = Signal(str)
     connect_esp_requested = Signal(str)
+    connect_phone_requested = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -195,7 +197,28 @@ class SidebarWidget(QWidget):
         status_layout.setContentsMargins(8, 8, 8, 8)
         status_layout.setSpacing(6)
 
-        # ESP32 Section Header
+        # Hidden sink for detaching widgets without memory leaks or top-level window flashing
+        self._trash_sink = QWidget(self)
+        self._trash_sink.hide()
+
+        # 1. Phone Section Header
+        phone_title_lbl = QLabel("Phones")
+        phone_title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        status_layout.addWidget(phone_title_lbl)
+
+        # Phone Container (vertical list of connected phones or 'No devices connected')
+        self._phones_info: List[Dict[str, Any]] = []
+        self._discovered_phones_info: List[Dict[str, Any]] = []
+        self._connecting_phones: set = set()
+        self.phone_container = QWidget()
+        self.phone_container.setStyleSheet("background: transparent; border: none;")
+        self.phone_layout = QVBoxLayout(self.phone_container)
+        self.phone_layout.setContentsMargins(0, 0, 0, 0)
+        self.phone_layout.setSpacing(4)
+        status_layout.addWidget(self.phone_container)
+
+        # 2. ESP32 Section Header
+        status_layout.addSpacing(6)
         esp_title_lbl = QLabel("ESP32s")
         esp_title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
         status_layout.addWidget(esp_title_lbl)
@@ -204,8 +227,6 @@ class SidebarWidget(QWidget):
         self._esps_info: List[Dict[str, Any]] = []
         self._discovered_esps_info: List[Dict[str, Any]] = []
         self._connecting_esps: set = set()
-        self._trash_sink = QWidget(self)
-        self._trash_sink.hide()
         self.esp_container = QWidget()
         self.esp_container.setStyleSheet("background: transparent; border: none;")
         self.esp_layout = QVBoxLayout(self.esp_container)
@@ -213,25 +234,27 @@ class SidebarWidget(QWidget):
         self.esp_layout.setSpacing(4)
         status_layout.addWidget(self.esp_container)
 
-        # Phone Section Header
+        # 3. Ready to connect Section Header
         status_layout.addSpacing(6)
-        phone_title_lbl = QLabel("Phones")
-        phone_title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
-        status_layout.addWidget(phone_title_lbl)
+        ready_title_lbl = QLabel("Ready to connect")
+        ready_title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        status_layout.addWidget(ready_title_lbl)
 
-        # Phone Container (vertical list of connected phones or 'No devices connected')
-        self._phones_info: List[Dict[str, Any]] = []
-        self.phone_container = QWidget()
-        self.phone_container.setStyleSheet("background: transparent; border: none;")
-        self.phone_layout = QVBoxLayout(self.phone_container)
-        self.phone_layout.setContentsMargins(0, 0, 0, 0)
-        self.phone_layout.setSpacing(4)
-        status_layout.addWidget(self.phone_container)
+        # Ready to connect Container (vertical list of discovered unassigned devices)
+        self._ready_devices_info: List[Dict[str, Any]] = []
+        self._connecting_devices: set = set()
+        self.ready_container = QWidget()
+        self.ready_container.setStyleSheet("background: transparent; border: none;")
+        self.ready_layout = QVBoxLayout(self.ready_container)
+        self.ready_layout.setContentsMargins(0, 0, 0, 0)
+        self.ready_layout.setSpacing(4)
+        status_layout.addWidget(self.ready_container)
 
         # Initial render of empty device lists
         self._esp_countdown_labels: Dict[str, Any] = {}
-        self.update_esp_devices([])
         self.update_phone_devices([])
+        self.update_esp_devices([])
+        self.update_ready_devices([])
 
         main_layout.addWidget(status_box)
 
@@ -393,6 +416,15 @@ class SidebarWidget(QWidget):
                 self._connecting_esps.discard(addr)
         self.update_esp_devices(self._esps_info)
 
+    def update_discovered_phones(self, discovered: List[Dict[str, Any]]) -> None:
+        """Updates list of passively discovered nearby Phones and refreshes the container."""
+        self._discovered_phones_info = list(discovered)
+        for d in self._discovered_phones_info:
+            addr = d.get("address")
+            if addr and not d.get("is_connecting", False):
+                self._connecting_phones.discard(addr)
+        self.update_phone_devices(self._phones_info)
+
     @staticmethod
     def _disambiguate_labels(devices: List[Dict[str, Any]], default_type: str = "Device") -> List[str]:
         """
@@ -461,11 +493,14 @@ class SidebarWidget(QWidget):
                 connected_identifiers.add(esp["port"].replace("BLE:", ""))
                 self._connecting_esps.discard(esp["port"])
                 self._connecting_esps.discard(esp["port"].replace("BLE:", ""))
+                self._connecting_devices.discard(esp["port"])
+                self._connecting_devices.discard(esp["port"].replace("BLE:", ""))
             if esp.get("device_id"):
                 connected_identifiers.add(esp["device_id"])
                 self._connecting_esps.discard(esp["device_id"])
+                self._connecting_devices.discard(esp["device_id"])
 
-        has_any_items = bool(self._esps_info or self._discovered_esps_info)
+        has_any_items = bool(self._esps_info)
         if not has_any_items:
             none_lbl = QLabel("No devices connected")
             none_lbl.setStyleSheet(f"font-size: 10px; color: {COLOR_TEXT_MUTED}; font-style: italic; border: none; background: transparent;")
@@ -595,8 +630,14 @@ class SidebarWidget(QWidget):
                 }
             """)
             def _on_disconnect(target_p: str) -> None:
+                clean_p = target_p.replace("BLE:", "")
                 self._connecting_esps.discard(target_p)
-                self._connecting_esps.discard(target_p.replace("BLE:", ""))
+                self._connecting_esps.discard(clean_p)
+                self._connecting_devices.discard(target_p)
+                self._connecting_devices.discard(clean_p)
+                for d in self._ready_devices_info:
+                    if d.get("address") in (target_p, clean_p):
+                        d["is_connecting"] = False
                 self.disconnect_device_requested.emit(target_p)
 
             close_btn.clicked.connect(lambda checked=False, p=target_id: _on_disconnect(p))
@@ -604,30 +645,230 @@ class SidebarWidget(QWidget):
 
             self.esp_layout.addWidget(card)
 
-        # 2. Render Discovered Nearby ESPs (⚪ Gray, 🔵 Connecting, or 🔴 Red)
-        for disc in self._discovered_esps_info:
+    def update_phone_devices(self, phones_info: List[Dict[str, Any]]) -> None:
+        """
+        Dynamically renders Phone devices under the 'Phones' section:
+        1. Connected Phones (🟢 Green with disconnect ✕ button)
+        2. Discovered Nearby Phones (⚪ Gray with click-to-connect action)
+        3. Connecting Phones (🔵 Dashed blue with Connecting... and ✕ cancel button)
+        """
+        self._phones_info = list(phones_info)
+
+        # Clear existing widgets and layouts from phone_layout into hidden sink to detach cleanly without top-level window flashing
+        while self.phone_layout.count():
+            item = self.phone_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.hide()
+                w.setParent(self._trash_sink)
+                w.deleteLater()
+            l = item.layout()
+            if l:
+                while l.count():
+                    sub = l.takeAt(0)
+                    if sub.widget():
+                        sub.widget().hide()
+                        sub.widget().setParent(self._trash_sink)
+                        sub.widget().deleteLater()
+
+        connected_addrs = set()
+        for p in self._phones_info:
+            port = str(p.get("port", "")).replace("BLE:", "").strip().upper()
+            dev_id = str(p.get("device_id", "")).strip().upper()
+            raw_port = p.get("port", "")
+            raw_dev_id = p.get("device_id", "")
+            if raw_port:
+                self._connecting_phones.discard(raw_port)
+                self._connecting_phones.discard(raw_port.replace("BLE:", ""))
+                self._connecting_devices.discard(raw_port)
+                self._connecting_devices.discard(raw_port.replace("BLE:", ""))
+            if raw_dev_id:
+                self._connecting_phones.discard(raw_dev_id)
+                self._connecting_devices.discard(raw_dev_id)
+            if port:
+                connected_addrs.add(port)
+            if dev_id:
+                connected_addrs.add(dev_id)
+
+        # Discovered Phones (available or connecting, excluding already connected)
+        discovered_to_render = []
+        for d in self._discovered_phones_info:
+            addr = str(d.get("address", "")).strip()
+            if addr.upper() not in connected_addrs and f"BLE:{addr.upper()}" not in connected_addrs:
+                discovered_to_render.append(d)
+
+        if not self._phones_info and not discovered_to_render:
+            none_lbl = QLabel("No devices connected")
+            none_lbl.setStyleSheet(f"font-size: 10px; color: {COLOR_TEXT_MUTED}; font-style: italic; border: none; background: transparent;")
+            self.phone_layout.addWidget(none_lbl)
+            return
+
+        # 1. Render Connected Phones (🟢 Green Pill Containers)
+        phone_labels = self._disambiguate_labels(self._phones_info, default_type="Phone")
+
+        for idx, phone in enumerate(self._phones_info):
+            port = phone.get("port", "")
+            dev_id = phone.get("device_id")
+            label_text = phone_labels[idx]
+            target_id = port or dev_id or ""
+
+            card = QFrame()
+            card.setFixedHeight(26)
+            card.setStyleSheet("""
+                QFrame {
+                    background-color: #064e3b;
+                    border: 1px solid #059669;
+                    border-radius: 6px;
+                    padding: 0px;
+                }
+            """)
+            card_layout = QHBoxLayout(card)
+            card_layout.setContentsMargins(8, 2, 6, 2)
+            card_layout.setSpacing(4)
+            card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+            name_lbl = QLabel(label_text)
+            tip_parts = [f"Device: {label_text}"]
+            if dev_id and dev_id != label_text:
+                tip_parts.append(f"ID: {dev_id}")
+            if port:
+                tip_parts.append(f"Port: {port}")
+            name_lbl.setToolTip("\n".join(tip_parts))
+            name_lbl.setStyleSheet("""
+                QLabel {
+                    color: #6ee7b7;
+                    font-size: 11px;
+                    font-weight: 600;
+                    border: none;
+                    background: transparent;
+                    padding: 0px;
+                }
+            """)
+            card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            card_layout.addStretch()
+
+            close_btn = QPushButton("✕")
+            close_btn.setFixedSize(16, 16)
+            close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            close_btn.setToolTip(f"Disconnect {label_text}")
+            close_btn.setStyleSheet("""
+                QPushButton {
+                    background: transparent;
+                    color: #a7f3d0;
+                    border: none;
+                    font-size: 10px;
+                    font-weight: 700;
+                    padding: 0px;
+                    border-radius: 3px;
+                }
+                QPushButton:hover {
+                    background-color: #047857;
+                    color: #ffffff;
+                }
+                QPushButton:pressed {
+                    background-color: #065f46;
+                    color: #d1fae5;
+                }
+            """)
+            def _on_disconnect_phone(target_p: str) -> None:
+                clean_p = target_p.replace("BLE:", "")
+                self._connecting_phones.discard(target_p)
+                self._connecting_phones.discard(clean_p)
+                self._connecting_devices.discard(target_p)
+                self._connecting_devices.discard(clean_p)
+                for d in self._ready_devices_info:
+                    if d.get("address") in (target_p, clean_p):
+                        d["is_connecting"] = False
+                self.disconnect_device_requested.emit(target_p)
+
+            close_btn.clicked.connect(lambda checked=False, p=target_id: _on_disconnect_phone(p))
+            card_layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            self.phone_layout.addWidget(card)
+
+    def update_ready_devices(self, ready_devices: List[Dict[str, Any]]) -> None:
+        """
+        Dynamically renders unassigned/discovered BLE devices under 'Ready to connect'.
+        """
+        self._ready_devices_info = list(ready_devices)
+        # Clear local connecting tracking if backend explicitly reports device is not connecting
+        for d in self._ready_devices_info:
+            addr = d.get("address")
+            if addr and not d.get("is_connecting", False):
+                self._connecting_devices.discard(addr)
+                self._connecting_devices.discard(addr.replace("BLE:", ""))
+                self._connecting_devices.discard(f"BLE:{addr}")
+
+        # Clear existing widgets from ready_layout
+        while self.ready_layout.count():
+            item = self.ready_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.hide()
+                w.setParent(self._trash_sink)
+                w.deleteLater()
+            l = item.layout()
+            if l:
+                while l.count():
+                    sub = l.takeAt(0)
+                    if sub.widget():
+                        sub.widget().hide()
+                        sub.widget().setParent(self._trash_sink)
+                        sub.widget().deleteLater()
+
+        # Collect all connected identifiers across ESPs and Phones
+        connected_ids = set()
+        for esp in self._esps_info:
+            p = str(esp.get("port", "")).replace("BLE:", "").strip().upper()
+            d = str(esp.get("device_id", "")).strip().upper()
+            if p:
+                connected_ids.add(p)
+                self._connecting_devices.discard(esp.get("port", ""))
+                self._connecting_devices.discard(p)
+            if d:
+                connected_ids.add(d)
+                self._connecting_devices.discard(d)
+        for phone in self._phones_info:
+            p = str(phone.get("port", "")).replace("BLE:", "").strip().upper()
+            d = str(phone.get("device_id", "")).strip().upper()
+            if p:
+                connected_ids.add(p)
+                self._connecting_devices.discard(phone.get("port", ""))
+                self._connecting_devices.discard(p)
+            if d:
+                connected_ids.add(d)
+                self._connecting_devices.discard(d)
+
+        # Filter out devices that are already connected
+        available_devices = []
+        for d in self._ready_devices_info:
+            addr = str(d.get("address", "")).strip()
+            name = str(d.get("name", "")).strip()
+            if (
+                addr.upper() not in connected_ids
+                and f"BLE:{addr.upper()}" not in connected_ids
+                and (not name or name.upper() not in connected_ids)
+            ):
+                available_devices.append(d)
+
+        if not available_devices:
+            none_lbl = QLabel("No devices available")
+            none_lbl.setStyleSheet(f"font-size: 10px; color: {COLOR_TEXT_MUTED}; font-style: italic; border: none; background: transparent;")
+            self.ready_layout.addWidget(none_lbl)
+            return
+
+        for disc in available_devices:
             addr = disc.get("address", "")
             raw_name = (disc.get("name") or "").strip()
             is_busy = disc.get("is_busy", False)
-            is_connecting = disc.get("is_connecting", False) or (addr in self._connecting_esps)
+            is_connecting = disc.get("is_connecting", False) or (addr in self._connecting_devices)
 
-            # Format friendly label for display
             is_mac = bool(
                 not raw_name
                 or raw_name.upper() == addr.upper()
                 or re.match(r"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$", raw_name)
             )
-            display_name = f"ESP32 ({addr[-5:]})" if is_mac and len(addr) >= 5 else (raw_name or "ESP32 Scanner")
-
-            # Skip if already in connected list
-            if (
-                addr in connected_identifiers
-                or raw_name in connected_identifiers
-                or display_name in connected_identifiers
-                or f"BLE:{raw_name}" in connected_identifiers
-                or f"BLE:{addr}" in connected_identifiers
-            ):
-                continue
+            display_name = f"BLE Device ({addr[-5:]})" if is_mac and len(addr) >= 5 else (raw_name or "BLE Device")
 
             card = QFrame()
             card.setFixedHeight(26)
@@ -657,10 +898,8 @@ class SidebarWidget(QWidget):
                         padding: 0px;
                     }
                 """)
-                card.setToolTip(f"Busy: {display_name} ({addr}) is currently in use by another teacher's laptop")
                 card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
                 card_layout.addStretch()
-
                 lock_lbl = QLabel("🔒 Busy")
                 lock_lbl.setStyleSheet("""
                     QLabel {
@@ -741,19 +980,19 @@ class SidebarWidget(QWidget):
 
                 def _on_cancel(target_p: str) -> None:
                     clean_p = target_p.replace("BLE:", "")
-                    self._connecting_esps.discard(target_p)
-                    self._connecting_esps.discard(clean_p)
-                    for d in self._discovered_esps_info:
+                    self._connecting_devices.discard(target_p)
+                    self._connecting_devices.discard(clean_p)
+                    for d in self._ready_devices_info:
                         if d.get("address") in (target_p, clean_p):
                             d["is_connecting"] = False
-                    self.update_esp_devices(self._esps_info)
+                    self.update_ready_devices(self._ready_devices_info)
                     self.disconnect_device_requested.emit(target_p)
 
                 cancel_btn.clicked.connect(lambda checked=False, a=addr: _on_cancel(a))
                 card_layout.addWidget(cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             else:
-                # ⚪ Lighter Gray Badge - Available to connect (Entire card is clickable button)
+                # ⚪ Gray Card - Available to connect
                 card.setStyleSheet("""
                     QFrame {
                         background-color: #374151;
@@ -784,116 +1023,41 @@ class SidebarWidget(QWidget):
                 card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
                 card_layout.addStretch()
 
+                connect_action_lbl = QLabel("+ Connect")
+                connect_action_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                connect_action_lbl.setStyleSheet("""
+                    QLabel {
+                        color: #60a5fa;
+                        font-size: 10px;
+                        font-weight: 600;
+                        border: none;
+                        background: transparent;
+                        padding: 0px;
+                    }
+                """)
+                card_layout.addWidget(connect_action_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
                 def _on_card_click(target_addr: str) -> None:
-                    self._connecting_esps.add(target_addr)
-                    self.update_esp_devices(self._esps_info)
-                    self.connect_esp_requested.emit(target_addr)
+                    self._connecting_devices.add(target_addr)
+                    clean_t = target_addr.replace("BLE:", "")
+                    for d in self._ready_devices_info:
+                        if d.get("address") in (target_addr, clean_t):
+                            d["is_connecting"] = True
+                    self.update_ready_devices(self._ready_devices_info)
+                    self.connect_device_requested.emit(target_addr)
 
                 card.mousePressEvent = lambda e, a=addr: _on_card_click(a)
 
-            self.esp_layout.addWidget(card)
+            self.ready_layout.addWidget(card)
 
-    def update_phone_devices(self, phones_info: List[Dict[str, Any]]) -> None:
-        """
-        Dynamically renders a vertical list of connected Phones under the 'Phones' section.
-        If no Phone is connected, displays 'No devices connected'.
-        """
-        self._phones_info = list(phones_info)
+    def update_discovered_esps(self, discovered: List[Dict[str, Any]]) -> None:
+        """Backward-compatible alias for update_ready_devices."""
+        self.update_ready_devices(discovered)
 
-        # Clear existing widgets and layouts from phone_layout into hidden sink to detach cleanly without top-level window flashing
-        while self.phone_layout.count():
-            item = self.phone_layout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.hide()
-                w.setParent(self._trash_sink)
-                w.deleteLater()
-            l = item.layout()
-            if l:
-                while l.count():
-                    sub = l.takeAt(0)
-                    if sub.widget():
-                        sub.widget().hide()
-                        sub.widget().setParent(self._trash_sink)
-                        sub.widget().deleteLater()
+    def update_discovered_phones(self, discovered: List[Dict[str, Any]]) -> None:
+        """Backward-compatible alias for update_ready_devices."""
+        self.update_ready_devices(discovered)
 
-        if not self._phones_info:
-            none_lbl = QLabel("No devices connected")
-            none_lbl.setStyleSheet(f"font-size: 10px; color: {COLOR_TEXT_MUTED}; font-style: italic; border: none; background: transparent;")
-            self.phone_layout.addWidget(none_lbl)
-            return
-
-        phone_labels = self._disambiguate_labels(self._phones_info, default_type="Phone")
-
-        for idx, phone in enumerate(self._phones_info):
-            port = phone.get("port", "")
-            dev_id = phone.get("device_id")
-            label_text = phone_labels[idx]
-            target_id = port or dev_id or ""
-
-            # Emerald pill container matching the New Session button styling
-            card = QFrame()
-            card.setFixedHeight(26)
-            card.setStyleSheet("""
-                QFrame {
-                    background-color: #064e3b;
-                    border: 1px solid #059669;
-                    border-radius: 6px;
-                    padding: 0px;
-                }
-            """)
-            card_layout = QHBoxLayout(card)
-            card_layout.setContentsMargins(8, 2, 6, 2)
-            card_layout.setSpacing(4)
-            card_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-
-            name_lbl = QLabel(label_text)
-            tip_parts = [f"Device: {label_text}"]
-            if dev_id and dev_id != label_text:
-                tip_parts.append(f"ID: {dev_id}")
-            if port:
-                tip_parts.append(f"Port: {port}")
-            name_lbl.setToolTip("\n".join(tip_parts))
-            name_lbl.setStyleSheet("""
-                QLabel {
-                    color: #6ee7b7;
-                    font-size: 11px;
-                    font-weight: 600;
-                    border: none;
-                    background: transparent;
-                    padding: 0px;
-                }
-            """)
-            card_layout.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-            card_layout.addStretch()
-
-            close_btn = QPushButton("✕")
-            close_btn.setFixedSize(16, 16)
-            close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            close_btn.setToolTip(f"Disconnect {label_text}")
-            close_btn.setStyleSheet("""
-                QPushButton {
-                    background: transparent;
-                    color: #a7f3d0;
-                    border: none;
-                    font-size: 10px;
-                    font-weight: 700;
-                    padding: 0px;
-                    border-radius: 3px;
-                }
-                QPushButton:hover {
-                    background-color: #047857;
-                    color: #ffffff;
-                }
-                QPushButton:pressed {
-                    background-color: #065f46;
-                    color: #d1fae5;
-                }
-            """)
-            close_btn.clicked.connect(lambda checked=False, p=target_id: self.disconnect_device_requested.emit(p))
-            card_layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-
-            self.phone_layout.addWidget(card)
 
     def update_device_status(
         self,
@@ -904,6 +1068,23 @@ class SidebarWidget(QWidget):
         display_name: Optional[str] = None,
     ) -> None:
         """Updates connection status lists for ESP32 and Phone."""
+        # Clean up in-flight connecting state for this device regardless of outcome
+        clean_p = port.replace("BLE:", "").strip() if port else ""
+        for ident in (port, clean_p, device_id, display_name):
+            if ident:
+                self._connecting_devices.discard(ident)
+                self._connecting_esps.discard(ident)
+                self._connecting_phones.discard(ident)
+        if not is_connected:
+            if clean_p:
+                for d in self._ready_devices_info:
+                    if d.get("address") in (port, clean_p):
+                        d["is_connecting"] = False
+            elif not port and not device_id:
+                self._connecting_devices.clear()
+                self._connecting_esps.clear()
+                self._connecting_phones.clear()
+
         dev_upper = device_name.strip().upper()
         if dev_upper == "ESP32":
             if is_connected:
@@ -972,3 +1153,4 @@ class SidebarWidget(QWidget):
                 else:
                     self._phones_info = []
             self.update_phone_devices(self._phones_info)
+        self.update_ready_devices(self._ready_devices_info)

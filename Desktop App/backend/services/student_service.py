@@ -8,6 +8,7 @@ from backend.core.events import (
     RfidDeletedEvent,
     StudentDeletedEvent,
     StudentRegisteredEvent,
+    StudentUpdatedEvent,
 )
 from backend.core.time_utils import get_current_epoch
 from backend.database.models import RFIDModel, StudentModel
@@ -134,15 +135,28 @@ class StudentService:
         Updates name and faculty for the student profile in Students table.
         """
         now = get_current_epoch()
+        serial_clean = serial.strip()
+        name_clean = name.strip()
+        faculty_clean = faculty.strip()
         count = self.student_repo.update_student_profile(
-            serial=serial.strip(),
-            name=name.strip(),
-            faculty=faculty.strip(),
+            serial=serial_clean,
+            name=name_clean,
+            faculty=faculty_clean,
             updated_at=now,
         )
+        if count > 0 and self.event_bus:
+            rfids = self.student_repo.get_rfids_for_student(serial_clean)
+            self.event_bus.publish(
+                StudentUpdatedEvent(
+                    student_serial=serial_clean,
+                    student_name=name_clean,
+                    faculty=faculty_clean,
+                    rfids=rfids,
+                )
+            )
         return {
             "status": "SUCCESS",
-            "message": f"Updated profile for student {serial}.",
+            "message": f"Updated profile for student {serial_clean}.",
             "cards_updated": count,
         }
 
@@ -207,18 +221,26 @@ class StudentService:
     def prune_inactive_students(self) -> List[str]:
         """Soft-deletes all inactive students (0 attendances) and their RFID cards."""
         now = get_current_epoch()
-        return self.student_repo.prune_inactive_students(updated_at=now)
+        pruned = self.student_repo.prune_inactive_students(updated_at=now)
+        if pruned and self.event_bus:
+            for serial in pruned:
+                self.event_bus.publish(StudentDeletedEvent(student_serial=serial))
+        return pruned
 
     def erase_students(self, complete_wipe: bool = False) -> int:
         """Erases the Students table either via complete wipe or pending delete."""
         if complete_wipe:
-            return self.student_repo.truncate_students()
+            count = self.student_repo.truncate_students()
+            self.student_repo.mark_database_reset()
+            return count
         now = get_current_epoch()
         return self.student_repo.mark_all_students_pending_delete(updated_at=now)
 
     def erase_rfids(self, complete_wipe: bool = False) -> int:
         """Erases the RFIDs table either via complete wipe or pending delete."""
         if complete_wipe:
-            return self.student_repo.truncate_rfids()
+            count = self.student_repo.truncate_rfids()
+            self.student_repo.mark_database_reset()
+            return count
         now = get_current_epoch()
         return self.student_repo.mark_all_rfids_pending_delete(updated_at=now)

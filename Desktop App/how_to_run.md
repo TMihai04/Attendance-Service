@@ -79,7 +79,7 @@ uv run main.py
 ```
 - Opens the interactive dark-themed dashboard.
 - USB serial connections (COM ports) are **ignored by default**, preventing plugged-in ESP32 devices (used for charging or flashing) from being seized or probed over serial.
-- Scans for nearby BLE devices and authenticated phones over Bluetooth Low Energy in the background.
+- Scans for nearby BLE devices advertising `COMMS_UUID` and lists them under **Ready to connect** until clicked (`+ Connect`) and classified into **Phones** or **ESP32s**.
 - Closing the GUI window exits instantly without lingering background processes.
 
 ---
@@ -180,12 +180,11 @@ Simulates the Android companion application, featuring a local SQLite mirror, of
 
 The system decouples hardware readers from a single global target session, allowing each connected scanner to operate independently:
 
-1. **`ConnectEspSessionDialog` (On-Connect Session Assignment)**:
-   - When an ESP32 connects while active sessions are running, the dialog prompts the operator to assign a running session to that reader or select `None (Connect as Idle)`.
-   - **Full-Row Selection**: The whole row (card container, padding, badges, and text) is clickable to select the option, with an emerald green highlight (`border: 1.5px solid #10b981;`).
-   - **Live Countdowns**: Displays dynamic remaining times (`⏱ XXh YYm remaining`) that tick every second and auto-prune expired sessions.
+1. **Idle on Connect & Manual Session Assignment**:
+   - Every newly connected ESP32 starts in **Idle** mode (`active_session: null` on `CONN_ACK`) with no session automatically bound.
+   - To bind a session to one or more connected scanners, the operator selects an active session (from the sidebar carousel, Main tab, or Sessions tab `Bind ESP` / `Manage ESPs` action).
 2. **`TargetDevicesDialog` (Selective Multi-Device Provisioning)**:
-   - When $\ge 2$ ESP readers are connected, starting or selecting a session displays `TargetDevicesDialog`, letting the operator choose which readers receive the session.
+   - Selecting an active session when scanners are connected opens `TargetDevicesDialog`, letting the operator choose which ESP readers receive and run that session.
 3. **`Unbind Session` Action**:
    - Each ESP card in the Main tab features an `Unbind Session` button.
    - Clicking it sends `{"action": "END_SESSION", "session_id": "..."}` specifically to that individual ESP reader, clearing its RAM and reverting it to Idle mode without ending the session on other devices or the desktop.

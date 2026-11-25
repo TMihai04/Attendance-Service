@@ -1,6 +1,9 @@
 """Database DDL schemas and initialization utilities."""
 
 import sqlite3
+import time
+import uuid
+from typing import Optional
 
 DDL_ROOMS = """
 CREATE TABLE IF NOT EXISTS Rooms (
@@ -90,7 +93,16 @@ CREATE TABLE IF NOT EXISTS SyncedDevices (
     device_id TEXT PRIMARY KEY,
     device_name TEXT,
     last_sync_timestamp INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    db_instance_id TEXT
+);
+"""
+
+DDL_DB_METADATA = """
+CREATE TABLE IF NOT EXISTS DatabaseMetadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 """
 
@@ -139,6 +151,7 @@ def init_database(conn: sqlite3.Connection) -> None:
         conn.execute(DDL_CLASS_SESSIONS)
         conn.execute(DDL_ATTENDANCES)
         conn.execute(DDL_SYNCED_DEVICES)
+        conn.execute(DDL_DB_METADATA)
         conn.executescript(DDL_INDEXES)
 
         # Backfill Rooms table from any existing classes
@@ -156,6 +169,54 @@ def init_database(conn: sqlite3.Connection) -> None:
         if "color" in class_cols:
             cursor.execute("ALTER TABLE Classes DROP COLUMN color;")
 
+        # Migration: Ensure SyncedDevices has db_instance_id column
+        cursor.execute("PRAGMA table_info(SyncedDevices);")
+        sd_cols = [row[1] for row in cursor.fetchall()]
+        if "db_instance_id" not in sd_cols:
+            cursor.execute("ALTER TABLE SyncedDevices ADD COLUMN db_instance_id TEXT;")
+
+        # Ensure db_instance_id exists in DatabaseMetadata
+        now = int(time.time())
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO DatabaseMetadata (key, value, updated_at)
+            VALUES ('db_instance_id', ?, ?);
+            """,
+            (str(uuid.uuid4()), now),
+        )
+
+
+def mark_database_reset(conn: sqlite3.Connection, reset_at: Optional[int] = None) -> str:
+    """
+    Rotates db_instance_id, sets db_reset_at timestamp, and clears SyncedDevices
+    so any previously synchronized mobile device will be forced to perform full_resync_required=True.
+    """
+    now = reset_at if reset_at is not None else int(time.time())
+    new_id = str(uuid.uuid4())
+    with conn:
+        conn.execute(DDL_DB_METADATA)
+        try:
+            conn.execute("DELETE FROM SyncedDevices;")
+        except sqlite3.OperationalError:
+            pass
+        conn.execute(
+            """
+            INSERT INTO DatabaseMetadata (key, value, updated_at)
+            VALUES ('db_instance_id', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+            """,
+            (new_id, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO DatabaseMetadata (key, value, updated_at)
+            VALUES ('db_reset_at', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+            """,
+            (str(now), now),
+        )
+    return new_id
+
 
 def reset_database(conn: sqlite3.Connection) -> None:
     """
@@ -163,6 +224,7 @@ def reset_database(conn: sqlite3.Connection) -> None:
     """
     conn.execute("PRAGMA foreign_keys = OFF;")
     with conn:
+        conn.execute("DROP TABLE IF EXISTS DatabaseMetadata;")
         conn.execute("DROP TABLE IF EXISTS SyncedDevices;")
         conn.execute("DROP TABLE IF EXISTS Attendances;")
         conn.execute("DROP TABLE IF EXISTS ClassSessions;")
@@ -173,5 +235,6 @@ def reset_database(conn: sqlite3.Connection) -> None:
         conn.execute("DROP TABLE IF EXISTS Rooms;")
     conn.execute("PRAGMA foreign_keys = ON;")
     init_database(conn)
+    mark_database_reset(conn)
 
 

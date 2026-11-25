@@ -19,10 +19,10 @@ sequenceDiagram
     ESP->>Port: CONN_REQ (HMAC Token + Device Type: "ESP32")
     Port->>Disp: dispatch(CONN_REQ)
     Disp->>Serv: Validate Token & Device Type
-    Serv-->>Disp: Authenticated (provisions active session & roster if selected)
+    Serv-->>Disp: Authenticated (ESP always starts Idle on connect)
     Disp-->>Port: CONN_ACK payload
-    Port-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": {...}}
-    Note over ESP: Loads in-memory roster (Zero PII: Card UID -> Serial).<br/>Flushes offline buffer via single BUFFER_FLUSH packet.
+    Port-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": null}
+    Note over ESP: Enters Idle mode, awaiting manual session provisioning (START_SESSION).<br/>Flushes offline buffer via single BUFFER_FLUSH packet if non-empty.
 
     Note over ESP,Port: Normal Online Operation (Laptop Authority for Attendances)
     Note over ESP: Student taps card -> ESP forwards to Laptop
@@ -66,7 +66,7 @@ The ESP32 is a resource-constrained embedded microcontroller (typically 520 KB S
    - **While Disconnected (Offline)**: If the physical connection to the Laptop is severed, the ESP32 falls back to autonomous offline operation:
      - Buffers valid taps into an in-RAM `offline_buffer`: `[{"rfid": str, "student_serial": str, "scan_time": int}]`.
      - Validates duplicates locally strictly against the current entries in its `offline_buffer`. If a card (or serial) is already in the `offline_buffer`, emits **Yellow LED + Double Beep**. If not present and card is in the local roster, emits **Green LED + Success Beep** and appends to the buffer.
-   - **On Connection / Reconnection**: Upon authenticating (`CONN_ACK` with `AUTHENTICATED`), the ESP32 loads the latest session and roster from `active_session`, sequentially flushes all scans accumulated in its `offline_buffer` to the Laptop, and clears the buffer.
+   - **On Connection / Reconnection**: Upon authenticating (`CONN_ACK` with `AUTHENTICATED` and `"active_session": null`), the ESP32 starts in **Idle Mode**, sequentially flushes any scans accumulated in its `offline_buffer` to the Laptop using its retained `last_session_id`, clears the buffer, and awaits explicit operator provisioning via `START_SESSION`.
 3. **Dynamic Incremental Roster Synchronization**:
    - Bulk roster dumps during a session (`ROSTER_UPDATED`) and client-polled roster requests (`GET_COMPACT_ROSTER`) are removed.
    - Instead, the Laptop pushes lightweight, incremental events:
@@ -80,7 +80,7 @@ The ESP32 is a resource-constrained embedded microcontroller (typically 520 KB S
 ### 1.2 Physical & Virtual Transport Mechanics
 - **Transport Mediums**:
   1. **Bluetooth Low Energy (BLE - Primary Wireless Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (ESP32 GATT Server) roles.
-     - **Discovery & Connection Policy**: The ESP32 advertises the NUS service UUID without the Phone manufacturer identification marker (`0x6969` / `"source:PHONE"`). The Laptop **never automatically connects** to ESP32 devices upon detecting their BLE advertisements. Instead, discovered ESPs are listed under "Discovered Nearby ESPs" (gray badge) in the sidebar. The Laptop connects **strictly upon explicit operator click**. When disconnected manually via the UI (`✕`), the ESP connection drops cleanly and returns to the discovered list without auto-reconnecting.
+     - **Discovery & Connection Policy**: The ESP32 advertises the NUS service UUID (`COMMS_UUID`). Like all other nearby peripherals, the ESP32 is initially placed in the **"Ready to connect"** section in the sidebar displaying its advertised local name (e.g., `ESP32-Reader-1`) or `BLE Device (xx:xx)`. The Laptop **never automatically connects** to ESP32 devices upon detecting their BLE advertisements. Instead, connection is initiated **strictly upon explicit operator click** (`+ Connect`). Upon connecting and sending `LAPTOP_ANNOUNCE`, the ESP32 replies with `CONN_REQ` (`device_type: "ESP32"`), moving the device into the **ESP32s** section. When disconnected manually via the UI (`✕`), the ESP connection drops cleanly and returns to the **Ready to connect** list without auto-reconnecting.
   2. **Serial Connection (USB Hardware Transport)**: Silicon Labs CP2102 or CH340 USB-to-UART bridge running at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1). Enabled via `--serial` CLI flag or `ENABLE_SERIAL=true` in `.env`.
   3. **TCP Socket Bridge (Testing & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by [`emulators/esp32_emulator.py`](file:///c:/Users/deepo/Desktop/Poli%20Stuff/An4/Sem1/ER/Attendance-Service/Desktop%20App/ignore/emulators/esp32_emulator.py).
 - **Line Framing**: Every message is serialized as a single UTF-8 encoded **JSON object terminated by a single newline character (`\n`)**.
@@ -162,18 +162,7 @@ Initiates device authentication upon opening the serial COM port or TCP bridge s
 | `status` | `string` | `"AUTHENTICATED"` |
 | `token` | `string` | Echoes back the verified token. |
 | `device_type` | `string` | Echoes back `"ESP32"`. |
-| `active_session` | `object` \| `null` | Active session provisioning dictionary, or `null` if the Laptop is currently Idle. |
-
-When `active_session` is present, it contains:
-| Subfield | Type | Description |
-| :--- | :--- | :--- |
-| `session_id` | `string` | Active session UUID. |
-| `display_title` | `string` | E.g. `"Operating Systems - Room ED03 (2 hours set duration)"`. |
-| `scheduled_end` | `integer` | Session expiration epoch timestamp. |
-| `roster` | `array[object]` | Compact roster list: `[{"rfid": "CARD-001", "serial": "202401"}, ...]`. Contains strictly card UID and student serial (zero PII). |
-
-> [!IMPORTANT]
-> The `active_session` dictionary does **not** include an `attendances` list. While connected, the ESP32 does not track attendances in RAM.
+| `active_session` | `null` | Always `null` on initial connection; the ESP32 starts in Idle mode until an operator manually binds an active session (`START_SESSION`). |
 
 ##### Failure Response (`action: "CONN_ACK"`, `status: "ERROR"`):
 | Field | Type | Description |
@@ -183,18 +172,13 @@ When `active_session` is present, it contains:
 | `message` | `string` | `"UNAUTHORIZED"` |
 
 #### Microcontroller Behavior on Handshake
-- **On `AUTHENTICATED` with active session**:
-  1. Loads `roster` into in-RAM lookup table (`self.roster[rfid] = serial`).
-  2. Stores `active_session` and `last_session_id`.
-  3. If `offline_buffer` contains scans from a prior offline period, flushes all buffered scans sequentially to the Laptop.
-  4. Emits a double ready chime (Green LED flash).
-- **On `AUTHENTICATED` with `active_session: null`**:
-  1. Sets `active_session = None`.
-  2. If `offline_buffer` has entries, flushes them using `last_session_id`.
-  3. Enters **Idle Mode** (slow pulsing blue/white LED), awaiting remote session selection (`START_SESSION`).
+- **On `AUTHENTICATED` (`active_session: null`)**:
+  1. Sets `active_session = None` and clears any stale live state.
+  2. If `offline_buffer` has entries from an offline period, sequentially flushes them using `last_session_id` (or `BUFFER_FLUSH`) and clears the buffer.
+  3. Enters **Idle Mode** (slow pulsing blue/white LED), waiting for the operator to manually assign and push an active session via `START_SESSION`.
 - **On `ERROR` (`UNAUTHORIZED`)**: ESP32 blinks red LED rapidly and halts.
 
-#### Wire Example (Online with Active Session Selected)
+#### Wire Example
 **Request (ESP32 $\to$ Laptop):**
 ```json
 {
@@ -211,16 +195,7 @@ When `active_session` is present, it contains:
   "status": "AUTHENTICATED",
   "token": "er_secure_token_2026",
   "device_type": "ESP32",
-  "active_session": {
-    "session_id": "550e8400-e29b-41d4-a716-446655440000",
-    "display_title": "Operating Systems - Room ED03 (2 hours set duration)",
-    "scheduled_end": 1700007200,
-    "roster": [
-      {"rfid": "CARD-001", "serial": "202401"},
-      {"rfid": "CARD-002", "serial": "202402"},
-      {"rfid": "CARD-003", "serial": "202403"}
-    ]
-  }
+  "active_session": null
 }
 ```
 
@@ -433,10 +408,9 @@ These asynchronous push commands are transmitted by the Laptop over the serial/B
 
 #### Trigger
 Emitted when an active session is explicitly provisioned to one or more connected ESP32 readers on the Laptop.
-- **No Automatic Session Broadcast**: Creating or starting a session on the Laptop does **not** automatically push `START_SESSION` to idle ESP readers. Sessions are dispatched strictly when explicitly bound/provisioned by the operator.
+- **No Automatic Session Broadcast**: Creating or starting a session on the Laptop does **not** automatically push `START_SESSION` to idle ESP readers, and ESPs always connect initially with no session selected (`active_session: null`). Sessions are dispatched strictly when explicitly bound/provisioned by the operator.
 - **Decoupled Multi-ESP Targeting**: Each connected ESP32 reader can independently run a different session or remain Idle.
-- When $\ge 2$ ESP32 devices are connected, the desktop displays **`TargetDevicesDialog`**, allowing the operator to selectively pick which connected scanners receive and run that session.
-- When an ESP connects while active sessions exist, **`ConnectEspSessionDialog`** provisions the selected session directly on connection.
+- Selecting an active session opens **`TargetDevicesDialog`**, allowing the operator to choose which connected scanners receive and run that session.
 - **Session Binding & Management from Sessions Tab**:
   - The Sessions tab (`SessionsView`) displays bound ESP devices directly on active session cards (`🔗 Bound: <devices>`).
   - Active session cards provide a **`Bind ESP`** (or **`Manage ESPs`**) button to open `TargetDevicesDialog` and dynamically assign/unassign connected ESP readers. Deselected ESP readers receive `END_SESSION` and revert to Idle.
@@ -513,7 +487,7 @@ Emitted by the Laptop to an assigned ESP32 reader under any of the following con
 ### 4.3 `STUDENT_UPDATED` (Incremental Roster Upsert)
 
 #### Trigger
-Emitted when a student is registered, an existing student's RFID card is added/updated, or an RFID card is unassigned on the Laptop desktop application while the ESP32 is connected.
+Emitted when a student is registered (`REGISTER_STUDENT`), an existing student's profile or RFID card is added/updated on the Laptop desktop application or via a Phone's `SYNC_PUSH`, or an RFID card is unassigned while the ESP32 is connected.
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -578,18 +552,12 @@ sequenceDiagram
 
     Note over ESP: Hardware Power-On / USB Insertion
     ESP->>PC: {"action": "CONN_REQ", "device_type": "ESP32", "token": "er_secure_token_2026"}
+    PC-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": null}
+    Note over ESP: Always starts in Idle State<br/>Slow blue/white LED pulse
     
-    alt Laptop has an Active Session Selected
-        PC-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": {"session_id": "S1", "display_title": "CS101", "scheduled_end": 1700007200, "roster": [...]}}
-        Note over ESP: Loads in-RAM roster (Zero PII)<br/>Flashes Green LED + Double Ready Beep
-    else Laptop is Idle (No Active Session)
-        PC-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": null}
-        Note over ESP: Enters Idle State<br/>Slow blue/white LED pulse
-        
-        Note over PC: Later: Operator selects session in Laptop UI
-        PC->>ESP: {"action": "START_SESSION", "session_id": "S2", "display_title": "Networks", "scheduled_end": 1700010000, "roster": [...]}
-        Note over ESP: Transitions to Active<br/>Flashes Green LED + Ready Beep
-    end
+    Note over PC: Later: Operator selects session in Laptop UI and binds it to this ESP
+    PC->>ESP: {"action": "START_SESSION", "session_id": "S1", "display_title": "CS101", "scheduled_end": 1700007200, "roster": [...]}
+    Note over ESP: Transitions to Active (loads in-RAM roster, Zero PII)<br/>Flashes Green LED + Ready Beep
 ```
 
 ---
@@ -693,7 +661,7 @@ sequenceDiagram
 
     Note over ESP,PC: Connection re-established
     ESP->>PC: {"action": "CONN_REQ", "device_type": "ESP32", "token": "er_secure_token_2026"}
-    PC-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": ...}
+    PC-->>ESP: {"action": "CONN_ACK", "status": "AUTHENTICATED", "active_session": null}
 
     Note over ESP: ESP flushes accumulated buffer in ONE single batch
     ESP->>PC: {"action": "BUFFER_FLUSH", "session_id": "S1", "source": "ESP32", "scans": [["202401", 1700002000], ["202402", 1700002015]]}

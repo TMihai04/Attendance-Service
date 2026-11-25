@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from backend.app import AttendanceApp
-from backend.database.schema import reset_database
+from backend.database.schema import mark_database_reset, reset_database
 from backend.ui.styles import (
     COLOR_ACCENT_BLUE,
     COLOR_ACCENT_GREEN,
@@ -408,6 +408,7 @@ class AdvancedView(QWidget):
                         conn.execute("DELETE FROM Classes;")
                         conn.execute("DELETE FROM Subjects;")
                         conn.execute("VACUUM;")
+                        mark_database_reset(conn)
                     else:
                         reset_database(conn)
 
@@ -548,16 +549,20 @@ class AdvancedView(QWidget):
             if getattr(self.app, "is_read_only", False):
                 self.app.exit_read_only_mode()
 
-            # Safely copy into active connection
-            src_conn = sqlite3.connect(file_path)
-            target_conn = self.app.db_conn.get_connection()
-            try:
-                src_conn.backup(target_conn)
-            finally:
-                src_conn.close()
-                target_conn.close()
+            if hasattr(self.app, "import_database"):
+                self.app.import_database(file_path)
+            else:
+                # Safely copy into active connection
+                src_conn = sqlite3.connect(file_path)
+                target_conn = self.app.db_conn.get_connection()
+                try:
+                    src_conn.backup(target_conn)
+                    mark_database_reset(target_conn)
+                finally:
+                    src_conn.close()
+                    target_conn.close()
+                self.app.student_repo.sync_pending_deletes_consistency()
 
-            self.app.student_repo.sync_pending_deletes_consistency()
             self.database_modified.emit()
             QMessageBox.information(
                 self,

@@ -235,7 +235,9 @@ class TimetableService:
     def erase_classes(self, complete_wipe: bool = False) -> int:
         """Erases the Classes table either via complete wipe or pending delete."""
         if complete_wipe:
-            return self.class_repo.truncate_classes()
+            count = self.class_repo.truncate_classes()
+            self.class_repo.mark_database_reset()
+            return count
         now = get_current_epoch()
         return self.class_repo.mark_all_pending_delete(updated_at=now)
 
@@ -290,6 +292,8 @@ class TimetableService:
 
         if complete_wipe:
             ok = self.subject_repo.hard_delete(clean_name)
+            if ok:
+                self.subject_repo.mark_database_reset()
         else:
             ok = self.subject_repo.soft_delete(clean_name)
         if ok and self.event_bus:
@@ -307,6 +311,7 @@ class TimetableService:
             self.erase_classes(complete_wipe=complete_wipe)
         if complete_wipe:
             count = self.subject_repo.hard_erase_all()
+            self.subject_repo.mark_database_reset()
         else:
             count = self.subject_repo.soft_erase_all()
         if self.event_bus:

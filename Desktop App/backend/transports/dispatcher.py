@@ -34,7 +34,6 @@ class ActionDispatcher:
         self.student_service = student_service
         self.timetable_service = timetable_service
         self.sync_service = sync_service
-        self.session_resolver: Optional[Callable[[Dict[str, Any]], Any]] = None
 
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "CONN_REQ": self._handle_conn_req,
@@ -125,7 +124,8 @@ class ActionDispatcher:
         Handles initial device authentication handshake.
         Validates token using constant-time comparison against DEVICE_AUTH_TOKEN.
         If unauthorized, returns opaque UNAUTHORIZED status with zero information leakage.
-        If authenticated, echoes token back and provisions initial active session state.
+        If authenticated, echoes token back; ESP32 devices start Idle (active_session=None)
+        until the operator manually assigns a session.
         """
         token = payload.get("token")
         device_type = str(payload.get("device_type", "")).strip().upper()
@@ -149,34 +149,7 @@ class ActionDispatcher:
         }
 
         if device_type == "ESP32":
-            resolved_sid = None
-            has_resolved = False
-            if hasattr(self, "session_resolver") and callable(self.session_resolver):
-                try:
-                    res_tuple = self.session_resolver(payload)
-                    if isinstance(res_tuple, tuple):
-                        has_resolved, resolved_sid = res_tuple
-                    else:
-                        has_resolved, resolved_sid = True, res_tuple
-                except Exception as res_err:
-                    logger.warning(f"[Dispatcher] Error resolving ESP session: {res_err}")
-
-            if not has_resolved:
-                resolved_sid = self.session_service.selected_session_id
-
-            if resolved_sid:
-                session = self.session_service.session_repo.get_by_id(resolved_sid)
-                if session and session.is_active:
-                    response["active_session"] = {
-                        "session_id": session.session_id,
-                        "display_title": self.session_service.get_session_display_name(resolved_sid),
-                        "scheduled_end": session.scheduled_end,
-                        "roster": self.student_service.student_repo.get_compact_roster(),
-                    }
-                else:
-                    response["active_session"] = None
-            else:
-                response["active_session"] = None
+            response["active_session"] = None
 
         return response
 
@@ -439,6 +412,12 @@ class ActionDispatcher:
             student_name=student_name,
             faculty=faculty,
         ))
+        if res.get("status") == "SUCCESS":
+            return {
+                "action": "REGISTER_STUDENT",
+                "status": "SUCCESS",
+                "message": res.get("message", "Student card registered successfully."),
+            }
         res["action"] = "REGISTER_STUDENT"
         return res
 

@@ -165,6 +165,16 @@ class StudentRegisteredEvent:
 
 
 @dataclass
+class StudentUpdatedEvent:
+    """Emitted when a student's profile or card associations are updated."""
+    student_serial: str
+    student_name: str
+    faculty: str
+    rfids: List[str] = field(default_factory=list)
+    source_device_id: Optional[str] = None
+
+
+@dataclass
 class StudentDeletedEvent:
     """Emitted when a student profile is deleted."""
     student_serial: str
@@ -199,9 +209,11 @@ class DeviceConnectionEvent:
 
 @dataclass
 class EspDiscoveryUpdatedEvent:
-    """Emitted when nearby ESP32 readers change state (Free, Busy, Discovered, Stale)."""
-    discovered_esps: List[Dict[str, Any]]
-    timestamp: int
+    """Emitted when nearby BLE devices (ready to connect) change discovery state."""
+    discovered_devices: List[Dict[str, Any]] = field(default_factory=list)
+    timestamp: int = 0
+    discovered_esps: List[Dict[str, Any]] = field(default_factory=list)
+    discovered_phones: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

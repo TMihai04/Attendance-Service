@@ -3,7 +3,12 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from backend.core.events import EventBus, ScansDroppedEvent, SyncCompletedEvent
+from backend.core.events import (
+    EventBus,
+    ScansDroppedEvent,
+    StudentUpdatedEvent,
+    SyncCompletedEvent,
+)
 from backend.core.time_utils import get_current_epoch
 from backend.database.models import ClassModel, ClassSessionModel, RFIDModel, StudentModel
 from backend.database.repositories import (
@@ -64,24 +69,43 @@ class SyncService:
         device_id = payload.get("device_id")
         device_name = payload.get("device_name")
 
-        # 0. Check Multi-Device Tracking & 30-day eviction for full_resync_required upfront
+        # 0. Check Multi-Device Tracking, DB Generation/Reset State, & 30-day eviction for full_resync_required upfront
         active_cutoff = now - (30 * 86400)
         full_resync_required = False
+        phone_db_id = payload.get("server_db_id")
 
-        if self.device_repo and device_id:
-            dev = self.device_repo.get_device(device_id)
-            if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
-                full_resync_required = True
-            elif last_sync > 0 and last_sync < active_cutoff:
-                full_resync_required = True
+        current_db_id = self.device_repo.get_db_instance_id() if self.device_repo else None
+        db_reset_at = self.device_repo.get_db_reset_at() if self.device_repo else 0
+
+        if not self.device_repo and hasattr(self.student_repo, "_query_one"):
+            try:
+                r_id = self.student_repo._query_one("SELECT value FROM DatabaseMetadata WHERE key = 'db_instance_id';")
+                if r_id:
+                    current_db_id = str(r_id["value"])
+                r_rst = self.student_repo._query_one("SELECT value FROM DatabaseMetadata WHERE key = 'db_reset_at';")
+                if r_rst and r_rst["value"] is not None:
+                    db_reset_at = int(r_rst["value"])
+            except Exception:
+                pass
+
+        dev = self.device_repo.get_device(device_id) if (self.device_repo and device_id) else None
+
+        if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
+            full_resync_required = True
         elif last_sync > 0 and last_sync < active_cutoff:
             full_resync_required = True
+        elif phone_db_id and current_db_id and phone_db_id != current_db_id:
+            full_resync_required = True
+        elif db_reset_at > 0 and last_sync > 0 and last_sync <= db_reset_at:
+            if not dev or (current_db_id and dev.get("db_instance_id") != current_db_id):
+                full_resync_required = True
 
         if self.device_repo and device_id:
             self.device_repo.upsert_device_sync(
                 device_id=device_id,
                 device_name=device_name,
                 last_sync_timestamp=now,
+                db_instance_id=current_db_id,
             )
 
         # When a full resync is required, query with effective timestamp 0 to dump the complete active master DB
@@ -206,6 +230,8 @@ class SyncService:
             if existing_st and existing_st.pending_delete:
                 continue
 
+            student_modified = False
+
             # Upsert Student Profile
             if existing_st:
                 # Existing student: update profile if newer (LWW)
@@ -216,6 +242,7 @@ class SyncService:
                         faculty=faculty or existing_st.faculty,
                         updated_at=st_updated,
                     )
+                    student_modified = True
             else:
                 # Brand new student: insert record
                 if name:
@@ -228,6 +255,7 @@ class SyncService:
                         pending_delete=False,
                     )
                     self.student_repo.create_student(new_st_obj)
+                    student_modified = True
 
             # Process and attach each card in the received list
             for rfid in card_list:
@@ -254,9 +282,24 @@ class SyncService:
                             pending_delete=False,
                         )
                     )
+                    student_modified = True
                 elif card_rec.pending_delete:
                     # Tombstone Wins: offline sync must not resurrect soft-deleted card
                     pass
+
+            if student_modified and self.event_bus:
+                latest_st = self.student_repo.get_student_by_serial(serial)
+                if latest_st:
+                    latest_rfids = self.student_repo.get_rfids_for_student(serial)
+                    self.event_bus.publish(
+                        StudentUpdatedEvent(
+                            student_serial=serial,
+                            student_name=latest_st.student_name,
+                            faculty=latest_st.faculty,
+                            rfids=latest_rfids,
+                            source_device_id=device_id,
+                        )
+                    )
 
         # 4. Ingest Uploaded Attendances & Filter Late Scans
         attendances_in = payload.get("attendances", [])
@@ -367,7 +410,7 @@ class SyncService:
                     )
                 )
 
-        return {
+        reply: Dict[str, Any] = {
             "status": "SUCCESS",
             "server_timestamp": now,
             "sessions_accepted": sessions_accepted,
@@ -383,6 +426,9 @@ class SyncService:
             "attendance_metrics": attendance_metrics,
             "full_resync_required": full_resync_required,
         }
+        if current_db_id:
+            reply["server_db_id"] = current_db_id
+        return reply
 
     def process_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """

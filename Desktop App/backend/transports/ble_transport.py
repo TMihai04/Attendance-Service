@@ -114,9 +114,19 @@ class BLEManager:
         self._connecting: set = set()
         self._active_connect_tasks: Dict[str, asyncio.Task] = {}
         self.disconnected_cooldown: Dict[str, float] = {}
-        self.discovered_esps: Dict[str, Dict[str, Any]] = {}
-        self._logged_discovered_esps: set = set()
-        self.pending_esp_connections: set = set()
+
+        # Unified 'Ready to connect' discovery registry
+        self.discovered_devices: Dict[str, Dict[str, Any]] = {}
+        self._logged_discovered_devices: set = set()
+        self.pending_device_connections: set = set()
+
+        # Backward compatibility aliases
+        self.discovered_esps = self.discovered_devices
+        self._logged_discovered_esps = self._logged_discovered_devices
+        self.pending_esp_connections = self.pending_device_connections
+        self.discovered_phones = self.discovered_devices
+        self._logged_discovered_phones = self._logged_discovered_devices
+        self.pending_phone_connections = self.pending_device_connections
         self.current_room: str = DEFAULT_ROOM
         self._registry_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -245,8 +255,8 @@ class BLEManager:
             now = time.time()
             with self._registry_lock:
                 if addr in self.devices or addr in self._connecting:
-                    if addr in self.discovered_esps:
-                        self.discovered_esps[addr]["last_seen"] = now
+                    if addr in self.discovered_devices:
+                        self.discovered_devices[addr]["last_seen"] = now
                     continue
 
             # Match strictly by advertised service UUID
@@ -265,97 +275,85 @@ class BLEManager:
             if not is_target:
                 continue
 
-            # Classify device: Check if advertisement contains designated Phone marker signature
-            is_phone = False
+            # Parse Busy vs Free state (from manufacturer data or [BUSY] in name)
+            is_busy = False
             if adv and adv.manufacturer_data:
-                mfg_payload = adv.manufacturer_data.get(PHONE_BLE_MANUFACTURER_ID)
-                if mfg_payload and (PHONE_BLE_MARKER_BYTES in mfg_payload or b"source:PHONE" in mfg_payload or b"PHONE" in mfg_payload):
-                    is_phone = True
-                else:
-                    for mfg_id, raw_bytes in adv.manufacturer_data.items():
-                        if PHONE_BLE_MARKER_BYTES in raw_bytes or b"source:PHONE" in raw_bytes:
-                            is_phone = True
-                            break
+                for mfg_id, mfg_bytes in adv.manufacturer_data.items():
+                    if len(mfg_bytes) >= 1 and (mfg_bytes[-1] == 0x01 or mfg_bytes[0] == 0x01):
+                        is_busy = True
+                        break
+            if "[BUSY]" in name.upper() or "BUSY" in name.upper():
+                is_busy = True
 
-            if is_phone:
-                # Phones: auto-connect link layer so teacher can receive LAPTOP_ANNOUNCE
-                # Cooldown strictly prevents immediate auto-reconnect loops when manually disconnected
-                if addr in self.disconnected_cooldown and (now - self.disconnected_cooldown[addr]) < 5.0:
-                    continue
+            # All devices advertising NUS initially fall into 'Ready to connect'
+            prev_name = self.discovered_devices.get(addr, {}).get("name")
+            friendly_name = name if (name and name != addr) else (prev_name or (f"BLE Device ({addr[-5:]})" if len(addr) >= 5 else "BLE Device"))
 
+            with self._registry_lock:
+                self.discovered_devices[addr] = {
+                    "address": addr,
+                    "name": friendly_name,
+                    "is_busy": is_busy,
+                    "rssi": getattr(adv, "rssi", 0) if adv else 0,
+                    "last_seen": now,
+                    "ble_device": d,
+                }
+
+            # Deduplicated discovery logging
+            if addr not in self._logged_discovered_devices:
+                self._logged_discovered_devices.add(addr)
+                status_str = "Busy 🔒" if is_busy else "Ready to connect"
+                rssi_val = getattr(adv, "rssi", 0) if adv else 0
+                logger.info(
+                    f"[BLEManager] Discovered {status_str} device: '{friendly_name}' ({addr}) "
+                    f"[RSSI: {rssi_val} dBm]"
+                )
+
+            # Check if operator clicked connect for this device (or pre-requested connection)
+            should_connect = (
+                addr in self.pending_device_connections
+                or name in self.pending_device_connections
+                or addr in self.pending_esp_connections
+                or name in self.pending_esp_connections
+                or addr in self.pending_phone_connections
+                or name in self.pending_phone_connections
+            )
+            if should_connect and not is_busy:
+                self.pending_device_connections.discard(addr)
+                self.pending_device_connections.discard(name)
+                self.pending_esp_connections.discard(addr)
+                self.pending_esp_connections.discard(name)
+                self.pending_phone_connections.discard(addr)
+                self.pending_phone_connections.discard(name)
                 with self._registry_lock:
                     self._connecting.add(addr)
-                logger.info(f"[BLEManager] Discovered matching Phone with marker: '{name or addr}' ({addr})")
+                logger.info(f"[BLEManager] Connecting to requested device: '{name or addr}' ({addr})")
                 asyncio.create_task(self._connect_and_manage_device(d))
-            else:
-                # ESP32: Default classification for all peripherals advertising NUS without Phone marker.
-                # NEVER auto-connect. Listed under Discovered Nearby ESPs; requires explicit operator click.
-                # Parse Busy vs Free state from manufacturer data (0x01 = BUSY, 0x00 = FREE)
-                is_busy = False
-                if adv and adv.manufacturer_data:
-                    for mfg_id, mfg_bytes in adv.manufacturer_data.items():
-                        if len(mfg_bytes) >= 1 and (mfg_bytes[-1] == 0x01 or mfg_bytes[0] == 0x01):
-                            is_busy = True
-                            break
-                if "[BUSY]" in name.upper() or "BUSY" in name.upper():
-                    is_busy = True
 
-                prev_name = self.discovered_esps.get(addr, {}).get("name")
-                friendly_name = name if (name and name != addr) else (prev_name or (f"ESP32 ({addr[-5:]})" if len(addr) >= 5 else "ESP32 Scanner"))
-                with self._registry_lock:
-                    self.discovered_esps[addr] = {
-                        "address": addr,
-                        "name": friendly_name,
-                        "is_busy": is_busy,
-                        "rssi": getattr(adv, "rssi", 0) if adv else 0,
-                        "last_seen": now,
-                        "ble_device": d,
-                    }
-
-                # Deduplicated discovery logging
-                if addr not in self._logged_discovered_esps:
-                    self._logged_discovered_esps.add(addr)
-                    status_str = "Busy 🔒" if is_busy else "Available"
-                    rssi_val = getattr(adv, "rssi", 0) if adv else 0
-                    logger.info(
-                        f"[BLEManager] Discovered {status_str} ESP32: '{friendly_name}' ({addr}) "
-                        f"[RSSI: {rssi_val} dBm]"
-                    )
-
-                # ESPs require explicit user connection click (or pre-requested connection)
-                should_connect = (addr in self.pending_esp_connections or name in self.pending_esp_connections)
-                if should_connect and not is_busy:
-                    self.pending_esp_connections.discard(addr)
-                    self.pending_esp_connections.discard(name)
-                    with self._registry_lock:
-                        self._connecting.add(addr)
-                    logger.info(f"[BLEManager] Connecting to requested ESP32: '{name or addr}' ({addr})")
-                    asyncio.create_task(self._connect_and_manage_device(d))
-
-        # Prune stale discovered ESPs not seen for > 10.0 seconds
+        # Prune stale discovered devices not seen for > 10.0 seconds
         # (Preserve devices actively connecting or connected awaiting authentication)
         stale_cutoff = time.time() - 10.0
         with self._registry_lock:
             stale_addrs = [
-                a for a, info in self.discovered_esps.items()
+                a for a, info in self.discovered_devices.items()
                 if info.get("last_seen", 0) < stale_cutoff
                 and a not in self.devices
                 and a not in self._connecting
             ]
             for a in stale_addrs:
-                del self.discovered_esps[a]
-                self._logged_discovered_esps.discard(a)
+                del self.discovered_devices[a]
+                self._logged_discovered_devices.discard(a)
 
         self._publish_esp_discovery()
 
     def _publish_esp_discovery(self) -> None:
-        """Emits EspDiscoveryUpdatedEvent with the latest snapshot of discovered ESPs."""
+        """Emits EspDiscoveryUpdatedEvent with the latest snapshot of discovered devices."""
         with self._registry_lock:
-            snapshot = [
+            ready_snapshot = [
                 {
                     "address": info["address"],
                     "name": info["name"],
-                    "is_busy": info["is_busy"],
+                    "is_busy": info.get("is_busy", False),
                     "rssi": info.get("rssi", 0),
                     "is_connecting": bool(
                         info["address"] in self._connecting
@@ -365,12 +363,15 @@ class BLEManager:
                         )
                     ),
                 }
-                for info in self.discovered_esps.values()
+                for info in self.discovered_devices.values()
+                if info["address"] not in self.devices or not self.devices[info["address"]].is_authenticated
             ]
 
         self.event_bus.publish(
             EspDiscoveryUpdatedEvent(
-                discovered_esps=snapshot,
+                discovered_devices=ready_snapshot,
+                discovered_esps=ready_snapshot,
+                discovered_phones=ready_snapshot,
                 timestamp=get_current_epoch(),
             )
         )
@@ -915,22 +916,33 @@ class BLEManager:
 
             # 2. Match against in-flight connecting, pending, or discovered devices
             if not target_addr:
-                candidates = list(self._connecting) + list(self.pending_esp_connections) + list(self.discovered_esps.keys())
+                candidates = (
+                    list(self._connecting)
+                    + list(self.pending_device_connections)
+                    + list(self.discovered_devices.keys())
+                )
                 for addr in candidates:
+                    name_dev = self.discovered_devices[addr].get("name", "") if addr in self.discovered_devices else ""
                     if (
                         addr.upper() == port.upper()
                         or addr.upper() == cleaned_port.upper()
-                        or (addr in self.discovered_esps and str(self.discovered_esps[addr].get("name", "")).upper() == cleaned_port.upper())
+                        or (name_dev and str(name_dev).upper() == cleaned_port.upper())
                     ):
                         target_addr = addr
                         break
 
             if target_addr:
                 self.disconnected_cooldown[target_addr] = time.time()
+                self.pending_device_connections.discard(target_addr)
+                self.pending_device_connections.discard(cleaned_port)
+                self.pending_device_connections.discard(port)
                 self.pending_esp_connections.discard(target_addr)
                 self.pending_esp_connections.discard(cleaned_port)
                 self.pending_esp_connections.discard(port)
-                self._logged_discovered_esps.discard(target_addr)
+                self.pending_phone_connections.discard(target_addr)
+                self.pending_phone_connections.discard(cleaned_port)
+                self.pending_phone_connections.discard(port)
+                self._logged_discovered_devices.discard(target_addr)
                 self._connecting.discard(target_addr)
 
                 # Cancel in-flight connection task if running
@@ -946,8 +958,8 @@ class BLEManager:
             return True
         return False
 
-    def connect_to_esp(self, address_or_port: str) -> bool:
-        """Schedules or initiates a connection to a specific discovered ESP32 address or name."""
+    def connect_device(self, address_or_port: str) -> bool:
+        """Schedules or initiates a connection to any discovered device by address or name."""
         target_addr = address_or_port.strip()
         if target_addr.upper().startswith("BLE:"):
             target_addr = target_addr[4:].strip()
@@ -959,12 +971,11 @@ class BLEManager:
                 if addr.upper() == target_addr.upper():
                     self.disconnected_cooldown.pop(addr, None)
 
-            # Always add to pending connections so background scanner can auto-connect if direct connect races
-            self.pending_esp_connections.add(target_addr)
+            self.pending_device_connections.add(target_addr)
 
             target_device = None
             resolved_addr = target_addr
-            for addr, info in self.discovered_esps.items():
+            for addr, info in self.discovered_devices.items():
                 if addr.upper() == target_addr.upper() or str(info.get("name", "")).upper() == target_addr.upper():
                     target_device = info.get("ble_device")
                     resolved_addr = addr
@@ -972,8 +983,8 @@ class BLEManager:
 
             if resolved_addr not in self.devices and resolved_addr not in self._connecting:
                 self._connecting.add(resolved_addr)
-                if resolved_addr in self.discovered_esps:
-                    self.discovered_esps[resolved_addr]["last_seen"] = time.time()
+                if resolved_addr in self.discovered_devices:
+                    self.discovered_devices[resolved_addr]["last_seen"] = time.time()
                 if self._loop and self._loop.is_running():
                     device_to_connect = target_device if target_device else resolved_addr
                     asyncio.run_coroutine_threadsafe(
@@ -985,15 +996,23 @@ class BLEManager:
         self._publish_esp_discovery()
         return True
 
-    def get_discovered_esps(self) -> List[Dict[str, Any]]:
-        """Returns currently discovered nearby ESP readers."""
+    def connect_to_esp(self, address_or_port: str) -> bool:
+        """Backward-compatible alias for connect_device."""
+        return self.connect_device(address_or_port)
+
+    def connect_to_phone(self, address_or_port: str) -> bool:
+        """Backward-compatible alias for connect_device."""
+        return self.connect_device(address_or_port)
+
+    def get_discovered_devices(self) -> List[Dict[str, Any]]:
+        """Returns currently discovered nearby devices (ready to connect)."""
         with self._registry_lock:
             return [
                 {
                     "address": info["address"],
                     "name": info["name"],
-                    "is_busy": info["is_busy"],
-                    "rssi": info["rssi"],
+                    "is_busy": info.get("is_busy", False),
+                    "rssi": info.get("rssi", 0),
                     "is_connecting": bool(
                         info["address"] in self._connecting
                         or (
@@ -1002,8 +1021,17 @@ class BLEManager:
                         )
                     ),
                 }
-                for info in self.discovered_esps.values()
+                for info in self.discovered_devices.values()
+                if info["address"] not in self.devices or not self.devices[info["address"]].is_authenticated
             ]
+
+    def get_discovered_esps(self) -> List[Dict[str, Any]]:
+        """Backward-compatible alias for get_discovered_devices."""
+        return self.get_discovered_devices()
+
+    def get_discovered_phones(self) -> List[Dict[str, Any]]:
+        """Backward-compatible alias for get_discovered_devices."""
+        return self.get_discovered_devices()
 
     def set_current_room(self, room: str) -> None:
         """Updates the active room sent in LAPTOP_ANNOUNCE broadcasts."""

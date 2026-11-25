@@ -80,15 +80,22 @@ classDiagram
 > The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `config.py` (or `.env`). The active configuration uses the standard Nordic UART Service (NUS) UUIDs (`6e400001-...`). If placeholders are detected, it automatically falls back to development UUIDs (`0000ffe0-...`).
 
 ### 2.2 Device Discovery & Advertisement Rules
-The laptop's scanner discovers target devices **by the advertised `COMMS_UUID`**:
+The laptop's scanner discovers nearby devices **by the advertised `COMMS_UUID`**:
 - The device **must** include the `SERVICE_UUID` (`COMMS_UUID`) in its BLE advertisement packet (`addServiceUUID(SERVICE_UUID)` on ESP32, or `addServiceUuid(ParcelUuid(SERVICE_UUID))` on Android).
-- **Phone Identification Marker**: To allow the laptop to seamlessly differentiate Phones from ESP32 readers without relying on arbitrary radio names, the Phone includes a Manufacturer Specific Data entry in its advertisement:
-  - **Company ID**: `0x6969` (decimal `26985`)
-  - **Payload Bytes**: `"source:PHONE"` (`b"source:PHONE"`)
-- **Connection Policy**:
-  - **Phones**: Peripherals advertising `COMMS_UUID` with the `0x6969` / `"source:PHONE"` marker are recognized as Phones. The laptop auto-connects to them in the background so teachers can seamlessly sync and receive `LAPTOP_ANNOUNCE`.
-  - **ESP32 Scanners**: Peripherals advertising `COMMS_UUID` without the Phone marker are classified as ESP32 desk scanners. The laptop **never auto-connects** to ESPs. Instead, they are listed under **Discovered Nearby ESPs** in the sidebar (gray badge), and connect strictly when the operator clicks them.
-  - **Manual Disconnect**: When an operator clicks disconnect (`✕`) on an ESP32 in the UI, the link is closed and the device returns to the discovered list. It will **never** reconnect automatically.
+- **No Custom Manufacturer Data Required**: Devices do not need custom manufacturer data markers. Squeezing custom markers into the standard 31-byte legacy advertisement packet risks exceeding the payload budget (causing `Legacy advertising data too big` on Android) or active scan response drops on Windows. All peripherals broadcasting `COMMS_UUID` are discovered seamlessly.
+- **Unified "Ready to connect" Discovery Architecture**:
+  - All unassigned discovered peripherals initially appear under the **Ready to connect** section in the sidebar with a `+ Connect` action (or `Connecting... [✕]` when a connection attempt is in flight).
+  - The laptop **never connects automatically** in the background to either ESP32s or Phones.
+  - **Device Naming Prior to Connection**: The UI renders the advertised local name (`adv.local_name` / `d.name`) if broadcast by the peripheral. If no local name is advertised, it falls back to a clean device label derived from its Bluetooth address: `BLE Device (xx:xx)` using the last octets of the MAC address.
+- **Authoritative Classification upon Connection**:
+  - When the operator clicks `+ Connect`, the laptop connects to the peripheral and transmits `LAPTOP_ANNOUNCE`.
+  - The device responds with `CONN_REQ` including its authoritative `"device_type"` (`"ESP32"` or `"PHONE"`) and `"device_id"`.
+  - Once authenticated, the laptop automatically moves the device from **Ready to connect** into its designated section (**Phones** or **ESP32s**). Newly connected ESP32 scanners always start in **Idle** mode (`"active_session": null` on `CONN_ACK`) until the operator manually binds a session to them.
+- **Three-Section Hardware Sidebar**:
+  1. **Phones**: Connected and authenticated mobile clients (green card with `✕` disconnect button).
+  2. **ESP32s**: Connected and authenticated RFID desk scanners (green card with assigned session badge and `✕` disconnect button).
+  3. **Ready to connect**: All nearby discovered peripherals advertising `COMMS_UUID` awaiting operator connection (gray card with `+ Connect` action).
+- **Manual Disconnect**: When an operator clicks disconnect (`✕`) on any active device, the BLE link terminates cleanly and the device returns to the **Ready to connect** list. It will never reconnect automatically.
 
 ---
 
@@ -526,7 +533,6 @@ class AttendanceBleServer(
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
-            .addManufacturerData(0x6969, "source:PHONE".toByteArray(Charsets.UTF_8))
             .build()
 
         // Set adapter name to ensure discovery by laptop filter
@@ -869,7 +875,8 @@ sequenceDiagram
 
     Note over Dev: 1. Setup GATT Service (COMMS_UUID)<br/>2. Start Advertising (Status: 0x00 FREE)
     
-    BLE->>Dev: Scan detects advertised COMMS_UUID
+    BLE->>Dev: Scan detects advertised COMMS_UUID (Discovered into 'Ready to connect')
+    Note over BLE: Operator clicks '+ Connect' on discovered device
     BLE->>Dev: Connect (BleakClient.connect)
     BLE->>Dev: Write to CCCD (0x2902) to subscribe to TX notifications
     BLE->>Dev: Write to RX: {"action": "LAPTOP_ANNOUNCE", "laptop_name": "Prof-Laptop", "room": "PR301"}\n
@@ -879,7 +886,7 @@ sequenceDiagram
     
     BLE->>Disp: dispatch(CONN_REQ)
     Disp->>App: Validate HMAC token
-    App-->>Disp: Authenticated (provisions active_session + roster for ESP32 via ConnectEspSessionDialog or Idle; minimal auth for Phone)
+    App-->>Disp: Authenticated (classified by device_type -> moved to Phones or ESP32s)
     Disp-->>BLE: CONN_ACK payload
     BLE->>Dev: Write to RX: {"action": "CONN_ACK", "status": "AUTHENTICATED", "device_type": "PHONE"}\n
 

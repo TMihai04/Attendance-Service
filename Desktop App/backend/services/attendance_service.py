@@ -321,6 +321,7 @@ class AttendanceService:
         """Erases the Attendances table either via complete wipe or pending delete."""
         if complete_wipe:
             count = self.attendance_repo.truncate_attendances()
+            self.attendance_repo.mark_database_reset()
             logger.debug("[AttendanceService] Erased attendances via complete wipe: %d records cleared", count)
             return count
         now = get_current_epoch()
