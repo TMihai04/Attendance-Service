@@ -401,9 +401,12 @@ class AttendanceRepository(BaseRepository):
         rows = self._query_all(query, (timestamp,))
         return [AttendanceModel.from_row(r) for r in rows]
 
-    def get_all_student_attendance_metrics(self) -> Dict[str, Dict[str, Dict[str, int]]]:
+    def get_all_student_attendance_metrics(
+        self, subject_name: Optional[str] = None
+    ) -> Dict[str, Dict[str, Dict[str, int]]]:
         """
         Calculates student attendance counts per subject and class type (Option A).
+        If subject_name is provided, filters counts to that subject only.
         Returns:
             {
                 student_serial_number: {
@@ -415,7 +418,13 @@ class AttendanceRepository(BaseRepository):
                 }
             }
         """
-        query = """
+        params: Tuple[Any, ...] = ()
+        subject_filter = ""
+        if subject_name is not None:
+            subject_filter = " AND c.subject_name = ?"
+            params = (subject_name,)
+
+        query = f"""
         SELECT 
             a.student_serial_number,
             c.subject_name,
@@ -424,10 +433,10 @@ class AttendanceRepository(BaseRepository):
         FROM Attendances a
         JOIN ClassSessions s ON a.session_id = s.session_id
         JOIN Classes c ON s.class_id = c.class_id
-        WHERE a.pending_delete = 0 AND s.pending_delete = 0 AND c.pending_delete = 0
+        WHERE a.pending_delete = 0 AND s.pending_delete = 0 AND c.pending_delete = 0{subject_filter}
         GROUP BY a.student_serial_number, c.subject_name, c.class_type
         """
-        rows = self._query_all(query)
+        rows = self._query_all(query, params)
         metrics: Dict[str, Dict[str, Dict[str, int]]] = {}
         for r in rows:
             serial = r["student_serial_number"]

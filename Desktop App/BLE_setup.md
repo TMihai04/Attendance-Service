@@ -912,7 +912,14 @@ sequenceDiagram
     Disp-->>BLE: DELETE_ACK confirmation
     BLE->>Dev: Write to RX: {"status": "SUCCESS", "purged_count": N}\n
 
-    Note over Dev,App: Normal Operation: Scans & Sync
+    Note over Dev,App: Normal Operation: Direct Session Push (Phone) & Scans (ESP32)
+    opt Phone Direct Session Push
+        Dev->>BLE: Write to TX: {"action": "SESSION_PUSH", "session_id": "...", "class_id": "...", "attendances": [...]}\n
+        BLE->>Disp: dispatch(SESSION_PUSH)
+        Disp->>App: SyncService.process_session_push() (Creates session, records attendances, fetches subject metrics)
+        Disp-->>BLE: {"action": "SESSION_PUSH_ACK", "status": "SUCCESS", "message": "...", "attendance_metrics": {...}}
+        BLE->>Dev: Write to RX: {"action": "SESSION_PUSH_ACK", ...}\n
+    end
     Dev->>BLE: Write to TX: {"action": "SCAN", "rfid": "CARD-001", "source": "ESP32"}\n
     BLE->>Disp: dispatch(SCAN)
     Disp->>App: AttendanceService.record_scan()

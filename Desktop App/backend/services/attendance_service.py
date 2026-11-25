@@ -370,9 +370,11 @@ class AttendanceService:
             class_id=class_id, student_serial=student_serial
         )
 
-    def get_student_attendance_metrics(self) -> Dict[str, Dict[str, Dict[str, int]]]:
-        """Calculates attendance counts per subject and class type for all students (Option A)."""
-        return self.attendance_repo.get_all_student_attendance_metrics()
+    def get_student_attendance_metrics(
+        self, subject_name: Optional[str] = None
+    ) -> Dict[str, Dict[str, Dict[str, int]]]:
+        """Calculates attendance counts per subject and class type (optionally filtered by subject)."""
+        return self.attendance_repo.get_all_student_attendance_metrics(subject_name=subject_name)
 
     def get_student_all_attendances(self, student_serial: str) -> List[Dict[str, Any]]:
         """Returns student's global university attendance history."""

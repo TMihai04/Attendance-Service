@@ -166,10 +166,10 @@ Simulates the Android companion application, featuring a local SQLite mirror, of
 - **Interactive Shell Commands**:
   - `sync`: Initiates the full 2-phase mobile handshake (`CONN_ACK` $\to$ `SYNC_PUSH` $\to$ `SYNC_REPLY` $\to$ `DELETE_ACK`).
   - `register <serial> <name> <faculty> <rfid>`: Registers a student offline into the phone mirror.
+  - `start_session <class_id> [duration_hours]`: Starts a local attendance session on the phone.
   - `scan <rfid>`: Records an attendance check-in locally into the phone mirror.
-  - `start <class_id> [duration_hours]`: Remotely starts an active session on the Laptop.
-  - `select <session_id>`: Remotely selects an active session on the Laptop.
-  - `close <session_id>`: Remotely stops an active session on the Laptop.
+  - `end_session [session_id]`: Ends the phone session and, if connected & authenticated, pushes it immediately via `SESSION_PUSH`.
+  - `session_push [session_id]`: Manually pushes a local phone session and its attendances via `SESSION_PUSH`.
   - `status`: Displays local mirror sync timestamps, offline buffer sizes, and active session state.
   - `classes`: Queries and displays timetable classes.
   - `help`: Lists all interactive commands.

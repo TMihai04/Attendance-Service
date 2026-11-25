@@ -40,6 +40,14 @@ sequenceDiagram
     Disp->>Serv: SyncService.process_delete_ack() (Purges tombstones older than 30d active min_sync)
     Serv->>Bus: SyncCompletedEvent
     Disp-->>Phone: {"status": "SUCCESS", "purged_count": N}
+
+    opt Direct Session Push (Phone ends session while connected)
+        Phone->>Port: SESSION_PUSH (session_id + class_id + attendances)
+        Port->>Disp: dispatch(SESSION_PUSH)
+        Disp->>Serv: SyncService.process_session_push()
+        Serv->>Bus: SyncCompletedEvent
+        Disp-->>Phone: {"action": "SESSION_PUSH_ACK", "status": "SUCCESS", "message": "...", "attendance_metrics": {...}}
+    end
 ```
 
 ### 1.1 Physical & Virtual Transport Mechanics
@@ -576,7 +584,6 @@ Registers a new student profile or assigns an additional RFID card to an existin
 ```json
 {
   "action": "STUDENT_UPDATED",
-  "rfid": "CARD-888",
   "rfids": ["CARD-888"],
   "student_serial": "202488",
   "student_name": "David Miller",
@@ -674,12 +681,89 @@ Initiates a graceful client-side disconnection. When received, the Laptop sends 
 
 ---
 
+### 3.8 `SESSION_PUSH` (Direct Session & Attendance Push)
+
+#### Description
+Directly pushes a completed Phone session (with its Phone-generated UUID) and all recorded attendances to the Laptop without executing a full 2-phase `SYNC_PUSH`/`DELETE_ACK` delta cycle. The Laptop treats all session metadata and attendance records sent in `SESSION_PUSH` as authoritative, creates the `ClassSessions` entry if it does not already exist, records all attendances without session-window rejections, and responds with `SESSION_PUSH_ACK` containing updated attendance metrics scoped **only** to that session's subject.
+
+> [!NOTE]
+> **Sync Cursor Isolation**: Unlike `SYNC_PUSH`, `SESSION_PUSH` does **not** advance the device's `SyncedDevices.last_sync_timestamp` cursor, ensuring the Phone still receives any server-side entity updates and tombstones on its next `SYNC_PUSH`.
+
+#### Parameters
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | `"SESSION_PUSH"` | Must be exactly `"SESSION_PUSH"`. |
+| `session_id` | `string` | **Yes** | — | Phone-generated session UUID. |
+| `class_id` | `string` | **Yes** | — | Timetable class UUID (used to create the session and identify its subject for metrics). |
+| `started_at` | `integer` | No | Min `scan_time` (or server epoch) | Session start UNIX epoch timestamp. |
+| `scheduled_end` | `integer` | No | Max `scan_time` (or server epoch) | Session end UNIX epoch timestamp. |
+| `created_at` | `integer` | No | `started_at` | Creation timestamp (UNIX epoch). |
+| `updated_at` | `integer` | No | `scheduled_end` | Last modification timestamp (UNIX epoch). |
+| `attendances` | `array[object]` | **Yes** | — | Attendance entries recorded for this session: `[{"attendance_id": "<optional-uuid>", "student_serial": "<serial>", "scan_time": <epoch>}]` (`student_serial_number` and `rfid`/`scanned_rfid` also accepted). |
+
+#### Accepted Responses (`action: "SESSION_PUSH_ACK"`)
+##### Success:
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"SESSION_PUSH_ACK"` |
+| `status` | `string` | `"SUCCESS"` |
+| `message` | `string` | Human-readable ingestion summary (accepted & duplicate counts). |
+| `attendance_metrics` | `object` | Attendance counts per student filtered strictly to this session's subject, preserving the same structure as `SYNC_REPLY`: `{"<serial>": {"<subject_name>": {"course": X, "lab": Y, ...}}}`. |
+
+##### Failure:
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"SESSION_PUSH_ACK"` |
+| `status` | `string` | `"ERROR"` |
+| `message` | `string` | Validation or database failure description (e.g., missing fields, malformed entry, or unknown `class_id`). |
+
+#### Phone Client Actions Triggered
+- On `SUCCESS`: Updates `Phone_AttendanceMetrics` for that subject only (preserving metrics for all other subjects) and considers the closed session delivered.
+- On `ERROR` or disconnection: Retains the closed session and its unsynced attendances locally for retry or fallback via `SYNC_PUSH`.
+
+#### Wire Example
+**Request (Phone $\to$ Laptop):**
+```json
+{
+  "action": "SESSION_PUSH",
+  "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "class_id": "c7a10001-0000-0000-0000-000000000002",
+  "started_at": 1700000000,
+  "scheduled_end": 1700003900,
+  "attendances": [
+    {
+      "attendance_id": "att-001",
+      "student_serial": "202401",
+      "scan_time": 1700000200
+    }
+  ]
+}
+```
+
+**Response (Laptop $\to$ Phone):**
+```json
+{
+  "action": "SESSION_PUSH_ACK",
+  "status": "SUCCESS",
+  "message": "Ingested session '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d' (Networks): 1 attendance(s) added, 0 duplicate(s).",
+  "attendance_metrics": {
+    "202401": {
+      "Networks": {
+        "lab": 4
+      }
+    }
+  }
+}
+```
+
+---
+
 ## 4. Laptop $\to$ Phone Outbound Broadcasts
 
 These asynchronous push notifications are published by the Laptop over the serial/TCP connection when backend events occur.
 
 > [!NOTE]
-> **Decoupled Session Architecture**: In the modern architecture, Laptop session selection and termination specifically control physical ESP32 desk scanners and are **not** broadcast to Mobile Phone clients. The Mobile Phone operates as an autonomous field terminal maintaining its own local session lifecycle in `Phone_ClassSessions`, which is synchronized upon closure via `SYNC_PUSH`.
+> **Decoupled Session Architecture**: In the modern architecture, Laptop session selection and termination specifically control physical ESP32 desk scanners and are **not** broadcast to Mobile Phone clients. The Mobile Phone operates as an autonomous field terminal maintaining its own local session lifecycle in `Phone_ClassSessions`, pushing closed sessions via `SESSION_PUSH` or synchronizing them via `SYNC_PUSH`.
 
 > [!IMPORTANT]
 > **Pub/Sub Subscription Required (`AUTO_SYNC_ON`)**:
@@ -696,8 +780,7 @@ Emitted when a student is registered via `REGISTER_STUDENT`, edited in the Lapto
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `action` | `string` | `"STUDENT_UPDATED"` |
-| `rfids` | `array[string]` | List of assigned RFID card UIDs for this student. |
-| `rfid` | `string` | Primary RFID card UID (included for single-card compatibility when cards exist). |
+| `rfids` | `array[string]` | Authoritative list of assigned RFID card UIDs for this student. |
 | `student_serial` | `string` | Student serial number. |
 | `student_name` | `string` | Updated full name. |
 | `faculty` | `string` | Updated faculty. |
@@ -707,7 +790,7 @@ Emitted when a student is registered via `REGISTER_STUDENT`, edited in the Lapto
 
 #### Phone Client Actions Triggered
 1. Upserts record in local `Phone_Students` table.
-2. Upserts assigned card mappings in local `Phone_RFIDs` table.
+2. Synchronizes assigned card mappings in local `Phone_RFIDs` table to match `rfids`.
 3. Local lookups immediately recognize the updated student profile and cards.
 
 #### Wire Example
@@ -715,7 +798,6 @@ Emitted when a student is registered via `REGISTER_STUDENT`, edited in the Lapto
 ```json
 {
   "action": "STUDENT_UPDATED",
-  "rfid": "CARD-777",
   "rfids": ["CARD-777", "CARD-777-ALT"],
   "student_serial": "202477",
   "student_name": "Elena Rostova",
@@ -1026,15 +1108,14 @@ sequenceDiagram
 
 ---
 
-### 5.2 Phone-Recorded Scans $\to$ Synchronization $\to$ Timestamp Window Validation
+### 5.2 Phone-Recorded Scans $\to$ Session Push or Synchronization
 
 Whether the Phone is offline or connected during an active session:
 1. Scans are recorded and verified locally on the Phone.
 2. Unregistered cards and duplicate taps are rejected immediately on the Phone.
-3. On sync, the Phone transmits the session metadata and **only unsynced attendances** in `SYNC_PUSH` (never re-sending scans that were already synced earlier while the session was active).
-4. **Laptop Session Window Filter**:
-   - If a scan occurred within the session window ($T_{\text{started\_at}} \le T_{\text{scan}} \le T_{\text{scheduled\_end}}$), the Laptop records the scan and returns `attendances_accepted += 1`.
-   - If $T_{\text{scan}} < T_{\text{started\_at}}$ (invalid timestamp) or $T_{\text{scan}} > T_{\text{scheduled\_end}}$ (late scan), the scan is **dropped**, and its attendance ID is reported in `dropped_attendances`:
+3. **Connected Session End (`SESSION_PUSH`)**: When a session finishes while connected & authenticated, the Phone sends `SESSION_PUSH` (`session_id`, `class_id`, `attendances`). The Laptop trusts the Phone's session metadata and attendance records unconditionally, writes the session and attendances into the master database, refreshes Desktop UI views, and responds with `SESSION_PUSH_ACK` containing updated `attendance_metrics` filtered strictly to that session's subject.
+4. **Offline / Fallback Sync (`SYNC_PUSH`)**: If disconnected when the session ends (or for deferred batch sync), the Phone retains the session and transmits **only unsynced attendances** in its next `SYNC_PUSH` (never re-sending scans that were already delivered earlier):
+   - In `SYNC_PUSH`, the Laptop still validates session window timestamps ($T_{\text{started\_at}} \le T_{\text{scan}} \le T_{\text{scheduled\_end}}$) and reports rejected attendance IDs in `dropped_attendances`:
      ```json
      [
        "att-uuid-late-99"
@@ -1050,12 +1131,13 @@ Whether the Phone is offline or connected during an active session:
 | `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type`, `device_id` | `CONN_ACK` (`AUTHENTICATED` / `ERROR`) | Minimal auth. Phone may sync or send `AUTO_SYNC_ON` |
 | `AUTO_SYNC_ON` | Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: true`) | Subscribes phone to live event broadcast stream |
 | `AUTO_SYNC_OFF`| Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: false`) | Mutes unsolicited live pushes while keeping request channel open |
+| `SESSION_PUSH` | Phone $\to$ Laptop | `session_id`, `class_id`, optional `started_at`/`scheduled_end`, `attendances` | `SESSION_PUSH_ACK` (`SUCCESS` with `message` & subject-only `attendance_metrics` / `ERROR`) | Creates session (if new), saves attendances unconditionally, emits `SyncCompletedEvent`; Phone updates subject metrics & purges delivered closed session |
 | `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `server_db_id`, `sessions`, `attendances` (unsynced only), `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones, `server_db_id` & `full_resync_required`) | Phone updates local mirror, purges closed synced sessions & sends `DELETE_ACK`; Laptop broadcasts `STUDENT_UPDATED` for modified students |
 | `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `DELETE_ACK` (`status: "SUCCESS"` with `purged_count`) | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
 | `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` (`action`, `status`, `message`) / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phones (`AUTO_SYNC_ON`) and ESP32s |
 | `SEARCH_CLASSES (OPTIONAL)` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SEARCH_CLASSES` (`status: "SUCCESS"`, `classes`) | Updates timetable search results (optional; phone can query local mirror) |
 | `DISCONNECT` | Phone $\to$ Laptop | — | `DISCONNECT_ACK` (`status: "SUCCESS"`) | Graceful link layer termination |
-| `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfids`, `rfid`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & `Phone_RFIDs` |
+| `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfids`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & synchronizes `Phone_RFIDs` to match `rfids` |
 | `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` |
 | `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` |
 | `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror (also triggered by subject color changes) |

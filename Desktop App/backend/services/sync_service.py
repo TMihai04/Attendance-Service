@@ -1,7 +1,8 @@
 """Service executing the 2-phase synchronization handshake with the mobile app."""
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
 from backend.core.events import (
     EventBus,
@@ -10,7 +11,13 @@ from backend.core.events import (
     SyncCompletedEvent,
 )
 from backend.core.time_utils import get_current_epoch
-from backend.database.models import ClassModel, ClassSessionModel, RFIDModel, StudentModel
+from backend.database.models import (
+    AttendanceModel,
+    ClassModel,
+    ClassSessionModel,
+    RFIDModel,
+    StudentModel,
+)
 from backend.database.repositories import (
     AttendanceRepository,
     ClassRepository,
@@ -157,43 +164,17 @@ class SyncService:
             if not sid or not cid:
                 continue
 
-            # Verify class exists
-            class_obj = self.class_repo.get_by_id(cid, include_deleted=True)
-            if not class_obj:
-                continue
-
-            started_at = s.get("started_at", now)
-            scheduled_end = s.get("scheduled_end", started_at + int(class_obj.standard_duration_hours * 3600))
-            created_at = s.get("created_at", started_at)
-            updated_at = s.get("updated_at", scheduled_end)
-
-            existing_sess = self.session_repo.get_by_id(sid, include_deleted=True)
-            if not existing_sess:
-                new_sess = ClassSessionModel(
-                    session_id=sid,
-                    class_id=cid,
-                    created_at=created_at,
-                    started_at=started_at,
-                    scheduled_end=scheduled_end,
-                    updated_at=updated_at,
-                    pending_delete=False,
-                )
-                self.session_repo.create(new_sess)
+            _, changed = self._upsert_session_record(
+                session_id=sid,
+                class_id=cid,
+                started_at=s.get("started_at"),
+                scheduled_end=s.get("scheduled_end"),
+                created_at=s.get("created_at"),
+                updated_at=s.get("updated_at"),
+                now=now,
+            )
+            if changed:
                 sessions_accepted += 1
-            else:
-                if updated_at > existing_sess.updated_at:
-                    self.session_repo.update(
-                        ClassSessionModel(
-                            session_id=sid,
-                            class_id=cid,
-                            created_at=existing_sess.created_at,
-                            started_at=started_at,
-                            scheduled_end=scheduled_end,
-                            updated_at=updated_at,
-                            pending_delete=False,
-                        )
-                    )
-                    sessions_accepted += 1
 
         # 2. Ingest Students (Unified Upsert for Registrations & Profile Edits)
         rejected_registrations = []
@@ -499,4 +480,202 @@ class SyncService:
             "status": "SUCCESS",
             "message": f"Successfully purged {purged_count} confirmed tombstone(s).",
             "purged_count": purged_count,
+        }
+
+    def _upsert_session_record(
+        self,
+        session_id: str,
+        class_id: str,
+        started_at: Optional[int] = None,
+        scheduled_end: Optional[int] = None,
+        created_at: Optional[int] = None,
+        updated_at: Optional[int] = None,
+        now: Optional[int] = None,
+    ) -> Tuple[Optional[ClassModel], bool]:
+        """Creates or updates a ClassSession row from Phone metadata; returns (class_obj, changed)."""
+        class_obj = self.class_repo.get_by_id(class_id, include_deleted=True)
+        if not class_obj:
+            return None, False
+
+        curr = now if now is not None else get_current_epoch()
+        s_at = int(started_at) if started_at is not None else curr
+        s_end = (
+            int(scheduled_end)
+            if scheduled_end is not None
+            else (s_at + int(class_obj.standard_duration_hours * 3600))
+        )
+        c_at = int(created_at) if created_at is not None else s_at
+        u_at = int(updated_at) if updated_at is not None else s_end
+
+        existing_sess = self.session_repo.get_by_id(session_id, include_deleted=True)
+        if not existing_sess:
+            self.session_repo.create(
+                ClassSessionModel(
+                    session_id=session_id,
+                    class_id=class_id,
+                    created_at=c_at,
+                    started_at=s_at,
+                    scheduled_end=s_end,
+                    updated_at=u_at,
+                    pending_delete=False,
+                )
+            )
+            return class_obj, True
+
+        if u_at > existing_sess.updated_at:
+            self.session_repo.update(
+                ClassSessionModel(
+                    session_id=session_id,
+                    class_id=class_id,
+                    created_at=existing_sess.created_at,
+                    started_at=s_at,
+                    scheduled_end=s_end,
+                    updated_at=u_at,
+                    pending_delete=False,
+                )
+            )
+            return class_obj, True
+
+        return class_obj, False
+
+    def _normalize_session_push_attendances(
+        self, attendances_in: List[Any], now: int
+    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        """Validates and normalizes attendance items for SESSION_PUSH before any DB writes."""
+        normalized: List[Dict[str, Any]] = []
+        for idx, scan in enumerate(attendances_in):
+            if not isinstance(scan, dict):
+                return None, f"Attendance item at index {idx} must be an object."
+
+            serial = str(scan.get("student_serial_number") or scan.get("student_serial") or "").strip()
+            if not serial:
+                rfid = str(scan.get("scanned_rfid") or scan.get("rfid") or "").strip()
+                if rfid:
+                    st = self.student_repo.get_by_rfid(rfid)
+                    if st:
+                        serial = st.student_serial_number
+            if not serial:
+                return None, f"Attendance item at index {idx} is missing 'student_serial'."
+
+            try:
+                raw_ts = scan.get("scan_time")
+                scan_ts = int(raw_ts) if raw_ts is not None else now
+                c_at = int(scan["created_at"]) if scan.get("created_at") is not None else scan_ts
+                u_at = int(scan["updated_at"]) if scan.get("updated_at") is not None else now
+            except (TypeError, ValueError):
+                return None, f"Invalid timestamp in attendance item at index {idx}."
+
+            normalized.append({
+                "attendance_id": str(scan.get("attendance_id") or scan.get("id") or uuid.uuid4()),
+                "serial": serial,
+                "scan_time": scan_ts,
+                "created_at": c_at,
+                "updated_at": u_at,
+            })
+        return normalized, None
+
+    def process_session_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Ingests a session and its attendances pushed directly by the Phone,
+        trusting Phone data and returning attendance metrics scoped to that subject.
+        """
+        now = get_current_epoch()
+        session_id = str(payload.get("session_id") or "").strip()
+        class_id = str(payload.get("class_id") or "").strip()
+        attendances_in = payload.get("attendances")
+
+        if not session_id:
+            return {"status": "ERROR", "message": "Missing required 'session_id' in SESSION_PUSH."}
+        if not class_id:
+            return {"status": "ERROR", "message": "Missing required 'class_id' in SESSION_PUSH."}
+        if not isinstance(attendances_in, list):
+            return {"status": "ERROR", "message": "Field 'attendances' must be a list."}
+
+        class_obj = self.class_repo.get_by_id(class_id, include_deleted=True)
+        if not class_obj:
+            return {"status": "ERROR", "message": f"Class '{class_id}' not found on server."}
+
+        normalized, err_msg = self._normalize_session_push_attendances(attendances_in, now)
+        if err_msg or normalized is None:
+            return {"status": "ERROR", "message": err_msg or "Invalid attendances payload."}
+
+        try:
+            scan_times = [item["scan_time"] for item in normalized]
+            started_at = (
+                int(payload["started_at"])
+                if payload.get("started_at") is not None
+                else (min(scan_times) if scan_times else now)
+            )
+            scheduled_end = (
+                int(payload["scheduled_end"])
+                if payload.get("scheduled_end") is not None
+                else max([now] + scan_times)
+            )
+            created_at = int(payload["created_at"]) if payload.get("created_at") is not None else started_at
+            updated_at = int(payload["updated_at"]) if payload.get("updated_at") is not None else scheduled_end
+        except (TypeError, ValueError):
+            return {"status": "ERROR", "message": "Invalid session timestamp in SESSION_PUSH."}
+
+        self._upsert_session_record(
+            session_id=session_id,
+            class_id=class_id,
+            started_at=started_at,
+            scheduled_end=scheduled_end,
+            created_at=created_at,
+            updated_at=updated_at,
+            now=now,
+        )
+
+        accepted_count = 0
+        duplicate_count = 0
+        for item in normalized:
+            att_model = AttendanceModel(
+                attendance_id=item["attendance_id"],
+                session_id=session_id,
+                student_serial_number=item["serial"],
+                scan_time=item["scan_time"],
+                created_at=item["created_at"],
+                updated_at=item["updated_at"],
+                pending_delete=False,
+            )
+            success, reason = self.attendance_repo.record_attendance(att_model)
+            if success:
+                accepted_count += 1
+            elif reason == "DUPLICATE":
+                duplicate_count += 1
+            else:
+                return {
+                    "status": "ERROR",
+                    "message": f"Failed to record attendance for '{item['serial']}': {reason}",
+                }
+
+        if self.event_bus:
+            self.event_bus.publish(
+                SyncCompletedEvent(
+                    attendances_added=accepted_count,
+                    dropped_count=0,
+                    records_purged=0,
+                    timestamp=now,
+                )
+            )
+
+        subject_metrics = self.attendance_repo.get_all_student_attendance_metrics(
+            subject_name=class_obj.subject_name
+        )
+
+        logger.debug(
+            "[SyncService] SESSION_PUSH completed for '%s' (%s): %d added, %d duplicate(s)",
+            session_id,
+            class_obj.subject_name,
+            accepted_count,
+            duplicate_count,
+        )
+
+        return {
+            "status": "SUCCESS",
+            "message": (
+                f"Ingested session '{session_id}' ({class_obj.subject_name}): "
+                f"{accepted_count} attendance(s) added, {duplicate_count} duplicate(s)."
+            ),
+            "attendance_metrics": subject_metrics,
         }

@@ -48,6 +48,7 @@ class ActionDispatcher:
             "BUFFER_FLUSH": self._handle_buffer_flush,
             "REGISTER_STUDENT": self._handle_register_student,
             "SYNC_PUSH": self._handle_sync_push,
+            "SESSION_PUSH": self._handle_session_push,
             "DELETE_ACK": self._handle_delete_ack,
             "SEARCH_CLASSES": self._handle_search_classes,
             "SUGGEST_CLASSES": self._handle_suggest_classes,
@@ -428,6 +429,17 @@ class ActionDispatcher:
         out = dict(reply)
         out["action"] = "SYNC_REPLY"
         return out
+
+    def _handle_session_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.sync_service:
+            return {
+                "action": "SESSION_PUSH_ACK",
+                "status": "ERROR",
+                "message": "SyncService is not configured on dispatcher.",
+            }
+        reply = dict(self.sync_service.process_session_push(payload))
+        reply["action"] = "SESSION_PUSH_ACK"
+        return reply
 
     def _handle_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.sync_service:

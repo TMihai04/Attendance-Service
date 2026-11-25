@@ -454,6 +454,35 @@ class AttendanceApp:
         """
         pass
 
+    def _broadcast_student_updated(
+        self,
+        student_serial: str,
+        student_name: str,
+        faculty: str,
+        rfids: List[str],
+    ) -> None:
+        """Broadcasts STUDENT_UPDATED to Phones (full details, rfids list only) and ESP32s (serial + rfids)."""
+        if not self.serial_manager and not self.ble_manager:
+            return
+
+        payload_phone: Dict[str, Any] = {
+            "action": "STUDENT_UPDATED",
+            "student_serial": student_serial,
+            "student_name": student_name,
+            "faculty": faculty,
+            "rfids": rfids,
+        }
+        payload_esp: Dict[str, Any] = {
+            "action": "STUDENT_UPDATED",
+            "student_serial": student_serial,
+            "rfids": rfids,
+        }
+
+        for mgr in (self.serial_manager, self.ble_manager):
+            if mgr:
+                mgr.send_to_device("PHONE", payload_phone)
+                mgr.send_to_device("ESP32", payload_esp)
+
     def _on_student_registered(self, event: StudentRegisteredEvent) -> None:
         """
         Pushes new student registration to Phone (full details) and to ESP32 (strictly serial and rfids).
@@ -462,62 +491,24 @@ class AttendanceApp:
             return
 
         rfids = self.student_repo.get_rfids_for_student(event.student_serial)
-        payload_phone = {
-            "action": "STUDENT_UPDATED",
-            "rfid": event.rfid,
-            "rfids": rfids,
-            "student_serial": event.student_serial,
-            "student_name": event.student_name,
-            "faculty": event.faculty,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload_phone)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload_phone)
-
-        # For ESP32: strictly student_serial and its rfids (no PII)
-        payload_esp = {
-            "action": "STUDENT_UPDATED",
-            "student_serial": event.student_serial,
-            "rfids": rfids,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("ESP32", payload_esp)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("ESP32", payload_esp)
+        self._broadcast_student_updated(
+            student_serial=event.student_serial,
+            student_name=event.student_name,
+            faculty=event.faculty,
+            rfids=rfids,
+        )
 
     def _on_student_updated(self, event: StudentUpdatedEvent) -> None:
         """
         Pushes student profile/card updates to connected Phones (with AUTO_SYNC enabled)
         and to connected ESP32 scanners (strictly serial and rfids).
         """
-        if not self.serial_manager and not self.ble_manager:
-            return
-
-        payload_phone: Dict[str, Any] = {
-            "action": "STUDENT_UPDATED",
-            "student_serial": event.student_serial,
-            "student_name": event.student_name,
-            "faculty": event.faculty,
-            "rfids": event.rfids,
-        }
-        if event.rfids:
-            payload_phone["rfid"] = event.rfids[0]
-
-        if self.serial_manager:
-            self.serial_manager.send_to_device("PHONE", payload_phone)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("PHONE", payload_phone)
-
-        payload_esp = {
-            "action": "STUDENT_UPDATED",
-            "student_serial": event.student_serial,
-            "rfids": event.rfids,
-        }
-        if self.serial_manager:
-            self.serial_manager.send_to_device("ESP32", payload_esp)
-        if self.ble_manager:
-            self.ble_manager.send_to_device("ESP32", payload_esp)
+        self._broadcast_student_updated(
+            student_serial=event.student_serial,
+            student_name=event.student_name,
+            faculty=event.faculty,
+            rfids=event.rfids,
+        )
 
     def _on_student_deleted(self, event: StudentDeletedEvent) -> None:
         """
