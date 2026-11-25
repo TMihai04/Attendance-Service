@@ -30,24 +30,35 @@ import com.orinj.attendance.ble.request.central.StudentDeleted
 import com.orinj.attendance.ble.request.central.StudentUpdated
 import com.orinj.attendance.ble.request.peripheric.AutoSyncStart
 import com.orinj.attendance.ble.request.peripheric.AutoSyncStop
+import com.orinj.attendance.ble.request.peripheric.SessionPush
+import com.orinj.attendance.ble.request.peripheric.SyncPush
 import com.orinj.attendance.ble.response.central.AuthAck
 import com.orinj.attendance.ble.response.central.AutoSyncAck
 import com.orinj.attendance.ble.response.central.DeleteAckResponse
 import com.orinj.attendance.ble.response.central.DisconnectAck
 import com.orinj.attendance.ble.response.central.RegisterStudentResponse
+import com.orinj.attendance.ble.response.central.SessionPushAck
 import com.orinj.attendance.ble.response.central.SyncReply
 import com.orinj.attendance.ble.response.central.toEntity
+import com.orinj.attendance.persistence.DataRepository
 import com.orinj.attendance.persistence.LocalDatabase
 import com.orinj.attendance.persistence.OfflineDataRepository
 import com.orinj.attendance.persistence.entity.Attendance
 import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Course
+import com.orinj.attendance.persistence.entity.Session
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.datastore
+import com.orinj.attendance.utils.getPreferencesSyncTimestamp
 import com.orinj.attendance.utils.getUtcNow
+import com.orinj.attendance.utils.makeToast
 import com.orinj.attendance.utils.setPreferencesSyncTimestamp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -77,20 +88,26 @@ object BleManager {
 
     private var isAuthenticated: Boolean = false
 
-    private var methods: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>? = null
     private var appId: String? = null
 
     private var bluetoothManager: BluetoothManager? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var gattServer: BluetoothGattServer? = null
-    private var bleWorker: BleBackgroundWorker? = null
 
-    private val SERVICE_UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
-    private val CHARACTERISTIC_UUID_RX = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
-    private val CHARACTERISTIC_UUID_TX = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    private var bleWorker: BleBackgroundWorker? = null
+    private var bleWorkerCallbacks: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>? = null
+
+    private val coroutineScope = CoroutineScope(Job() + Dispatchers.IO)
+    private var sessionExpiryCoroutine: (suspend () -> Unit)? = null
+    private var jobHandle: Job? = null
+
+    private val SERVICE_UUID = UUID.fromString("0e262960-ebfc-4437-9142-ae016b51a917")
+    private val CHARACTERISTIC_UUID_RX = UUID.fromString("0e262961-ebfc-4437-9142-ae016b51a917")
+    private val CHARACTERISTIC_UUID_TX = UUID.fromString("0e262962-ebfc-4437-9142-ae016b51a917")
     private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
     private val parcelServiceUuid = ParcelUuid(SERVICE_UUID)
+
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
@@ -123,11 +140,10 @@ object BleManager {
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 bleWorker = BleBackgroundWorker(
-                    methods = methods!!,
+                    callbacks = bleWorkerCallbacks!!,
                     gattServer = gattServer!!,
                     serviceUuid = SERVICE_UUID,
                     characteristicUuid = CHARACTERISTIC_UUID_TX,
-                    appId = appId!!,
                 )
 
                 startAdvertising()
@@ -361,16 +377,45 @@ object BleManager {
             db.attendanceCountDao()
         )
 
-        // Auth
-        methods = mapOf(
+        // Session db watcher job
+        sessionExpiryCoroutine = suspend {
+            while (true) {
+                val expiredSessionsWithAttendance = dataRepository.getExpiredSessionsWithAttendance(getUtcNow()).first()
+
+                expiredSessionsWithAttendance.forEach { (session, attendances) ->
+                    var result = false
+
+                    try {
+                         result = sendMessage(SessionPush.fromData(session, attendances))
+                    } catch (e: SecurityException) {
+                        e.message?.let { Log.e(TAG, it) }
+                    }
+
+                    // TODO: Perhaps move deletion logic to `SESSION_PUSH_ACK` callback
+                    if (result) {
+                        dataRepository.deleteSession(session)
+                    }
+                }
+
+                if (!isAutoSyncEnabled.first()) break
+
+                // Sleep for 10 seconds so we don't max out CPU
+                delay(10 * 1000)
+            }
+        }
+
+        // Worker callbacks
+        bleWorkerCallbacks = mapOf(
             LaptopAnnounce::class to { _ ->
-                try {
-                    sendMessage(AuthRequest(deviceId = appId!!))
-                } catch (_: SecurityException) { }
+                try { sendMessage(AuthRequest(deviceId = appId!!)) }
+                catch (e: SecurityException) { e.message?.let { Log.e(TAG, it) } }
             },
             AuthAck::class to { _ ->
                 setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
                 isAuthenticated = true
+
+                try { syncManual(context, dataRepository) }
+                catch (e: SecurityException) { e.message?.let { Log.e(TAG, it) } }
             },
             SyncReply::class to { m ->
                 val msg = m as SyncReply
@@ -485,6 +530,16 @@ object BleManager {
 
                 setAutoSync(msg.autoSync)
                 setAutoSyncProcessing(false)
+
+                if (msg.autoSync) {
+                    try { syncManual(context, dataRepository) }
+                    catch (e: SecurityException) { e.message?.let { Log.e(TAG, it) } }
+
+                    jobHandle = coroutineScope.launch { sessionExpiryCoroutine?.invoke() }
+                } else {
+                    jobHandle?.cancel()
+                    jobHandle = null
+                }
             },
             RegisterStudentResponse::class to { _ ->
                 runBlocking {
@@ -545,6 +600,17 @@ object BleManager {
                     dataRepository.deleteCourse(course)
 
                     setPreferencesSyncTimestamp(context, getUtcNow())
+                }
+            },
+            SessionPushAck::class to { m ->
+                val msg = m as SessionPushAck
+
+                runBlocking {
+                    msg.attendanceMetrics.forEach { (serial, metricsByCourse) ->
+                        metricsByCourse.forEach { (course, metrics) ->
+                            dataRepository.upsertAttendanceCount(metrics.toEntity(serial, course))
+                        }
+                    }
                 }
             }
         )
@@ -692,6 +758,42 @@ object BleManager {
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun stopAutoSync() {
         sendMessage(AutoSyncStop())
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun syncManual(
+        context: Context,
+        dataRepository: DataRepository,
+    ): Boolean {
+        setIsSyncing(true)
+
+        var result = false
+        runBlocking {
+            val timestamp = getUtcNow()
+            val syncTimestamp = getPreferencesSyncTimestamp(context)!!
+            val sessionsAfterTimestamp = dataRepository.getSessionsAfterTimestamp(syncTimestamp).first()
+            val attendancesAfterTimestamp = dataRepository.getAttendancesAfterTimestamp(syncTimestamp).first()
+            val studentsWithCardAfterTimestamp = dataRepository.getStudentsWithCardAfterTimestamp(syncTimestamp).first()
+
+            result = sendMessage(
+                SyncPush.fromData(
+                    timestamp = syncTimestamp,
+                    sessions = sessionsAfterTimestamp,
+                    attendances = attendancesAfterTimestamp,
+                    students = studentsWithCardAfterTimestamp,
+                )
+            )
+
+            if (!result) {
+                makeToast(context, "Error syncing with central device")
+                setIsSyncing(false)
+            } else {
+                attendancesAfterTimestamp.forEach { dataRepository.deleteAttendance(it) }
+                sessionsAfterTimestamp.forEach { if (it.expiresAt <= timestamp) dataRepository.deleteSession(it) }
+            }
+        }
+
+        return result
     }
 
     fun setBleState(newState: Int) {

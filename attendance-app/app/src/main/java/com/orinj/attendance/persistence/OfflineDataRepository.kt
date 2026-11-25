@@ -149,4 +149,6 @@ class OfflineDataRepository(
     override fun getSessionsForCourse(courseId: String): Flow<List<Session>> = sessionDao.getSessionsForCourse(courseId)
 
     override fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>> = sessionDao.getSessionsAfterTimestamp(timestamp)
+
+    override fun getExpiredSessionsWithAttendance(timestamp: Long): Flow<Map<Session, List<Attendance>>> = sessionDao.getExpiredSessionsWithAttendance(timestamp)
 }

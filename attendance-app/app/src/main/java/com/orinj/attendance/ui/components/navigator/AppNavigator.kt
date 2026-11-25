@@ -27,7 +27,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.orinj.attendance.ble.BleManager
-import com.orinj.attendance.ble.request.peripheric.ScanNotification
 import com.orinj.attendance.ble.request.peripheric.SyncPush
 import com.orinj.attendance.persistence.DataRepository
 import com.orinj.attendance.persistence.LocalDatabase
@@ -121,10 +120,6 @@ fun AppNavigator(
                     nfcViewModel.resetContent()
                 },
                 onSuccessAction = {
-                    nfcViewModel.resetModel()
-                    registerViewModel.resetState()
-                },
-                onSave = {
                     coroutineScope.launch {
                         val result = dataRepository.insertStudentAndCard(
                             student = uiState.toEntity(),
@@ -133,10 +128,11 @@ fun AppNavigator(
                                 studentId = uiState.serial
                             )
                         )
-                        if (result == -1L) {
-                            makeToast(context, "Student with this card already registered")
-                        }
+                        if (result == -1L) { makeToast(context, "Student with this card already registered") }
+                        else { registerViewModel.resetState() }
                     }
+
+                    nfcViewModel.resetModel()
                 }
             )
         }
@@ -366,34 +362,7 @@ fun AppNavigator(
                     }
                 },
                 isSyncing = isSyncing,
-                onSync = {
-                    BleManager.setIsSyncing(true)
-
-                    coroutineScope.launch {
-                        val timestamp = getUtcNow()
-                        val syncTimestamp = getPreferencesSyncTimestamp(context)!!
-                        val sessionsAfterTimestamp = dataRepository.getSessionsAfterTimestamp(syncTimestamp).first()
-                        val attendancesAfterTimestamp = dataRepository.getAttendancesAfterTimestamp(syncTimestamp).first()
-                        val studentsWithCardAfterTimestamp = dataRepository.getStudentsWithCardAfterTimestamp(syncTimestamp).first()
-
-                        val result = BleManager.sendMessage(
-                            SyncPush.fromData(
-                                timestamp = syncTimestamp,
-                                sessions = sessionsAfterTimestamp,
-                                attendances = attendancesAfterTimestamp,
-                                students = studentsWithCardAfterTimestamp,
-                            )
-                        )
-
-                        if (!result) {
-                            makeToast(context, "Error syncing with central device")
-                            BleManager.setIsSyncing(false)
-                        } else {
-                            attendancesAfterTimestamp.forEach { dataRepository.deleteAttendance(it) }
-                            sessionsAfterTimestamp.forEach { if (it.expiresAt <= timestamp) dataRepository.deleteSession(it) }
-                        }
-                    }
-                },
+                onSync = { BleManager.syncManual(context, dataRepository) },
                 connectedDevice = connectedDevice,
             )
         }

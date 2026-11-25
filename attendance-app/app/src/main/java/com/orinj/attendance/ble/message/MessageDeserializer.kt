@@ -20,6 +20,7 @@ import com.orinj.attendance.ble.response.central.ErrorResponse
 import com.orinj.attendance.ble.response.central.DeleteAckResponse
 import com.orinj.attendance.ble.response.central.DisconnectAck
 import com.orinj.attendance.ble.response.central.RegisterStudentResponse
+import com.orinj.attendance.ble.response.central.SessionPushAck
 import com.orinj.attendance.ble.response.central.SyncReply
 import com.orinj.attendance.utils.Constants
 import java.lang.reflect.Type
@@ -45,6 +46,7 @@ class MessageDeserializer : JsonDeserializer<MessageJSONable> {
                 Constants.BleAction.DISCONNECT_ACK -> DisconnectAck::class.java
                 Constants.BleAction.AUTO_SYNC_ACK -> AutoSyncAck::class.java
                 Constants.BleAction.REGISTER_STUDENT -> RegisterStudentResponse::class.java
+                Constants.BleAction.SESSION_PUSH_ACK -> SessionPushAck::class.java
                 else -> {
                     Log.e("BleParser", "action: $action")
                     throw JsonParseException("Unknown action: $action")

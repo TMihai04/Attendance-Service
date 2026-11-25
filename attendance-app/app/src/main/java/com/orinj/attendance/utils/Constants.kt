@@ -45,7 +45,8 @@ object Constants {
         const val RFID_DELETED = "RFID_DELETED"
         const val CLASS_UPDATED = "CLASS_UPDATED"
         const val CLASS_DELETED = "CLASS_DELETED"
-        const val SCAN = "SCAN"
+        const val SESSION_PUSH = "SESSION_PUSH"
+        const val SESSION_PUSH_ACK = "SESSION_PUSH_ACK"
     }
 
     object Preferences {

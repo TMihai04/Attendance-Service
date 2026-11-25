@@ -100,4 +100,6 @@ interface DataRepository {
     fun getSessionsForCourse(courseId: String): Flow<List<Session>>
 
     fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>>
+
+    fun getExpiredSessionsWithAttendance(timestamp: Long): Flow<Map<Session, List<Attendance>>>
 }
