@@ -6,11 +6,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -25,6 +27,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.orinj.attendance.ble.BleManager
+import com.orinj.attendance.ble.request.peripheric.ScanNotification
 import com.orinj.attendance.ble.request.peripheric.SyncPush
 import com.orinj.attendance.persistence.DataRepository
 import com.orinj.attendance.persistence.LocalDatabase
@@ -157,8 +160,8 @@ fun AppNavigator(
                 } ?: flowOf(null)
             }.collectAsState(null)
 
-            if (coursesWithActiveSessions.isEmpty()) {
-                attendanceViewModel.setSelectorState(true)
+            LaunchedEffect(coursesWithActiveSessions) {
+                attendanceViewModel.setSelectorState(coursesWithActiveSessions.isNotEmpty())
             }
 
             DisposableEffect(Unit) {
@@ -184,6 +187,7 @@ fun AppNavigator(
                     if (cardWithStudent != null && (cardWithStudent as Map<out Any?, Any?>).isNotEmpty()) {
                         val card: Card = cardWithStudent!!.keys.elementAt(0)
                         val student: Student = cardWithStudent!![card]!!
+
                         coroutineScope.launch {
                             val result = dataRepository.insertAttendance(uiState.toEntity(student))
                             if (result == -1L) {
@@ -292,6 +296,7 @@ fun AppNavigator(
             val isAutoSyncEnabled by bleConnectorViewModel.isAutoSyncEnabled.collectAsState()
             val isProcessingAutoSync by bleConnectorViewModel.isProcessingAutoSync.collectAsState()
             val isSyncing by bleConnectorViewModel.isSyncing.collectAsState()
+            val connectedDevice by bleConnectorViewModel.connectedDevice.collectAsState()
 
             val permissionsRequester = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
@@ -384,12 +389,12 @@ fun AppNavigator(
                             makeToast(context, "Error syncing with central device")
                             BleManager.setIsSyncing(false)
                         } else {
-                            // TODO: Delete sessions and attendances after sending. Attendance delete after send, Session delete after send (if ended)
                             attendancesAfterTimestamp.forEach { dataRepository.deleteAttendance(it) }
                             sessionsAfterTimestamp.forEach { if (it.expiresAt <= timestamp) dataRepository.deleteSession(it) }
                         }
                     }
-                }
+                },
+                connectedDevice = connectedDevice,
             )
         }
     }

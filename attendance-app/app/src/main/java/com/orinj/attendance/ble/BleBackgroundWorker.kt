@@ -116,16 +116,4 @@ class BleBackgroundWorker(
             }
         }
     }
-
-    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private fun sendAuthenticateDevice(device: BluetoothDevice) {
-        sendMessage(
-            device,
-            AuthRequest(deviceId = appId)
-        )
-    }
-
-    private fun syncPhaseOne(device: BluetoothDevice) {
-
-    }
 }
