@@ -548,6 +548,8 @@ object BleManager {
             },
             DisconnectAck::class to { _ ->
                 // TODO: Maybe move disconnect logic from callback here, at least partly
+                jobHandle?.cancel()
+                jobHandle = null
             },
             StudentUpdated::class to { m ->
                 val msg = m as StudentUpdated
@@ -719,6 +721,8 @@ object BleManager {
         Log.d(TAG, "Stopping GATT server")
 
         disconnectDevice()
+        jobHandle?.cancel()
+        jobHandle = null
         try {
             gattServer?.close().let { bleWorker = null }
             gattServer = null
