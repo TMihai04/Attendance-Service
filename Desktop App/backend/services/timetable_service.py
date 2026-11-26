@@ -239,7 +239,12 @@ class TimetableService:
             self.class_repo.mark_database_reset()
             return count
         now = get_current_epoch()
-        return self.class_repo.mark_all_pending_delete(updated_at=now)
+        active_classes = self.class_repo.get_all(include_deleted=False)
+        count = self.class_repo.mark_all_pending_delete(updated_at=now)
+        if count > 0 and self.event_bus:
+            for cls_item in active_classes:
+                self.event_bus.publish(ClassDeletedEvent(class_id=cls_item.class_id))
+        return count
 
     def create_subject(self, subject_name: str, color: str = "#2563eb", allow_existing: bool = False) -> SubjectModel:
         """Registers a new academic subject with a theme color."""
@@ -306,7 +311,7 @@ class TimetableService:
         """Erases all subjects from the database and cascades to classes."""
         if not self.subject_repo:
             return 0
-        all_classes = self.class_repo.get_all(include_deleted=False) if self.class_repo else []
+        all_classes = self.class_repo.get_all(include_deleted=False) if (complete_wipe and self.class_repo) else []
         if self.class_repo:
             self.erase_classes(complete_wipe=complete_wipe)
         if complete_wipe:
@@ -315,8 +320,9 @@ class TimetableService:
         else:
             count = self.subject_repo.soft_erase_all()
         if self.event_bus:
-            for c in all_classes:
-                self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
+            if complete_wipe:
+                for c in all_classes:
+                    self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
             self.event_bus.publish(SubjectDeletedEvent(subject_name="*"))
         return count
 

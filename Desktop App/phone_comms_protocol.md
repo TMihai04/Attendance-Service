@@ -237,7 +237,7 @@ Sends active/closed sessions created on the Phone, any unsynced attendance scans
 | `device_id` | `string` | No | Hardware address / Port | Client device identifier for multi-device sync and tombstone tracking. |
 | `device_name` | `string` | No | `null` | Optional human-readable device model / alias. |
 | `last_sync_timestamp` | `integer` | No | `0` | Unix timestamp of previous sync. Laptop returns records modified after this time. |
-| `server_db_id` | `string` | No | `null` | Database generation UUID received from the previous `SYNC_REPLY`. Used to detect DB reloads or hard resets. |
+| `server_db_id` | `string` | No | `null` | Database generation UUID received from the previous `SYNC_REPLY`. Must strictly match the Laptop's current `db_instance_id` (Option B): if omitted, `null`, or mismatched, all inbound items in the `SYNC_PUSH` are rejected and a full resync is triggered. |
 | `sessions` | `array[object]` | No | `[]` | Active or closed sessions created on the phone: `[{"session_id": "<id>", "class_id": "<cid>", "started_at": <epoch>, "scheduled_end": <epoch>, "created_at": <epoch>, "updated_at": <epoch>}]`. |
 | `attendances` | `array[object]` | No | `[]` | Unsynced attendance scans recorded on the phone: `[{"session_id": "<id>", "student_serial": "<serial>", "scan_time": <epoch>}]`. **The phone must only send unsynced attendances, not all attendances** (in case some scans were already transmitted in a previous sync while a session was still active). Identifies present students directly by `student_serial` (or `student_serial_number`); `rfid` is optional and not expected from the phone. |
 | `students` | `array[object]` | No | `[]` | Unified array of student models for both new registrations and profile edits: `[{"student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "rfids": ["<tag1>", "<tag2>"], "created_at": <epoch>, "updated_at": <epoch>}]`. Multi-card associations supported via `rfids` list (with fallback to single `rfid` string). Evaluated with First-Write-Wins on RFIDs and Last-Write-Wins on profile fields. When students are added or updated here, the Laptop emits `STUDENT_UPDATED` broadcasts to connected devices. |
@@ -254,20 +254,20 @@ Sends active/closed sessions created on the Phone, any unsynced attendance scans
 | `server_db_id` | `string` | Current database generation UUID on the Laptop. Stored by the Phone and echoed on future `SYNC_PUSH` requests. |
 | `sessions_accepted` | `integer` | Count of phone sessions successfully ingested into master database. |
 | `attendances_accepted` | `integer` | Count of unsynced scans successfully stored in master database. |
-| `rejected_registrations` | `array[string]` | Flat list of RFID strings rejected because the RFID already belonged to another student: `["CARD-CONFLICT-01"]`. |
-| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to invalid timestamp (`scan_time < started_at`), late scan rejection (`scan_time > scheduled_end`), or non-existent session ID: `["att-uuid-late-001"]`. |
+| `rejected_registrations` | `array[string]` | Flat list of RFID strings rejected either because the RFID already belonged to another student or because `server_db_id` was missing/mismatched: `["CARD-CONFLICT-01"]`. |
+| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to `server_db_id` mismatch, invalid timestamp (`scan_time < started_at`), late scan rejection (`scan_time > scheduled_end`), or non-existent session ID: `["att-uuid-late-001"]`. |
 | `server_updates` | `object` | Contains reference entities modified on server: `classes`, `students`, `rfids` (Phone does not maintain a `Subjects` or `Rooms` table; subject changes propagate to `classes`). Computed as a pre-modification snapshot prior to applying inbound push data to prevent echoing. The `pending_delete` field is omitted from all objects, and soft-deleted entities are strictly excluded. When `full_resync_required` is `true`, this contains the complete active master database. |
 | `tombstones_to_delete` | `object` | IDs flagged as `pending_delete`: `{"classes": [...], "students": [...], "rfids": [...]}`. Sent as empty arrays when `full_resync_required` is `true`. |
 | `attendance_metrics` | `object` | Student attendance counts per subject and class type: `{"<serial>": {"<subject>": {"course": X, "lab": Y, "seminar": Z}}}`. |
-| `full_resync_required` | `boolean` | Flagged `true` if: (1) device has not synced in $> 30$ days, (2) the Laptop loaded/imported a new database, or (3) the Laptop performed a hard delete / complete wipe of the database (or any table). When `true`, `server_updates` delivers the complete master database with empty tombstones so the phone clears and reloads its local reference mirror cleanly without needing a secondary request. |
+| `full_resync_required` | `boolean` | Flagged `true` if: (1) `server_db_id` is omitted, `null`, or differs from the Laptop's current database generation UUID (which rejects all inbound push items, populates `dropped_attendances`/`rejected_registrations`, and triggers `ScansDroppedEvent` on Desktop when non-empty), (2) device has not synced in $> 30$ days, (3) the Laptop loaded/imported a new database, or (4) the Laptop performed a hard delete / complete wipe of the database (or any table). When `true`, `server_updates` delivers the complete active master database with empty tombstones (`status: "SUCCESS"`) so the phone clears and reloads its local reference mirror cleanly without needing a secondary request. |
 
 #### Further Requests / Next Actions Triggered
 - Upon receiving `SYNC_REPLY`, the Phone:
-  1. If `full_resync_required` is `true`, clears local reference mirror tables and stores the new `server_db_id`.
+  1. If `full_resync_required` is `true`, clears local reference mirror tables (and any stale synced session/metric state from the previous database) and stores the new `server_db_id`.
   2. Applies `server_updates` (`Classes`, `Students`, `RFIDs`) to its local SQLite database.
   3. Stores `attendance_metrics` locally to show student attendance progress offline.
-  4. **Purges closed synced sessions and synced attendances** (while retaining any still-active session on the phone until it ends).
-  5. Displays any `rejected_registrations` warnings to the user.
+  4. **Purges closed synced sessions and synced attendances** (while retaining any still-active session on the phone until it ends when `full_resync_required` is `false`).
+  5. Displays any `rejected_registrations` / `dropped_attendances` warnings to the user (the Laptop also displays a `ScansDroppedEvent` warning popup whenever items are dropped or rejected).
   6. **Sends Phase 2 `DELETE_ACK`** to confirm tombstone deletion.
 
 #### Wire Example
@@ -810,7 +810,7 @@ Emitted when a student is registered via `REGISTER_STUDENT`, edited in the Lapto
 ### 4.2 `STUDENT_DELETED` (Live Student Deletion Broadcast)
 
 #### Trigger
-Emitted when a student is deleted from the Laptop UI.
+Emitted for each deleted student when a student is deleted from the Laptop UI or when soft-erasing the `Students` table with tombstones (`erase_students(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -839,7 +839,7 @@ Emitted when a student is deleted from the Laptop UI.
 ### 4.3 `RFID_DELETED` (Live RFID Card Unassignment Broadcast)
 
 #### Trigger
-Emitted when an RFID tag is deleted/unassigned from a student on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view).
+Emitted for each removed card when an RFID tag is unassigned on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view) or when soft-erasing the `RFIDs` table with tombstones (`erase_rfids(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -909,7 +909,7 @@ Emitted when a new timetable class is created or updated on the Laptop.
 ### 4.5 `CLASS_DELETED` (Live Timetable Class Deletion Broadcast)
 
 #### Trigger
-Emitted when a timetable class is deleted on the Laptop.
+Emitted for each deleted class when a timetable class is deleted on the Laptop, when deleting/erasing subjects, or when soft-erasing the `Classes` table with tombstones (`erase_classes(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -958,9 +958,9 @@ sequenceDiagram
     end
 
     Note over P,L: Step 2: Phase 1 Synchronization (Push & Pull)
-    P->>L: {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "sessions": [...], "attendances": [...], "modified_entries": {...}}
-    L->>L: Update SyncedDevices(Pixel-8, timestamp)
-    L-->>P: {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "sessions_accepted": 1, "attendances_accepted": 1, "server_updates": {...}, "tombstones_to_delete": {...}}
+    P->>L: {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "server_db_id": "...", "sessions": [...], "attendances": [...], "students": [...]}
+    L->>L: Verify server_db_id (Option B); reject all & full_resync if mismatch, else apply LWW/FWW & update SyncedDevices
+    L-->>P: {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "server_db_id": "...", "sessions_accepted": 1, "attendances_accepted": 1, "dropped_attendances": [...], "rejected_registrations": [...], "server_updates": {...}, "tombstones_to_delete": {...}, "full_resync_required": false}
 
     Note over P,L: Step 3: Local Mirror Updates & Phase 2 Multi-Device Purge Confirmation
     P->>P: Apply server updates & purge local tombstones
@@ -1132,13 +1132,13 @@ Whether the Phone is offline or connected during an active session:
 | `AUTO_SYNC_ON` | Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: true`) | Subscribes phone to live event broadcast stream |
 | `AUTO_SYNC_OFF`| Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: false`) | Mutes unsolicited live pushes while keeping request channel open |
 | `SESSION_PUSH` | Phone $\to$ Laptop | `session_id`, `class_id`, optional `started_at`/`scheduled_end`, `attendances` | `SESSION_PUSH_ACK` (`SUCCESS` with `message` & subject-only `attendance_metrics` / `ERROR`) | Creates session (if new), saves attendances unconditionally, emits `SyncCompletedEvent`; Phone updates subject metrics & purges delivered closed session |
-| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `server_db_id`, `sessions`, `attendances` (unsynced only), `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones, `server_db_id` & `full_resync_required`) | Phone updates local mirror, purges closed synced sessions & sends `DELETE_ACK`; Laptop broadcasts `STUDENT_UPDATED` for modified students |
+| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `server_db_id`, `sessions`, `attendances` (unsynced only), `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas/full snapshot, rejections, tombstones, `server_db_id` & `full_resync_required`) | If `server_db_id` mismatches or is missing (Option B), rejects all pushed items into `dropped_attendances`/`rejected_registrations` (+ `ScansDroppedEvent`) and sends full DB (`full_resync_required: true`). Otherwise applies push, updates local mirror, purges closed synced sessions & sends `DELETE_ACK`; Laptop broadcasts `STUDENT_UPDATED` for modified students |
 | `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `DELETE_ACK` (`status: "SUCCESS"` with `purged_count`) | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
 | `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` (`action`, `status`, `message`) / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phones (`AUTO_SYNC_ON`) and ESP32s |
 | `SEARCH_CLASSES (OPTIONAL)` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SEARCH_CLASSES` (`status: "SUCCESS"`, `classes`) | Updates timetable search results (optional; phone can query local mirror) |
 | `DISCONNECT` | Phone $\to$ Laptop | — | `DISCONNECT_ACK` (`status: "SUCCESS"`) | Graceful link layer termination |
 | `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfids`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & synchronizes `Phone_RFIDs` to match `rfids` |
-| `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` |
-| `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` |
+| `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` (also emitted per item on soft table erase) |
+| `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` (also emitted per item on soft table erase) |
 | `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror (also triggered by subject color changes) |
-| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions) |
+| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions & soft table erase) |

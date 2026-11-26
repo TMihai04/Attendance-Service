@@ -234,7 +234,14 @@ class StudentService:
             self.student_repo.mark_database_reset()
             return count
         now = get_current_epoch()
-        return self.student_repo.mark_all_students_pending_delete(updated_at=now)
+        active_students = self.student_repo.get_all(include_deleted=False)
+        count = self.student_repo.mark_all_students_pending_delete(updated_at=now)
+        if count > 0 and self.event_bus:
+            for student in active_students:
+                self.event_bus.publish(
+                    StudentDeletedEvent(student_serial=student.student_serial_number)
+                )
+        return count
 
     def erase_rfids(self, complete_wipe: bool = False) -> int:
         """Erases the RFIDs table either via complete wipe or pending delete."""
@@ -243,4 +250,14 @@ class StudentService:
             self.student_repo.mark_database_reset()
             return count
         now = get_current_epoch()
-        return self.student_repo.mark_all_rfids_pending_delete(updated_at=now)
+        active_rfids = self.student_repo.get_all_rfids(include_deleted=False)
+        count = self.student_repo.mark_all_rfids_pending_delete(updated_at=now)
+        if count > 0 and self.event_bus:
+            for rfid_item in active_rfids:
+                self.event_bus.publish(
+                    RfidDeletedEvent(
+                        rfid=rfid_item.rfid,
+                        student_serial=rfid_item.student_serial_number,
+                    )
+                )
+        return count

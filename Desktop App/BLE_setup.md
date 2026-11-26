@@ -95,7 +95,7 @@ The laptop's scanner discovers nearby devices **by the advertised `COMMS_UUID`**
   1. **Phones**: Connected and authenticated mobile clients (green card with `✕` disconnect button).
   2. **ESP32s**: Connected and authenticated RFID desk scanners (green card with assigned session badge and `✕` disconnect button).
   3. **Ready to connect**: All nearby discovered peripherals advertising `COMMS_UUID` awaiting operator connection (gray card with `+ Connect` action).
-- **Manual Disconnect**: When an operator clicks disconnect (`✕`) on any active device, the BLE link terminates cleanly and the device returns to the **Ready to connect** list. It will never reconnect automatically.
+- **Manual Disconnect**: When an operator clicks disconnect (`✕`) on any active device, the BLE link terminates cleanly and the stale discovery entry is removed immediately (reappearing in **Ready to connect** only if/when the peripheral starts advertising again). It will never reconnect automatically.
 
 ---
 

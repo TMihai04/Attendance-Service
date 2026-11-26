@@ -96,12 +96,14 @@ class SyncService:
                 pass
 
         dev = self.device_repo.get_device(device_id) if (self.device_repo and device_id) else None
+        # Option B: Require phone's server_db_id to match the current Desktop db_instance_id
+        db_mismatch = bool(current_db_id and phone_db_id != current_db_id)
 
-        if dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
+        if db_mismatch:
+            full_resync_required = True
+        elif dev and dev.get("last_sync_timestamp", 0) > 0 and dev["last_sync_timestamp"] < active_cutoff:
             full_resync_required = True
         elif last_sync > 0 and last_sync < active_cutoff:
-            full_resync_required = True
-        elif phone_db_id and current_db_id and phone_db_id != current_db_id:
             full_resync_required = True
         elif db_reset_at > 0 and last_sync > 0 and last_sync <= db_reset_at:
             if not dev or (current_db_id and dev.get("db_instance_id") != current_db_id):
@@ -155,209 +157,29 @@ class SyncService:
                 "rfids": self.student_repo.get_pending_deletion_rfids(),
             }
 
-        # 1. Ingest Offline Sessions Uploaded by Phone
-        sessions_in = payload.get("sessions", [])
-        sessions_accepted = 0
-        for s in sessions_in:
-            sid = s.get("session_id")
-            cid = s.get("class_id")
-            if not sid or not cid:
-                continue
-
-            _, changed = self._upsert_session_record(
-                session_id=sid,
-                class_id=cid,
-                started_at=s.get("started_at"),
-                scheduled_end=s.get("scheduled_end"),
-                created_at=s.get("created_at"),
-                updated_at=s.get("updated_at"),
-                now=now,
+        if db_mismatch:
+            # Option B: reject all inbound SYNC_PUSH items when server_db_id is missing or mismatched
+            sessions_accepted = 0
+            accepted_count = 0
+            dropped_attendances, rejected_registrations, dropped_items_details = (
+                self._collect_db_mismatch_rejections(payload, now)
             )
-            if changed:
-                sessions_accepted += 1
-
-        # 2. Ingest Students (Unified Upsert for Registrations & Profile Edits)
-        rejected_registrations = []
-        if "students" in payload:
-            target_students = payload.get("students", [])
+            logger.warning(
+                "[SyncService] server_db_id mismatch (phone=%r, desktop=%r): rejected %d sessions, %d students, %d attendances; forcing full_resync_required=True",
+                phone_db_id,
+                current_db_id,
+                len(payload.get("sessions", [])),
+                len(self._extract_inbound_students(payload)),
+                len(payload.get("attendances", [])),
+            )
         else:
-            # Backward-compatibility fallback for legacy payloads
-            modified = payload.get("modified_entries", {})
-            legacy_news = payload.get("new_students", []) or modified.get("new_students", [])
-            legacy_edits = modified.get("students", [])
-            target_students = legacy_news + legacy_edits
-
-        for st in target_students:
-            serial = (st.get("student_serial_number") or st.get("student_serial") or "").strip()
-            name = (st.get("student_name") or "").strip()
-            faculty = (st.get("faculty") or "").strip()
-            st_updated = st.get("updated_at", now)
-            st_created = st.get("created_at", st_updated)
-
-            # Normalize RFIDs: supports both 'rfids: List[str]' and fallback 'rfid: str'
-            raw_rfids = st.get("rfids")
-            if isinstance(raw_rfids, list):
-                card_list = [str(r).strip() for r in raw_rfids if str(r).strip()]
-            else:
-                single_rfid = (st.get("rfid") or st.get("RFID") or "").strip()
-                card_list = [single_rfid] if single_rfid else []
-
-            if not serial:
-                continue
-
-            existing_st = self.student_repo.get_student_by_serial(serial, include_deleted=True)
-
-            # Tombstone Protection: deleted students stay deleted
-            if existing_st and existing_st.pending_delete:
-                continue
-
-            student_modified = False
-
-            # Upsert Student Profile
-            if existing_st:
-                # Existing student: update profile if newer (LWW)
-                if st_updated > existing_st.updated_at:
-                    self.student_repo.update_student_profile(
-                        serial=serial,
-                        name=name or existing_st.student_name,
-                        faculty=faculty or existing_st.faculty,
-                        updated_at=st_updated,
-                    )
-                    student_modified = True
-            else:
-                # Brand new student: insert record
-                if name:
-                    new_st_obj = StudentModel(
-                        student_serial_number=serial,
-                        student_name=name,
-                        faculty=faculty or "General",
-                        created_at=st_created,
-                        updated_at=st_updated,
-                        pending_delete=False,
-                    )
-                    self.student_repo.create_student(new_st_obj)
-                    student_modified = True
-
-            # Process and attach each card in the received list
-            for rfid in card_list:
-                existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
-                if existing_card_owner:
-                    if existing_card_owner.student_serial_number != serial:
-                        # FWW: Card belongs to another student (record RFID string in rejected_registrations)
-                        if rfid not in rejected_registrations:
-                            rejected_registrations.append(rfid)
-                        continue
-                    else:
-                        # Already bound to this student
-                        continue
-
-                card_rec = self.student_repo.get_rfid_record(rfid, include_deleted=True)
-                if not card_rec:
-                    # Fresh new card for this student
-                    self.student_repo.create_rfid(
-                        RFIDModel(
-                            rfid=rfid,
-                            student_serial_number=serial,
-                            created_at=st_created,
-                            updated_at=st_updated,
-                            pending_delete=False,
-                        )
-                    )
-                    student_modified = True
-                elif card_rec.pending_delete:
-                    # Tombstone Wins: offline sync must not resurrect soft-deleted card
-                    pass
-
-            if student_modified and self.event_bus:
-                latest_st = self.student_repo.get_student_by_serial(serial)
-                if latest_st:
-                    latest_rfids = self.student_repo.get_rfids_for_student(serial)
-                    self.event_bus.publish(
-                        StudentUpdatedEvent(
-                            student_serial=serial,
-                            student_name=latest_st.student_name,
-                            faculty=latest_st.faculty,
-                            rfids=latest_rfids,
-                            source_device_id=device_id,
-                        )
-                    )
-
-        # 4. Ingest Uploaded Attendances & Filter Late Scans
-        attendances_in = payload.get("attendances", [])
-        accepted_count = 0
-        dropped_attendances = []
-        dropped_items_details: List[Dict[str, Any]] = []
-
-        for scan in attendances_in:
-            att_id = scan.get("attendance_id") or scan.get("id")
-            sid = scan.get("session_id")
-            scan_ts = scan.get("scan_time")
-            rfid = scan.get("scanned_rfid") or scan.get("rfid") or ""
-            serial = scan.get("student_serial_number") or scan.get("student_serial")
-
-            # Fallback to serial / RFID string identifier only if phone omitted attendance_id
-            drop_id = str(att_id) if att_id is not None else (str(serial) if serial else str(rfid))
-
-            session = self.session_repo.get_by_id(sid, include_deleted=True)
-            if not session:
-                dropped_attendances.append(drop_id)
-                dropped_items_details.append({
-                    "identifier": str(serial or rfid or drop_id),
-                    "scan_time": scan_ts,
-                    "reason": "Target session does not exist on this server",
-                    "session_id": sid,
-                    "attendance_id": drop_id,
-                })
-            elif scan_ts < session.started_at:
-                # Early Scan / Invalid Timestamp Dropper
-                dropped_attendances.append(drop_id)
-                dropped_items_details.append({
-                    "identifier": str(serial or rfid or drop_id),
-                    "scan_time": scan_ts,
-                    "reason": f"Invalid timestamp ({scan_ts}): earlier than session start ({session.started_at})",
-                    "session_id": sid,
-                    "attendance_id": drop_id,
-                })
-            elif scan_ts > session.scheduled_end:
-                # Late Scan Dropper
-                dropped_attendances.append(drop_id)
-                dropped_items_details.append({
-                    "identifier": str(serial or rfid or drop_id),
-                    "scan_time": scan_ts,
-                    "reason": f"Late scan ({scan_ts}): later than session end ({session.scheduled_end})",
-                    "session_id": sid,
-                    "attendance_id": drop_id,
-                })
-            else:
-                result = self.attendance_service.record_scan(
-                    session_id=sid,
-                    rfid=rfid,
-                    student_serial=serial,
-                    scan_time=scan_ts,
-                    source="PHONE",
-                )
-                if result.get("status") == "OK":
-                    accepted_count += 1
-                else:
-                    dropped_attendances.append(drop_id)
-                    drop_reason = result.get("reason") or result.get("message") or "Scan check-in rejected"
-                    dropped_items_details.append({
-                        "identifier": str(serial or rfid or drop_id),
-                        "scan_time": scan_ts,
-                        "reason": drop_reason,
-                        "session_id": sid,
-                        "attendance_id": drop_id,
-                    })
-
-        # Add any rejected card registrations to the dropped items list for UI display
-        for rej_rfid in rejected_registrations:
-            dropped_items_details.append({
-                "identifier": f"RFID: {rej_rfid}",
-                "scan_time": None,
-                "reason": "Card registration rejected: card already registered to another student",
-                "session_id": None,
-                "attendance_id": None,
-            })
+            (
+                sessions_accepted,
+                accepted_count,
+                dropped_attendances,
+                rejected_registrations,
+                dropped_items_details,
+            ) = self._ingest_sync_push_payload(payload, device_id=device_id, now=now)
 
         # 5. Calculate Student Attendance Metrics (Option A)
         attendance_metrics = self.attendance_repo.get_all_student_attendance_metrics()
@@ -481,6 +303,279 @@ class SyncService:
             "message": f"Successfully purged {purged_count} confirmed tombstone(s).",
             "purged_count": purged_count,
         }
+
+    @staticmethod
+    def _extract_inbound_students(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Extracts normalized inbound student entries from unified or legacy SYNC_PUSH payloads."""
+        if "students" in payload:
+            return payload.get("students", []) or []
+        modified = payload.get("modified_entries", {}) or {}
+        legacy_news = payload.get("new_students", []) or modified.get("new_students", []) or []
+        legacy_edits = modified.get("students", []) or []
+        return list(legacy_news) + list(legacy_edits)
+
+    @staticmethod
+    def _extract_student_rfids(student_entry: Dict[str, Any]) -> List[str]:
+        """Normalizes RFID tags from either 'rfids' list or single 'rfid'/'RFID' fallback."""
+        raw_rfids = student_entry.get("rfids")
+        if isinstance(raw_rfids, list):
+            return [str(r).strip() for r in raw_rfids if str(r).strip()]
+        single_rfid = (student_entry.get("rfid") or student_entry.get("RFID") or "").strip()
+        return [single_rfid] if single_rfid else []
+
+    @staticmethod
+    def _build_attendance_drop_id(scan: Dict[str, Any]) -> str:
+        """Builds a consistent string identifier for a rejected attendance scan."""
+        att_id = scan.get("attendance_id") or scan.get("id")
+        if att_id is not None:
+            return str(att_id)
+        serial = scan.get("student_serial_number") or scan.get("student_serial")
+        if serial:
+            return str(serial)
+        return str(scan.get("scanned_rfid") or scan.get("rfid") or "")
+
+    def _collect_db_mismatch_rejections(
+        self, payload: Dict[str, Any], now: int
+    ) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
+        """Collects all rejected IDs and UI warning details when server_db_id mismatches."""
+        reason = "Rejected: database mismatch (stale or missing server_db_id — full resync required)"
+        dropped_attendances: List[str] = []
+        rejected_registrations: List[str] = []
+        dropped_items_details: List[Dict[str, Any]] = []
+
+        for scan in payload.get("attendances", []) or []:
+            sid = scan.get("session_id")
+            scan_ts = scan.get("scan_time")
+            rfid = scan.get("scanned_rfid") or scan.get("rfid") or ""
+            serial = scan.get("student_serial_number") or scan.get("student_serial")
+            drop_id = self._build_attendance_drop_id(scan)
+            dropped_attendances.append(drop_id)
+            dropped_items_details.append({
+                "identifier": str(serial or rfid or drop_id or "Unknown"),
+                "scan_time": scan_ts,
+                "reason": reason,
+                "session_id": sid,
+                "attendance_id": drop_id,
+            })
+
+        for st in self._extract_inbound_students(payload):
+            serial = (st.get("student_serial_number") or st.get("student_serial") or "").strip()
+            name = (st.get("student_name") or "").strip()
+            scan_ts = st.get("updated_at") or st.get("registered_at") or now
+            card_list = self._extract_student_rfids(st)
+            if card_list:
+                for rfid in card_list:
+                    if rfid not in rejected_registrations:
+                        rejected_registrations.append(rfid)
+                    dropped_items_details.append({
+                        "identifier": f"{serial} / RFID: {rfid}" if serial else f"RFID: {rfid}",
+                        "rfid": rfid,
+                        "student_serial": serial or None,
+                        "scan_time": scan_ts,
+                        "reason": reason,
+                        "session_id": None,
+                        "attendance_id": None,
+                    })
+            elif serial or name:
+                dropped_items_details.append({
+                    "identifier": serial or name,
+                    "student_serial": serial or None,
+                    "scan_time": scan_ts,
+                    "reason": reason,
+                    "session_id": None,
+                    "attendance_id": None,
+                })
+
+        for sess in payload.get("sessions", []) or []:
+            sid = sess.get("session_id")
+            cid = sess.get("class_id")
+            if sid or cid:
+                dropped_items_details.append({
+                    "identifier": f"Session: {cid or sid}",
+                    "scan_time": sess.get("started_at") or now,
+                    "reason": reason,
+                    "session_id": sid,
+                    "attendance_id": None,
+                })
+
+        return dropped_attendances, rejected_registrations, dropped_items_details
+
+    def _ingest_sync_push_payload(
+        self, payload: Dict[str, Any], device_id: Optional[str], now: int
+    ) -> Tuple[int, int, List[str], List[str], List[Dict[str, Any]]]:
+        """Applies validated SYNC_PUSH sessions, students, and attendances to the DB."""
+        sessions_accepted = 0
+        for s in payload.get("sessions", []) or []:
+            sid = s.get("session_id")
+            cid = s.get("class_id")
+            if not sid or not cid:
+                continue
+
+            _, changed = self._upsert_session_record(
+                session_id=sid,
+                class_id=cid,
+                started_at=s.get("started_at"),
+                scheduled_end=s.get("scheduled_end"),
+                created_at=s.get("created_at"),
+                updated_at=s.get("updated_at"),
+                now=now,
+            )
+            if changed:
+                sessions_accepted += 1
+
+        rejected_registrations: List[str] = []
+        for st in self._extract_inbound_students(payload):
+            serial = (st.get("student_serial_number") or st.get("student_serial") or "").strip()
+            name = (st.get("student_name") or "").strip()
+            faculty = (st.get("faculty") or "").strip()
+            st_updated = st.get("updated_at", now)
+            st_created = st.get("created_at", st_updated)
+            card_list = self._extract_student_rfids(st)
+
+            if not serial:
+                continue
+
+            existing_st = self.student_repo.get_student_by_serial(serial, include_deleted=True)
+
+            # Tombstone Protection: deleted students stay deleted
+            if existing_st and existing_st.pending_delete:
+                continue
+
+            student_modified = False
+
+            if existing_st:
+                if st_updated > existing_st.updated_at:
+                    self.student_repo.update_student_profile(
+                        serial=serial,
+                        name=name or existing_st.student_name,
+                        faculty=faculty or existing_st.faculty,
+                        updated_at=st_updated,
+                    )
+                    student_modified = True
+            elif name:
+                self.student_repo.create_student(
+                    StudentModel(
+                        student_serial_number=serial,
+                        student_name=name,
+                        faculty=faculty or "General",
+                        created_at=st_created,
+                        updated_at=st_updated,
+                        pending_delete=False,
+                    )
+                )
+                student_modified = True
+
+            for rfid in card_list:
+                existing_card_owner = self.student_repo.get_by_rfid(rfid, include_deleted=False)
+                if existing_card_owner:
+                    if existing_card_owner.student_serial_number != serial:
+                        if rfid not in rejected_registrations:
+                            rejected_registrations.append(rfid)
+                    continue
+
+                card_rec = self.student_repo.get_rfid_record(rfid, include_deleted=True)
+                if not card_rec:
+                    self.student_repo.create_rfid(
+                        RFIDModel(
+                            rfid=rfid,
+                            student_serial_number=serial,
+                            created_at=st_created,
+                            updated_at=st_updated,
+                            pending_delete=False,
+                        )
+                    )
+                    student_modified = True
+
+            if student_modified and self.event_bus:
+                latest_st = self.student_repo.get_student_by_serial(serial)
+                if latest_st:
+                    latest_rfids = self.student_repo.get_rfids_for_student(serial)
+                    self.event_bus.publish(
+                        StudentUpdatedEvent(
+                            student_serial=serial,
+                            student_name=latest_st.student_name,
+                            faculty=latest_st.faculty,
+                            rfids=latest_rfids,
+                            source_device_id=device_id,
+                        )
+                    )
+
+        accepted_count = 0
+        dropped_attendances: List[str] = []
+        dropped_items_details: List[Dict[str, Any]] = []
+
+        for scan in payload.get("attendances", []) or []:
+            sid = scan.get("session_id")
+            scan_ts = scan.get("scan_time")
+            rfid = scan.get("scanned_rfid") or scan.get("rfid") or ""
+            serial = scan.get("student_serial_number") or scan.get("student_serial")
+            drop_id = self._build_attendance_drop_id(scan)
+
+            session = self.session_repo.get_by_id(sid, include_deleted=True)
+            if not session:
+                dropped_attendances.append(drop_id)
+                dropped_items_details.append({
+                    "identifier": str(serial or rfid or drop_id),
+                    "scan_time": scan_ts,
+                    "reason": "Target session does not exist on this server",
+                    "session_id": sid,
+                    "attendance_id": drop_id,
+                })
+            elif scan_ts < session.started_at:
+                dropped_attendances.append(drop_id)
+                dropped_items_details.append({
+                    "identifier": str(serial or rfid or drop_id),
+                    "scan_time": scan_ts,
+                    "reason": f"Invalid timestamp ({scan_ts}): earlier than session start ({session.started_at})",
+                    "session_id": sid,
+                    "attendance_id": drop_id,
+                })
+            elif scan_ts > session.scheduled_end:
+                dropped_attendances.append(drop_id)
+                dropped_items_details.append({
+                    "identifier": str(serial or rfid or drop_id),
+                    "scan_time": scan_ts,
+                    "reason": f"Late scan ({scan_ts}): later than session end ({session.scheduled_end})",
+                    "session_id": sid,
+                    "attendance_id": drop_id,
+                })
+            else:
+                result = self.attendance_service.record_scan(
+                    session_id=sid,
+                    rfid=rfid,
+                    student_serial=serial,
+                    scan_time=scan_ts,
+                    source="PHONE",
+                )
+                if result.get("status") == "OK":
+                    accepted_count += 1
+                else:
+                    dropped_attendances.append(drop_id)
+                    drop_reason = result.get("reason") or result.get("message") or "Scan check-in rejected"
+                    dropped_items_details.append({
+                        "identifier": str(serial or rfid or drop_id),
+                        "scan_time": scan_ts,
+                        "reason": drop_reason,
+                        "session_id": sid,
+                        "attendance_id": drop_id,
+                    })
+
+        for rej_rfid in rejected_registrations:
+            dropped_items_details.append({
+                "identifier": f"RFID: {rej_rfid}",
+                "scan_time": None,
+                "reason": "Card registration rejected: card already registered to another student",
+                "session_id": None,
+                "attendance_id": None,
+            })
+
+        return (
+            sessions_accepted,
+            accepted_count,
+            dropped_attendances,
+            rejected_registrations,
+            dropped_items_details,
+        )
 
     def _upsert_session_record(
         self,

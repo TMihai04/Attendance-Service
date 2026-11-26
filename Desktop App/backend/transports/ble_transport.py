@@ -107,8 +107,8 @@ class BLEManager:
         self.scan_interval = scan_interval
         self.write_response = write_response
 
-        # Silence third-party bleak scanner from flooding debug logs with raw radio packets
-        logging.getLogger("bleak").setLevel(logging.INFO)
+        # Enable debug logging for bleak BLE internals
+        logging.getLogger("bleak").setLevel(logging.DEBUG)
 
         self.devices: Dict[str, BleDeviceContext] = {}
         self._connecting: set = set()
@@ -721,6 +721,8 @@ class BLEManager:
                 # Deduplicate by device_id: if an older connection exists with the same device_id, clean it up
                 stale_auth_addrs = []
                 with self._registry_lock:
+                    self.discovered_devices.pop(ctx.address, None)
+                    self._logged_discovered_devices.discard(ctx.address)
                     for other_addr, other_ctx in list(self.devices.items()):
                         if other_addr != ctx.address and other_ctx.device_id == ctx.device_id:
                             stale_auth_addrs.append(other_addr)
@@ -859,6 +861,8 @@ class BLEManager:
             self._connecting.discard(addr)
             self._active_connect_tasks.pop(addr, None)
             ctx = self.devices.pop(addr, None)
+            self.discovered_devices.pop(addr, None)
+            self._logged_discovered_devices.discard(addr)
 
         if ctx and ctx.is_authenticated:
             dev_type = ctx.device_type or "BLE_DEVICE"
