@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +14,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
@@ -27,7 +27,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.orinj.attendance.ble.BleManager
-import com.orinj.attendance.ble.request.peripheric.SyncPush
 import com.orinj.attendance.persistence.DataRepository
 import com.orinj.attendance.persistence.LocalDatabase
 import com.orinj.attendance.persistence.OfflineDataRepository
@@ -48,11 +47,9 @@ import com.orinj.attendance.ui.components.viewmodel.NfcViewModel
 import com.orinj.attendance.ui.components.viewmodel.StudentMenuViewModel
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.getActivityOrNull
-import com.orinj.attendance.utils.getPreferencesSyncTimestamp
 import com.orinj.attendance.utils.getUtcNow
 import com.orinj.attendance.utils.makeToast
 import com.orinj.attendance.utils.toEntity
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
@@ -83,13 +80,17 @@ fun AppNavigator(
         modifier = modifier
     ) {
         composable<MainMenuRoute> {
+            val bleViewModel: BleConnectorViewModel = viewModel(viewModelStoreOwner = activity)
+            val hasSyncedBefore by bleViewModel.hasSyncedBefore.collectAsState()
+
             MainMenu(
                 onNfcRegister = { navController.navigate(NfcRegisterRoute) },
                 onNfcAttendance = { navController.navigate(NfcAttendanceRoute) },
                 onCourseSchedule = { navController.navigate(CourseScheduleRoute) },
                 onAttendanceSession = { navController.navigate(AttendanceSessionRoute) },
                 onStudentMenu = { navController.navigate(StudentMenuRoute) },
-                onBleConnector = { navController.navigate(BleConnectorRoute) }
+                onBleConnector = { navController.navigate(BleConnectorRoute) },
+                isScannerEnabled = hasSyncedBefore,
             )
         }
 
@@ -305,8 +306,6 @@ fun AppNavigator(
                 if (result.resultCode == Activity.RESULT_OK) BleManager.startGattServer(context)
             }
 
-            val coroutineScope = rememberCoroutineScope()
-
             LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                 if (Constants.Permissions.RUNTIME_BLE_PERMISSIONS.all {
                         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
@@ -338,7 +337,6 @@ fun AppNavigator(
                 onAdvertise = {
                     if (bleState == BleConnectorViewModel.BLE_STATE_CONNECTED) {
                         BleManager.disconnectDevice()
-                        // TODO: While disconnecting do something similar to `BLE_STATE_CONNECTING` ~ new state `BLE_STATE_DISCONNECTING`
                     } else if (BleManager.canAdvertise()) {
                         if (bleState != BleConnectorViewModel.BLE_STATE_ADVERTISE) {
                             BleManager.startGattServer(context)

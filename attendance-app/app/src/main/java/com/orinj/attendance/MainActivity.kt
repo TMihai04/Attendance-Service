@@ -30,9 +30,11 @@ import com.orinj.attendance.ble.BleManager
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.datastore
 import com.orinj.attendance.utils.getPreferencesAppId
+import com.orinj.attendance.utils.getPreferencesDbGenerationId
 import com.orinj.attendance.utils.getPreferencesSyncTimestamp
 import com.orinj.attendance.utils.getUUID4
 import com.orinj.attendance.utils.setPreferencesAppId
+import com.orinj.attendance.utils.setPreferencesDbGenerationId
 import com.orinj.attendance.utils.setPreferencesSyncTimestamp
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -59,6 +61,7 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         runBlocking {
             getPreferencesAppId(this@MainActivity) ?: setPreferencesAppId(this@MainActivity, getUUID4())
             getPreferencesSyncTimestamp(this@MainActivity) ?: setPreferencesSyncTimestamp(this@MainActivity, 0L)
+            getPreferencesDbGenerationId(this@MainActivity) ?: setPreferencesDbGenerationId(this@MainActivity, "")
 
             // Initialize BLE manager
             BleManager.init(this@MainActivity)

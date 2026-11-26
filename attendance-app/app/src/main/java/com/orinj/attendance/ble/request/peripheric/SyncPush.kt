@@ -16,6 +16,7 @@ data class SyncPush(
     @SerializedName("sessions") val sessions: List<SessionObject>,
     @SerializedName("attendances") val attendances: List<AttendanceObject>,
     @SerializedName("students") val students: List<StudentObject>,
+    @SerializedName("server_db_id") val serverDbId: String,
 ): MessageJSONable() {
     data class SessionObject(
         @SerializedName("session_id") val id: String,
@@ -46,7 +47,8 @@ data class SyncPush(
             timestamp: Long,
             sessions: List<Session>,
             attendances: List<Attendance>,
-            students: Map<Student, List<Card>>
+            students: Map<Student, List<Card>>,
+            dbGenId: String,
         ): SyncPush {
             val sessionObjects = sessions.map { SessionObject(
                 id = it.id,
@@ -76,7 +78,8 @@ data class SyncPush(
                 listSyncTimestamp = timestamp,
                 sessions = sessionObjects,
                 attendances = attendanceObjects,
-                students = studentObjects
+                students = studentObjects,
+                serverDbId = dbGenId,
             )
         }
     }

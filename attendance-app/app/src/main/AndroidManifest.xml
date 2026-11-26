@@ -23,7 +23,9 @@
             android:exported="true"
             android:theme="@style/Theme.Attendance"
             android:windowSoftInputMode="adjustResize"
-            android:permission="android.permission.DISPATCH_NFC_MESSAGE">
+            android:permission="android.permission.DISPATCH_NFC_MESSAGE"
+            android:screenOrientation="portrait"
+            android:configChanges="keyboardHidden|orientation|screenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
