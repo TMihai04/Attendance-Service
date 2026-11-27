@@ -422,95 +422,87 @@ object BleManager {
             SyncReply::class to { m ->
                 val msg = m as SyncReply
 
-                runBlocking {
+                runBlocking(Dispatchers.IO) {
                     if (msg.fullResyncRequired) {
-                        launch {
-                            dataRepository.deleteAllCourses()
-                            dataRepository.deleteAllStudents()
-                        }
+                        dataRepository.deleteAllCourses()
+                        dataRepository.deleteAllStudents()
                     } else {
-                        launch {
-                            Log.d(TAG, "rejecting att and reg - START")
-                            msg.rejectedAttendances.forEach {
-                                dataRepository.deleteAttendance(
-                                    Attendance(
-                                        id = it,
-                                        sessionId = "",
-                                        studentId = ""
-                                    )
+                        Log.d(TAG, "rejecting att and reg - START")
+                        msg.rejectedAttendances.forEach {
+                            dataRepository.deleteAttendance(
+                                Attendance(
+                                    id = it,
+                                    sessionId = "",
+                                    studentId = ""
                                 )
-                            }
-                            msg.rejectedRegistrations.forEach {
-                                dataRepository.deleteCard(
-                                    Card(
-                                        rfid = it,
-                                        studentId = ""
-                                    )
-                                )
-                            }
-                            Log.d(TAG, "rejecting att and reg - DONE")
+                            )
                         }
+                        msg.rejectedRegistrations.forEach {
+                            dataRepository.deleteCard(
+                                Card(
+                                    rfid = it,
+                                    studentId = ""
+                                )
+                            )
+                        }
+                        Log.d(TAG, "rejecting att and reg - DONE")
 
-                        launch {
-                            Log.d(TAG, "deleting tombstones - START")
-                            msg.tombstones.classes.forEach {
-                                dataRepository.deleteCourse(
-                                    Course(
-                                        id = it,
-                                        subject = "",
-                                        type = "",
-                                        room = "",
-                                        weekParity = null,
-                                        startInHours = 0,
-                                        duration = 0,
-                                    )
+                        Log.d(TAG, "deleting tombstones - START")
+                        msg.tombstones.classes.forEach {
+                            dataRepository.deleteCourse(
+                                Course(
+                                    id = it,
+                                    subject = "",
+                                    type = "",
+                                    room = "",
+                                    weekParity = null,
+                                    startInHours = 0,
+                                    duration = 0,
                                 )
-                            }
-                            msg.tombstones.rfids.forEach {
-                                dataRepository.deleteCard(
-                                    Card(
-                                        rfid = it,
-                                        studentId = ""
-                                    )
-                                )
-                            }
-                            msg.tombstones.students.forEach {
-                                dataRepository.deleteStudent(
-                                    Student(
-                                        serial = it,
-                                        name = "",
-                                        faculty = ""
-                                    )
-                                )
-                            }
-                            Log.d(TAG, "deleting tombstones - DONE")
+                            )
                         }
+                        msg.tombstones.rfids.forEach {
+                            dataRepository.deleteCard(
+                                Card(
+                                    rfid = it,
+                                    studentId = ""
+                                )
+                            )
+                        }
+                        msg.tombstones.students.forEach {
+                            dataRepository.deleteStudent(
+                                Student(
+                                    serial = it,
+                                    name = "",
+                                    faculty = ""
+                                )
+                            )
+                        }
+                        Log.d(TAG, "deleting tombstones - DONE")
                     }
 
-                    launch {
-                        Log.d(TAG, "Upserting course, student, card - START")
-                        msg.serverUpdates.classes.forEach {
-                            dataRepository.upsertCourse(it.toEntity())
-                        }
-                        msg.serverUpdates.students.forEach {
-                            dataRepository.upsertStudent(it.toEntity())
-                        }
-                        msg.serverUpdates.rfids.forEach {
-                            dataRepository.upsertCard(it.toEntity())
-                        }
-                        Log.d(TAG, "Upserting course, student, card - DONE")
-
-                        Log.d(TAG, "Upserting metrics - START")
-                        msg.attendanceMetrics.forEach { (serial, metricsByCourse) ->
-                            metricsByCourse.forEach { (course, metrics) ->
-                                dataRepository.upsertAttendanceCount(metrics.toEntity(serial, course))
-                            }
-                        }
-                        Log.d(TAG, "Upserting metrics - DONE")
+                    Log.d(TAG, "Upserting course, student, card - START")
+                    msg.serverUpdates.classes.forEach {
+                        dataRepository.upsertCourse(it.toEntity())
                     }
+                    msg.serverUpdates.students.forEach {
+                        dataRepository.upsertStudent(it.toEntity())
+                    }
+                    msg.serverUpdates.rfids.forEach {
+                        dataRepository.upsertCard(it.toEntity())
+                    }
+                    Log.d(TAG, "Upserting course, student, card - DONE")
+
+                    Log.d(TAG, "Upserting metrics - START")
+                    msg.attendanceMetrics.forEach { (serial, metricsByCourse) ->
+                        metricsByCourse.forEach { (course, metrics) ->
+                            dataRepository.upsertAttendanceCount(metrics.toEntity(serial, course))
+                        }
+                    }
+                    Log.d(TAG, "Upserting metrics - DONE")
                 }
 
-                runBlocking {
+                runBlocking(Dispatchers.IO) {
                     setPreferencesSyncTimestamp(context, msg.serverTimestamp)
                     setPreferencesDbGenerationId(context, msg.serverDbId)
                     setHasSyncedBefore(true)

@@ -162,17 +162,11 @@ private fun MenuButton(
 ) {
     Button(
         shape = MaterialTheme.shapes.small,
-        colors = ButtonColors(
-            containerColor = Color(0xFF16574E),
-            contentColor = Color.Unspecified,
-            disabledContainerColor = Color.Unspecified,
-            disabledContentColor = Color.Unspecified,
-        ),
         onClick = onClick,
         enabled = enabled,
         modifier = modifier,
     ) {
-        Text(text, color = Color.White)
+        Text(text)
     }
 }
 

@@ -259,6 +259,9 @@ fun AppNavigator(
             val uiState by studentMenuViewModel.uiState.collectAsState()
             val isDialogOpen by studentMenuViewModel.isDialogOpen.collectAsState()
 
+            val bleViewModel: BleConnectorViewModel = viewModel(viewModelStoreOwner = activity)
+            val hasSyncedBefore by bleViewModel.hasSyncedBefore.collectAsState()
+
             val studentsWithFaculty by remember {
                 dataRepository.getAllStudentsWithFaculty()
             }.collectAsState(emptyMap())
@@ -279,7 +282,10 @@ fun AppNavigator(
                 onValueChanged = studentMenuViewModel::updateState,
                 studentsByFaculty = studentsWithFaculty,
                 studentAttendanceCounts = studentAttendanceCounts,
-                onAddStudents = { navController.navigate(NfcRegisterRoute) },
+                onAddStudents = {
+                    if (hasSyncedBefore) { navController.navigate(NfcRegisterRoute) }
+                    else { makeToast(context, "Connect to central device once before adding students") }
+                },
                 isDialogOpen = isDialogOpen,
                 onOpenDialog = { studentMenuViewModel.setDialog(true) },
                 onCancelDialog = studentMenuViewModel::resetModel
