@@ -46,14 +46,15 @@ import com.orinj.attendance.persistence.OfflineDataRepository
 import com.orinj.attendance.persistence.entity.Attendance
 import com.orinj.attendance.persistence.entity.Card
 import com.orinj.attendance.persistence.entity.Course
-import com.orinj.attendance.persistence.entity.Session
 import com.orinj.attendance.persistence.entity.Student
 import com.orinj.attendance.ui.components.viewmodel.BleConnectorViewModel
 import com.orinj.attendance.utils.Constants
 import com.orinj.attendance.utils.datastore
+import com.orinj.attendance.utils.getPreferencesDbGenerationId
 import com.orinj.attendance.utils.getPreferencesSyncTimestamp
 import com.orinj.attendance.utils.getUtcNow
 import com.orinj.attendance.utils.makeToast
+import com.orinj.attendance.utils.setPreferencesDbGenerationId
 import com.orinj.attendance.utils.setPreferencesSyncTimestamp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -86,7 +87,8 @@ object BleManager {
     private val _connectedDevice = MutableStateFlow<BluetoothDevice?>(null)
     val connectedDevice = _connectedDevice.asStateFlow()
 
-    private var isAuthenticated: Boolean = false
+    private val _hasSyncedBefore = MutableStateFlow(false)
+    var hasSyncedBefore = _hasSyncedBefore.asStateFlow()
 
     private var appId: String? = null
 
@@ -172,8 +174,6 @@ object BleManager {
                     setBleState(BleConnectorViewModel.BLE_STATE_CONNECTING)
                     setConnectedDevice(device)
                     stopAdvertising()
-                    isAuthenticated = false
-                    // TODO: !! Multiple devices can connect for this service. Check for auth when saving device reference
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     Log.d(TAG, "Disconnected a device")
@@ -282,6 +282,7 @@ object BleManager {
                     offset,
                     null
                 )
+                return
             }
 
             gattServer?.sendResponse(
@@ -324,6 +325,7 @@ object BleManager {
                     offset,
                     null
                 )
+                return
             }
 
             if (responseNeeded) {
@@ -338,7 +340,7 @@ object BleManager {
             }
 
             val jsonString = value?.decodeToString()
-            Log.d(TAG, "r=$requestId, ch=${characteristic?.uuid}, pw=$preparedWrite, rn=$responseNeeded, of=$offset, v=$jsonString")
+            Log.d(TAG, "r=$requestId, ch=${characteristic.uuid}, pw=$preparedWrite, rn=$responseNeeded, of=$offset, v=$jsonString")
 
             bleWorker?.handleRequest(device, offset, value)
         }
@@ -359,6 +361,7 @@ object BleManager {
     suspend fun init(context: Context) {
         // For `BleManager`
         appId = context.datastore.data.map { preferences -> preferences[Constants.Preferences.APP_ID] }.first()
+        setHasSyncedBefore(!context.datastore.data.map { preferences -> preferences[Constants.Preferences.DB_GENERATION_ID] }.first().isNullOrEmpty())
         bluetoothManager = context.getSystemService(BluetoothManager::class.java)
         bluetoothAdapter = bluetoothManager?.adapter
         advertiser = bluetoothAdapter?.bluetoothLeAdvertiser
@@ -412,7 +415,6 @@ object BleManager {
             },
             AuthAck::class to { _ ->
                 setBleState(BleConnectorViewModel.BLE_STATE_CONNECTED)
-                isAuthenticated = true
 
                 try { syncManual(context, dataRepository) }
                 catch (e: SecurityException) { e.message?.let { Log.e(TAG, it) } }
@@ -510,6 +512,8 @@ object BleManager {
 
                 runBlocking {
                     setPreferencesSyncTimestamp(context, msg.serverTimestamp)
+                    setPreferencesDbGenerationId(context, msg.serverDbId)
+                    setHasSyncedBefore(true)
                 }
 
                 try {
@@ -547,7 +551,6 @@ object BleManager {
                 }
             },
             DisconnectAck::class to { _ ->
-                // TODO: Maybe move disconnect logic from callback here, at least partly
                 jobHandle?.cancel()
                 jobHandle = null
             },
@@ -730,6 +733,7 @@ object BleManager {
             e.message?.let { Log.e(TAG, it) }
         }
 
+        setConnectedDevice(null) // So connection isn't hanging when gatt server dies
         setIsSyncing(false)
         setAutoSyncProcessing(false)
         setAutoSync(false)
@@ -778,6 +782,7 @@ object BleManager {
             val sessionsAfterTimestamp = dataRepository.getSessionsAfterTimestamp(syncTimestamp).first()
             val attendancesAfterTimestamp = dataRepository.getAttendancesAfterTimestamp(syncTimestamp).first()
             val studentsWithCardAfterTimestamp = dataRepository.getStudentsWithCardAfterTimestamp(syncTimestamp).first()
+            val dbGenId = getPreferencesDbGenerationId(context)!!
 
             result = sendMessage(
                 SyncPush.fromData(
@@ -785,6 +790,7 @@ object BleManager {
                     sessions = sessionsAfterTimestamp,
                     attendances = attendancesAfterTimestamp,
                     students = studentsWithCardAfterTimestamp,
+                    dbGenId = dbGenId,
                 )
             )
 
@@ -821,4 +827,8 @@ object BleManager {
     }
 
     fun getConnectedDevice(): BluetoothDevice? = _connectedDevice.value
+
+    fun setHasSyncedBefore(newState: Boolean) {
+        _hasSyncedBefore.value = newState
+    }
 }

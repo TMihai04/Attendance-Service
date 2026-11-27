@@ -33,6 +33,7 @@ fun MainMenu(
     onAttendanceSession: () -> Unit,
     onStudentMenu: () -> Unit,
     onBleConnector: () -> Unit,
+    isScannerEnabled: Boolean,
 ) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -74,22 +75,35 @@ fun MainMenu(
 
                     MenuSection(
                         title = "Scanner",
-                        buttons = listOf(
-                            {
+                        buttons = mutableListOf(
+                            @Composable {
                                 MenuButton(
                                     onClick = onNfcRegister,
                                     text = "Register student",
-                                    modifier = menuButtonModifier
+                                    modifier = menuButtonModifier,
+                                    enabled = isScannerEnabled,
                                 )
                             },
-                            {
+                            @Composable {
                                 MenuButton(
                                     onClick = onNfcAttendance,
                                     text = "Attendance",
-                                    modifier = menuButtonModifier
+                                    modifier = menuButtonModifier,
+                                    enabled = isScannerEnabled,
                                 )
                             },
-                        ),
+                        ).let {
+                            if (!isScannerEnabled) {
+                                it.add(@Composable {
+                                    Text(
+                                        text = "Note: Feature requires first connect to central device",
+                                        modifier = menuButtonModifier,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                })
+                            }
+                            it.toList()
+                        },
                         modifier = menuSectionModifier
                     )
                     MenuSection(
@@ -143,7 +157,8 @@ fun MainMenu(
 private fun MenuButton(
     onClick: () -> Unit,
     text: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Button(
         shape = MaterialTheme.shapes.small,
@@ -154,7 +169,8 @@ private fun MenuButton(
             disabledContentColor = Color.Unspecified,
         ),
         onClick = onClick,
-        modifier = modifier
+        enabled = enabled,
+        modifier = modifier,
     ) {
         Text(text, color = Color.White)
     }
@@ -203,7 +219,7 @@ private fun MenuSection(
 
 @Preview(showBackground = false)
 @Composable
-fun PreviewMainMenu() {
+fun PreviewMainMenuScannerEnabled() {
     AttendanceTheme {
         MainMenu(
             onNfcRegister = {},
@@ -212,6 +228,24 @@ fun PreviewMainMenu() {
             onAttendanceSession = {},
             onStudentMenu = {},
             onBleConnector = {},
+            isScannerEnabled = true,
+        )
+    }
+}
+
+
+@Preview(showBackground = false)
+@Composable
+fun PreviewMainMenuScannerDisabled() {
+    AttendanceTheme {
+        MainMenu(
+            onNfcRegister = {},
+            onNfcAttendance = {},
+            onCourseSchedule = {},
+            onAttendanceSession = {},
+            onStudentMenu = {},
+            onBleConnector = {},
+            isScannerEnabled = false,
         )
     }
 }

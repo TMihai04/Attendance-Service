@@ -32,3 +32,16 @@ suspend fun setPreferencesSyncTimestamp(context: Context, timestamp: Long) {
         }
     }
 }
+
+
+suspend fun getPreferencesDbGenerationId(context: Context): String? = context.datastore.data.map { preferences ->
+    preferences[Constants.Preferences.DB_GENERATION_ID]
+}.first()
+
+suspend fun setPreferencesDbGenerationId(context: Context, genId: String) {
+    context.datastore.updateData {
+        it.toMutablePreferences().also { preferences ->
+            preferences[Constants.Preferences.DB_GENERATION_ID] = genId
+        }
+    }
+}

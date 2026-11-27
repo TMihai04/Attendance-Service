@@ -20,6 +20,7 @@ data class SyncReply(
     @SerializedName("tombstones_to_delete") val tombstones: TombstoneObject,
     @SerializedName("attendance_metrics") val attendanceMetrics: Map<String, Map<String, MetricObject>>,
     @SerializedName("full_resync_required") val fullResyncRequired: Boolean = false,
+    @SerializedName("server_db_id") val serverDbId: String,
 ): MessageJSONable() {
     data class ServerUpdateObject(
         @SerializedName("classes") val classes: List<ClassObject>,

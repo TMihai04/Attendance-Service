@@ -53,5 +53,6 @@ object Constants {
         const val DOCUMENT_BLE = "ble_config"
         val APP_ID = stringPreferencesKey("app_id")
         val SYNC_TIMESTAMP = longPreferencesKey("sync_timestamp")
+        val DB_GENERATION_ID = stringPreferencesKey("db_gen_id")
     }
 }

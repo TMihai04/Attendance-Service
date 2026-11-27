@@ -55,6 +55,12 @@ class BleConnectorViewModel: ViewModel() {
         initialValue = BleManager.connectedDevice.value
     )
 
+    val hasSyncedBefore = BleManager.hasSyncedBefore.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = BleManager.hasSyncedBefore.value
+    )
+
     fun resetModel() {
         resetHasPermissions()
     }
