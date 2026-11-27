@@ -193,27 +193,17 @@ class ActiveSessionCard(QFrame):
         self.info_lbl.setText(f"{room_prefix}Set: {set_hours}h  •  ⏳ {rem_str}")
 
     def _apply_style(self) -> None:
-        if self.is_selected:
-            # Green outer highlight is the sole indicator of selection
-            self.setStyleSheet("""
-                QFrame#activeSessionCard {
-                    background-color: #222222;
-                    border: 1.5px solid #10b981;
-                    border-radius: 8px;
-                }
-            """)
-        else:
-            self.setStyleSheet("""
-                QFrame#activeSessionCard {
-                    background-color: #222222;
-                    border: 1px solid #2e2e2e;
-                    border-radius: 8px;
-                }
-                QFrame#activeSessionCard:hover {
-                    border-color: #3b82f6;
-                    background-color: #282828;
-                }
-            """)
+        self.setStyleSheet("""
+            QFrame#activeSessionCard {
+                background-color: #222222;
+                border: 1px solid #2e2e2e;
+                border-radius: 8px;
+            }
+            QFrame#activeSessionCard:hover {
+                border-color: #3b82f6;
+                background-color: #282828;
+            }
+        """)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -413,10 +403,6 @@ class MainView(QWidget):
         dialog = NewSessionDialog(self.session_service, self)
         if dialog.exec() == QMessageBox.DialogCode.Accepted:
             self.refresh()
-            active_list = self.session_service.get_active_sessions()
-            if active_list:
-                newest = max(active_list, key=lambda s: s.get("started_at", 0))
-                self.session_selected_requested.emit(newest["session_id"])
 
     def _refresh_banner(self) -> None:
         # Clear previous items
@@ -765,5 +751,4 @@ class MainView(QWidget):
 
     def _on_start_recommended_session(self, class_id: str, duration_hours: float = 2.0) -> None:
         session = self.session_service.start_session(class_id=class_id, duration_hours=float(duration_hours))
-        self.session_selected_requested.emit(session.session_id)
         self.refresh()

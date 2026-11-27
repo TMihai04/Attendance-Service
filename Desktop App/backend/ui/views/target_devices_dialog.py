@@ -144,8 +144,12 @@ class TargetDevicesDialog(QDialog):
                     background-color: #10b981;
                 }
             """)
-            # Pre-check all devices by default
-            cb.setChecked(True)
+            # Pre-check devices currently running this session, or all devices by default
+            has_assigned_to_this = any(e.get("assigned_session_id") == self.session_id for e in self.connected_esps)
+            if has_assigned_to_this:
+                cb.setChecked(assigned_id == self.session_id)
+            else:
+                cb.setChecked(True)
             self.checkboxes[port] = cb
             card_layout.addWidget(cb)
 

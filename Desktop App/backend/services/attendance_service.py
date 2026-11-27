@@ -53,7 +53,7 @@ class AttendanceService:
         """
         rfid_clean = (rfid or "").strip()
         serial_clean = (student_serial or "").strip()
-        scan_ts = scan_time or get_current_epoch()
+        scan_ts = scan_time if (scan_time is not None and scan_time > 0) else get_current_epoch()
 
         # 1. Resolve Target Session
         target_session_id = session_id or self.session_service.selected_session_id
@@ -69,7 +69,25 @@ class AttendanceService:
             logger.debug("[AttendanceService] Scan rejected: Session '%s' not found", target_session_id)
             return {"status": "ERROR", "message": f"Target session '{target_session_id}' not found."}
 
-        # 2. Expiry Validation
+        # 2. Timestamp Validation against Session Window [session.started_at, session.scheduled_end]
+        if scan_ts < session.started_at:
+            logger.debug(
+                "[AttendanceService] Scan dropped - Invalid timestamp: card='%s', serial='%s', session='%s' started at %s (scan_time=%s)",
+                rfid_clean,
+                serial_clean,
+                target_session_id,
+                session.started_at,
+                scan_ts,
+            )
+            return {
+                "action": "ERROR",
+                "status": "ERROR",
+                "reason": "Invalid timestamp",
+                "message": f"Scan timestamp ({scan_ts}) is earlier than session start timestamp ({session.started_at}).",
+                "session_id": target_session_id,
+                "scan_time": scan_ts,
+            }
+
         if scan_ts > session.scheduled_end:
             logger.debug(
                 "[AttendanceService] Scan LATE_REJECTED: card='%s', serial='%s', session='%s' ended at %s (scan_time=%s)",
@@ -303,6 +321,7 @@ class AttendanceService:
         """Erases the Attendances table either via complete wipe or pending delete."""
         if complete_wipe:
             count = self.attendance_repo.truncate_attendances()
+            self.attendance_repo.mark_database_reset()
             logger.debug("[AttendanceService] Erased attendances via complete wipe: %d records cleared", count)
             return count
         now = get_current_epoch()
@@ -351,9 +370,11 @@ class AttendanceService:
             class_id=class_id, student_serial=student_serial
         )
 
-    def get_student_attendance_metrics(self) -> Dict[str, Dict[str, Dict[str, int]]]:
-        """Calculates attendance counts per subject and class type for all students (Option A)."""
-        return self.attendance_repo.get_all_student_attendance_metrics()
+    def get_student_attendance_metrics(
+        self, subject_name: Optional[str] = None
+    ) -> Dict[str, Dict[str, Dict[str, int]]]:
+        """Calculates attendance counts per subject and class type (optionally filtered by subject)."""
+        return self.attendance_repo.get_all_student_attendance_metrics(subject_name=subject_name)
 
     def get_student_all_attendances(self, student_serial: str) -> List[Dict[str, Any]]:
         """Returns student's global university attendance history."""

@@ -40,11 +40,36 @@ sequenceDiagram
     Disp->>Serv: SyncService.process_delete_ack() (Purges tombstones older than 30d active min_sync)
     Serv->>Bus: SyncCompletedEvent
     Disp-->>Phone: {"status": "SUCCESS", "purged_count": N}
+
+    opt Direct Session Push (Phone ends session while connected)
+        Phone->>Port: SESSION_PUSH (session_id + class_id + attendances)
+        Port->>Disp: dispatch(SESSION_PUSH)
+        Disp->>Serv: SyncService.process_session_push()
+        Serv->>Bus: SyncCompletedEvent
+        Disp-->>Phone: {"action": "SESSION_PUSH_ACK", "status": "SUCCESS", "message": "...", "attendance_metrics": {...}}
+    end
 ```
 
 ### 1.1 Physical & Virtual Transport Mechanics
 - **Transport Mediums**:
-  1. **Bluetooth Low Energy (BLE - Primary Production Transport)**: Transparent UART GATT service (Nordic UART Service NUS profile: Service `6e400001-...`, RX `6e400002-...`, TX `6e400003-...`) using Central (Laptop) and Peripheral (Phone GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full architectural details and Kotlin implementation.
+  1. **Bluetooth Low Energy (BLE - Primary Production Transport)**: Custom Transparent UART GATT service (Service `0e262960-...`, RX `0e262961-...`, TX `0e262962-...`) using Central (Laptop) and Peripheral (Phone GATT Server) roles. See [`BLE_setup.md`](BLE_setup.md) for full architectural details and Kotlin implementation.
+     - **Discovery & Click-to-Connect Architecture**:
+       - The Phone advertises the primary GATT Service UUID (`0e262960-ebfc-4437-9142-ae016b51a917`) and optionally its local name. No custom manufacturer data or legacy markers are required, completely eliminating 31-byte legacy advertisement packet size constraints (such as `Legacy advertising data too big`).
+       - **Android BLE Advertiser Implementation**:
+         ```kotlin
+         val settings = AdvertiseSettings.Builder()
+             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+             .setConnectable(true)
+             .build()
+
+         val data = AdvertiseData.Builder()
+             .setIncludeDeviceName(true)
+             .addServiceUuid(ParcelUuid(UUID.fromString("0e262960-ebfc-4437-9142-ae016b51a917")))
+             .build()
+         ```
+       - **Ready to Connect Discovery & Post-Handshake Classification**: When the Laptop's BLE transport detects the Phone advertising `COMMS_UUID`, it places the device into the **"Ready to connect"** section of the sidebar displaying its advertised local name (or `BLE Device (xx:xx)` if unnamed). The Laptop **never automatically connects** in the background. Connection is initiated explicitly when the operator clicks `+ Connect`.
+       - Upon connection, the Laptop sends `LAPTOP_ANNOUNCE`. The Phone responds with `CONN_REQ` specifying `device_type: "PHONE"`. Once authenticated, the Laptop authoritatively moves the device from **Ready to connect** into the **Phones** list.
   2. **TCP Socket Bridge (Development & Emulator)**: Connects to `127.0.0.1:8888` via TCP stream. Used by `emulators/phone_emulator.py` without requiring virtual COM port drivers or Bluetooth dongles.
   3. **Serial Connection**: Standard COM port (`COMx` on Windows, `/dev/ttyUSBx` or `/dev/rfcommx` on Linux) at **115200 baud**, 8 data bits, no parity, 1 stop bit (8-N-1).
 - **Line Framing**: Every message is serialized as a single UTF-8 encoded **JSON object terminated by a single newline character (`\n`)**.
@@ -167,6 +192,7 @@ Initiates device authentication upon opening the connection port. Gated by the L
   "device_id": "Pixel-8-Pro",
   "device_name": "Pixel 8 Pro (Teacher Room 101)",
   "last_sync_timestamp": 1700000000,
+  "server_db_id": "550e8400-e29b-41d4-a716-446655440000",
   "sessions": [
     {
       "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
@@ -202,7 +228,7 @@ Initiates device authentication upon opening the connection port. Gated by the L
 ### 3.2 `SYNC_PUSH` (2-Phase Synchronization - Phase 1)
 
 #### Description
-Sends all buffered offline closed sessions, attendances, and student records (unified array for both new offline student registrations and profile updates with multi-card association) from the Phone to the Laptop. In return, receives master server reference entity deltas (`Classes`, `Students`, `RFIDs`), tombstones to delete, and aggregated student attendance metrics. Note that Laptop sessions and raw attendances are **never** pushed to the Phone. The Phone does not maintain `Subjects` or `Rooms` tables.
+Sends active/closed sessions created on the Phone, any unsynced attendance scans recorded on the Phone, and student records (unified array for both new registrations and profile updates with multi-card association) from the Phone to the Laptop. In return, receives master server reference entity deltas (`Classes`, `Students`, `RFIDs`), tombstones to delete, and aggregated student attendance metrics. Note that Laptop sessions and raw attendances are **never** pushed to the Phone. The Phone does not maintain `Subjects` or `Rooms` tables.
 
 #### Parameters
 | Parameter | Type | Required | Default | Description |
@@ -211,9 +237,10 @@ Sends all buffered offline closed sessions, attendances, and student records (un
 | `device_id` | `string` | No | Hardware address / Port | Client device identifier for multi-device sync and tombstone tracking. |
 | `device_name` | `string` | No | `null` | Optional human-readable device model / alias. |
 | `last_sync_timestamp` | `integer` | No | `0` | Unix timestamp of previous sync. Laptop returns records modified after this time. |
-| `sessions` | `array[object]` | No | `[]` | Completed/closed sessions created on the phone: `[{"session_id": "<id>", "class_id": "<cid>", "started_at": <epoch>, "scheduled_end": <epoch>, "created_at": <epoch>, "updated_at": <epoch>}]`. |
-| `attendances` | `array[object]` | No | `[]` | Scans recorded in closed sessions: `[{"session_id": "<id>", "student_serial": "<serial>", "scan_time": <epoch>}]`. Identifies present students directly by `student_serial` (or `student_serial_number`); `rfid` is optional and not expected from the phone. |
-| `students` | `array[object]` | No | `[]` | Unified array of student models for both new offline registrations and profile edits: `[{"student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "rfids": ["<tag1>", "<tag2>"], "created_at": <epoch>, "updated_at": <epoch>}]`. Multi-card associations supported via `rfids` list (with fallback to single `rfid` string). Evaluated with First-Write-Wins on RFIDs and Last-Write-Wins on profile fields. |
+| `server_db_id` | `string` | No | `null` | Database generation UUID received from the previous `SYNC_REPLY`. Must strictly match the Laptop's current `db_instance_id` (Option B): if omitted, `null`, or mismatched, all inbound items in the `SYNC_PUSH` are rejected and a full resync is triggered. |
+| `sessions` | `array[object]` | No | `[]` | Active or closed sessions created on the phone: `[{"session_id": "<id>", "class_id": "<cid>", "started_at": <epoch>, "scheduled_end": <epoch>, "created_at": <epoch>, "updated_at": <epoch>}]`. |
+| `attendances` | `array[object]` | No | `[]` | Unsynced attendance scans recorded on the phone: `[{"session_id": "<id>", "student_serial": "<serial>", "scan_time": <epoch>}]`. **The phone must only send unsynced attendances, not all attendances** (in case some scans were already transmitted in a previous sync while a session was still active). Identifies present students directly by `student_serial` (or `student_serial_number`); `rfid` is optional and not expected from the phone. |
+| `students` | `array[object]` | No | `[]` | Unified array of student models for both new registrations and profile edits: `[{"student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "rfids": ["<tag1>", "<tag2>"], "created_at": <epoch>, "updated_at": <epoch>}]`. Multi-card associations supported via `rfids` list (with fallback to single `rfid` string). Evaluated with First-Write-Wins on RFIDs and Last-Write-Wins on profile fields. When students are added or updated here, the Laptop emits `STUDENT_UPDATED` broadcasts to connected devices. |
 | `modified_entries` | `object` | No | `{}` | *Legacy backward-compatibility fallback:* Container for modified records: `{"students": [...]}`. |
 | `new_students` | `array[object]` | No | `[]` | *Legacy backward-compatibility fallback:* Offline student registrations: `[{"rfid": "<tag>", "student_serial_number": "<id>", "student_name": "<name>", "faculty": "<fac>", "registered_at": <epoch>}]`. |
 
@@ -224,22 +251,23 @@ Sends all buffered offline closed sessions, attendances, and student records (un
 | `action` | `string` | `"SYNC_REPLY"` |
 | `status` | `string` | `"SUCCESS"` |
 | `server_timestamp` | `integer` | Current Unix epoch on the Laptop. Used by Phone as its next `last_sync_timestamp`. |
-| `sessions_accepted` | `integer` | Count of offline sessions successfully ingested into master database. |
-| `attendances_accepted` | `integer` | Count of offline scans successfully stored in master database. |
-| `rejected_registrations` | `array[string]` | Flat list of RFID strings rejected because the RFID already belonged to another student: `["CARD-CONFLICT-01"]`. |
-| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to late scan rejection (`scan_time > scheduled_end`) or non-existent session ID: `["att-uuid-late-001"]`. |
+| `server_db_id` | `string` | Current database generation UUID on the Laptop. Stored by the Phone and echoed on future `SYNC_PUSH` requests. |
+| `sessions_accepted` | `integer` | Count of phone sessions successfully ingested into master database. |
+| `attendances_accepted` | `integer` | Count of unsynced scans successfully stored in master database. |
+| `rejected_registrations` | `array[string]` | Flat list of RFID strings rejected either because the RFID already belonged to another student or because `server_db_id` was missing/mismatched: `["CARD-CONFLICT-01"]`. |
+| `dropped_attendances` | `array[string]` | Flat list of attendance ID strings received from the phone for scans dropped due to `server_db_id` mismatch, invalid timestamp (`scan_time < started_at`), late scan rejection (`scan_time > scheduled_end`), or non-existent session ID: `["att-uuid-late-001"]`. |
 | `server_updates` | `object` | Contains reference entities modified on server: `classes`, `students`, `rfids` (Phone does not maintain a `Subjects` or `Rooms` table; subject changes propagate to `classes`). Computed as a pre-modification snapshot prior to applying inbound push data to prevent echoing. The `pending_delete` field is omitted from all objects, and soft-deleted entities are strictly excluded. When `full_resync_required` is `true`, this contains the complete active master database. |
 | `tombstones_to_delete` | `object` | IDs flagged as `pending_delete`: `{"classes": [...], "students": [...], "rfids": [...]}`. Sent as empty arrays when `full_resync_required` is `true`. |
 | `attendance_metrics` | `object` | Student attendance counts per subject and class type: `{"<serial>": {"<subject>": {"course": X, "lab": Y, "seminar": Z}}}`. |
-| `full_resync_required` | `boolean` | *Optional.* Flagged `true` if device has not synced in $> 30$ days (or `last_sync_timestamp == 0`). When `true`, `server_updates` delivers the complete master database so the phone resets its mirror and immediately completes sync without needing a secondary request. |
+| `full_resync_required` | `boolean` | Flagged `true` if: (1) `server_db_id` is omitted, `null`, or differs from the Laptop's current database generation UUID (which rejects all inbound push items, populates `dropped_attendances`/`rejected_registrations`, and triggers `ScansDroppedEvent` on Desktop when non-empty), (2) device has not synced in $> 30$ days, (3) the Laptop loaded/imported a new database, or (4) the Laptop performed a hard delete / complete wipe of the database (or any table). When `true`, `server_updates` delivers the complete active master database with empty tombstones (`status: "SUCCESS"`) so the phone clears and reloads its local reference mirror cleanly without needing a secondary request. |
 
 #### Further Requests / Next Actions Triggered
 - Upon receiving `SYNC_REPLY`, the Phone:
-  1. If `full_resync_required` is `true`, clears local reference mirror tables.
+  1. If `full_resync_required` is `true`, clears local reference mirror tables (and any stale synced session/metric state from the previous database) and stores the new `server_db_id`.
   2. Applies `server_updates` (`Classes`, `Students`, `RFIDs`) to its local SQLite database.
   3. Stores `attendance_metrics` locally to show student attendance progress offline.
-  4. **Purges synced closed sessions and attendances** from its local database (active sessions stay open).
-  5. Displays any `rejected_registrations` warnings to the user.
+  4. **Purges closed synced sessions and synced attendances** (while retaining any still-active session on the phone until it ends when `full_resync_required` is `false`).
+  5. Displays any `rejected_registrations` / `dropped_attendances` warnings to the user (the Laptop also displays a `ScansDroppedEvent` warning popup whenever items are dropped or rejected).
   6. **Sends Phase 2 `DELETE_ACK`** to confirm tombstone deletion.
 
 #### Wire Example
@@ -250,6 +278,7 @@ Sends all buffered offline closed sessions, attendances, and student records (un
   "device_id": "Pixel-8-Pro",
   "device_name": "Pixel 8 Pro (Teacher Room 101)",
   "last_sync_timestamp": 1700000000,
+  "server_db_id": "550e8400-e29b-41d4-a716-446655440000",
   "sessions": [
     {
       "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
@@ -299,6 +328,7 @@ Sends all buffered offline closed sessions, attendances, and student records (un
   "action": "SYNC_REPLY",
   "status": "SUCCESS",
   "server_timestamp": 1700003800,
+  "server_db_id": "550e8400-e29b-41d4-a716-446655440000",
   "sessions_accepted": 1,
   "attendances_accepted": 2,
   "dropped_attendances": [
@@ -508,8 +538,6 @@ Registers a new student profile or assigns an additional RFID card to an existin
 | `action` | `string` | `"REGISTER_STUDENT"` |
 | `status` | `string` | `"SUCCESS"` |
 | `message` | `string` | `"Student card registered successfully."` |
-| `student` | `object` | Registered student record: `{"student_serial_number": "...", "student_name": "...", "faculty": "..."}`. |
-| `rfid` | `string` | Registered RFID card UID. |
 
 ##### Card Already Registered to this Student:
 | Field | Type | Description |
@@ -528,7 +556,7 @@ Registers a new student profile or assigns an additional RFID card to an existin
 
 #### Further Requests / Next Actions Triggered
 - On `SUCCESS`: Laptop publishes `StudentRegisteredEvent`.
-- Laptop pushes `STUDENT_UPDATED` broadcast to Phone and `ROSTER_UPDATED` to ESP32.
+- Laptop pushes `STUDENT_UPDATED` broadcast to connected Phones (with `AUTO_SYNC_ON` enabled) and to ESP32s.
 - Phone updates local `Phone_Students` and `Phone_RFIDs` tables.
 
 #### Wire Example
@@ -548,24 +576,15 @@ Registers a new student profile or assigns an additional RFID card to an existin
 {
   "action": "REGISTER_STUDENT",
   "status": "SUCCESS",
-  "message": "Student card registered successfully.",
-  "student": {
-    "student_serial_number": "202488",
-    "student_name": "David Miller",
-    "faculty": "Robotics",
-    "created_at": 1700000000,
-    "updated_at": 1700000000,
-    "pending_delete": false
-  },
-  "rfid": "CARD-888"
+  "message": "Student card registered successfully."
 }
 ```
 
-**Next Follow-up Notification (Laptop $\to$ Phone Outbound Broadcast):**
+**Next Follow-up Notification (Laptop $\to$ Phone Outbound Broadcast if `AUTO_SYNC` enabled):**
 ```json
 {
   "action": "STUDENT_UPDATED",
-  "rfid": "CARD-888",
+  "rfids": ["CARD-888"],
   "student_serial": "202488",
   "student_name": "David Miller",
   "faculty": "Robotics"
@@ -662,12 +681,89 @@ Initiates a graceful client-side disconnection. When received, the Laptop sends 
 
 ---
 
+### 3.8 `SESSION_PUSH` (Direct Session & Attendance Push)
+
+#### Description
+Directly pushes a completed Phone session (with its Phone-generated UUID) and all recorded attendances to the Laptop without executing a full 2-phase `SYNC_PUSH`/`DELETE_ACK` delta cycle. The Laptop treats all session metadata and attendance records sent in `SESSION_PUSH` as authoritative, creates the `ClassSessions` entry if it does not already exist, records all attendances without session-window rejections, and responds with `SESSION_PUSH_ACK` containing updated attendance metrics scoped **only** to that session's subject.
+
+> [!NOTE]
+> **Sync Cursor Isolation**: Unlike `SYNC_PUSH`, `SESSION_PUSH` does **not** advance the device's `SyncedDevices.last_sync_timestamp` cursor, ensuring the Phone still receives any server-side entity updates and tombstones on its next `SYNC_PUSH`.
+
+#### Parameters
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `action` | `string` | **Yes** | `"SESSION_PUSH"` | Must be exactly `"SESSION_PUSH"`. |
+| `session_id` | `string` | **Yes** | — | Phone-generated session UUID. |
+| `class_id` | `string` | **Yes** | — | Timetable class UUID (used to create the session and identify its subject for metrics). |
+| `started_at` | `integer` | No | Min `scan_time` (or server epoch) | Session start UNIX epoch timestamp. |
+| `scheduled_end` | `integer` | No | Max `scan_time` (or server epoch) | Session end UNIX epoch timestamp. |
+| `created_at` | `integer` | No | `started_at` | Creation timestamp (UNIX epoch). |
+| `updated_at` | `integer` | No | `scheduled_end` | Last modification timestamp (UNIX epoch). |
+| `attendances` | `array[object]` | **Yes** | — | Attendance entries recorded for this session: `[{"attendance_id": "<optional-uuid>", "student_serial": "<serial>", "scan_time": <epoch>}]` (`student_serial_number` and `rfid`/`scanned_rfid` also accepted). |
+
+#### Accepted Responses (`action: "SESSION_PUSH_ACK"`)
+##### Success:
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"SESSION_PUSH_ACK"` |
+| `status` | `string` | `"SUCCESS"` |
+| `message` | `string` | Human-readable ingestion summary (accepted & duplicate counts). |
+| `attendance_metrics` | `object` | Attendance counts per student filtered strictly to this session's subject, preserving the same structure as `SYNC_REPLY`: `{"<serial>": {"<subject_name>": {"course": X, "lab": Y, ...}}}`. |
+
+##### Failure:
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `action` | `string` | `"SESSION_PUSH_ACK"` |
+| `status` | `string` | `"ERROR"` |
+| `message` | `string` | Validation or database failure description (e.g., missing fields, malformed entry, or unknown `class_id`). |
+
+#### Phone Client Actions Triggered
+- On `SUCCESS`: Updates `Phone_AttendanceMetrics` for that subject only (preserving metrics for all other subjects) and considers the closed session delivered.
+- On `ERROR` or disconnection: Retains the closed session and its unsynced attendances locally for retry or fallback via `SYNC_PUSH`.
+
+#### Wire Example
+**Request (Phone $\to$ Laptop):**
+```json
+{
+  "action": "SESSION_PUSH",
+  "session_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "class_id": "c7a10001-0000-0000-0000-000000000002",
+  "started_at": 1700000000,
+  "scheduled_end": 1700003900,
+  "attendances": [
+    {
+      "attendance_id": "att-001",
+      "student_serial": "202401",
+      "scan_time": 1700000200
+    }
+  ]
+}
+```
+
+**Response (Laptop $\to$ Phone):**
+```json
+{
+  "action": "SESSION_PUSH_ACK",
+  "status": "SUCCESS",
+  "message": "Ingested session '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d' (Networks): 1 attendance(s) added, 0 duplicate(s).",
+  "attendance_metrics": {
+    "202401": {
+      "Networks": {
+        "lab": 4
+      }
+    }
+  }
+}
+```
+
+---
+
 ## 4. Laptop $\to$ Phone Outbound Broadcasts
 
 These asynchronous push notifications are published by the Laptop over the serial/TCP connection when backend events occur.
 
 > [!NOTE]
-> **Decoupled Session Architecture**: In the modern architecture, Laptop session selection and termination specifically control physical ESP32 desk scanners and are **not** broadcast to Mobile Phone clients. The Mobile Phone operates as an autonomous field terminal maintaining its own local session lifecycle in `Phone_ClassSessions`, which is synchronized upon closure via `SYNC_PUSH`.
+> **Decoupled Session Architecture**: In the modern architecture, Laptop session selection and termination specifically control physical ESP32 desk scanners and are **not** broadcast to Mobile Phone clients. The Mobile Phone operates as an autonomous field terminal maintaining its own local session lifecycle in `Phone_ClassSessions`, pushing closed sessions via `SESSION_PUSH` or synchronizing them via `SYNC_PUSH`.
 
 > [!IMPORTANT]
 > **Pub/Sub Subscription Required (`AUTO_SYNC_ON`)**:
@@ -678,13 +774,13 @@ These asynchronous push notifications are published by the Laptop over the seria
 ### 4.1 `STUDENT_UPDATED` (Live Profile & Card Registration Broadcast)
 
 #### Trigger
-Emitted when an existing student's details or cards are updated or registered on the Laptop / via sync.
+Emitted when a student is registered via `REGISTER_STUDENT`, edited in the Laptop Desktop UI, or modified via a Phone's `SYNC_PUSH`. Only forwarded to connected Phones that have explicitly enabled `AUTO_SYNC_ON` (`AUTO_SYNC` defaults to `false`).
 
 #### Parameters / Payload
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `action` | `string` | `"STUDENT_UPDATED"` |
-| `rfid` | `string` | Assigned RFID card UID. |
+| `rfids` | `array[string]` | Authoritative list of assigned RFID card UIDs for this student. |
 | `student_serial` | `string` | Student serial number. |
 | `student_name` | `string` | Updated full name. |
 | `faculty` | `string` | Updated faculty. |
@@ -694,15 +790,15 @@ Emitted when an existing student's details or cards are updated or registered on
 
 #### Phone Client Actions Triggered
 1. Upserts record in local `Phone_Students` table.
-2. Upserts record in local `Phone_RFIDs` table.
-3. Local lookups immediately recognize the newly registered card.
+2. Synchronizes assigned card mappings in local `Phone_RFIDs` table to match `rfids`.
+3. Local lookups immediately recognize the updated student profile and cards.
 
 #### Wire Example
 **Laptop Push Broadcast $\to$ Phone:**
 ```json
 {
   "action": "STUDENT_UPDATED",
-  "rfid": "CARD-777",
+  "rfids": ["CARD-777", "CARD-777-ALT"],
   "student_serial": "202477",
   "student_name": "Elena Rostova",
   "faculty": "Applied Electronics"
@@ -714,7 +810,7 @@ Emitted when an existing student's details or cards are updated or registered on
 ### 4.2 `STUDENT_DELETED` (Live Student Deletion Broadcast)
 
 #### Trigger
-Emitted when a student is deleted from the Laptop UI.
+Emitted for each deleted student when a student is deleted from the Laptop UI or when soft-erasing the `Students` table with tombstones (`erase_students(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -743,7 +839,7 @@ Emitted when a student is deleted from the Laptop UI.
 ### 4.3 `RFID_DELETED` (Live RFID Card Unassignment Broadcast)
 
 #### Trigger
-Emitted when an RFID tag is deleted/unassigned from a student on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view).
+Emitted for each removed card when an RFID tag is unassigned on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view) or when soft-erasing the `RFIDs` table with tombstones (`erase_rfids(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -813,7 +909,7 @@ Emitted when a new timetable class is created or updated on the Laptop.
 ### 4.5 `CLASS_DELETED` (Live Timetable Class Deletion Broadcast)
 
 #### Trigger
-Emitted when a timetable class is deleted on the Laptop.
+Emitted for each deleted class when a timetable class is deleted on the Laptop, when deleting/erasing subjects, or when soft-erasing the `Classes` table with tombstones (`erase_classes(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -848,6 +944,10 @@ sequenceDiagram
     participant P as Mobile Phone App
     participant L as Laptop App
 
+    Note over P,L: Step 0: BLE Discovery & Operator Click-to-Connect
+    Note over P: Phone advertises primary GATT Service UUID (COMMS_UUID)
+    Note over L: Laptop discovers peripheral into "Ready to connect";<br/>Operator clicks "+ Connect" -> establishes link layer & sends LAPTOP_ANNOUNCE
+
     Note over P,L: Step 1: Decoupled Authentication Handshake
     P->>L: {"action": "CONN_REQ", "token": "er_secure_token_2026", "device_type": "PHONE", "device_id": "Pixel-8"}
     L-->>P: {"action": "CONN_ACK", "status": "AUTHENTICATED", "token": "...", "device_type": "PHONE"}
@@ -858,9 +958,9 @@ sequenceDiagram
     end
 
     Note over P,L: Step 2: Phase 1 Synchronization (Push & Pull)
-    P->>L: {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "sessions": [...], "attendances": [...], "modified_entries": {...}}
-    L->>L: Update SyncedDevices(Pixel-8, timestamp)
-    L-->>P: {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "sessions_accepted": 1, "attendances_accepted": 1, "server_updates": {...}, "tombstones_to_delete": {...}}
+    P->>L: {"action": "SYNC_PUSH", "device_id": "Pixel-8", "last_sync_timestamp": 1700000000, "server_db_id": "...", "sessions": [...], "attendances": [...], "students": [...]}
+    L->>L: Verify server_db_id (Option B); reject all & full_resync if mismatch, else apply LWW/FWW & update SyncedDevices
+    L-->>P: {"action": "SYNC_REPLY", "status": "SUCCESS", "server_timestamp": 1700001000, "server_db_id": "...", "sessions_accepted": 1, "attendances_accepted": 1, "dropped_attendances": [...], "rejected_registrations": [...], "server_updates": {...}, "tombstones_to_delete": {...}, "full_resync_required": false}
 
     Note over P,L: Step 3: Local Mirror Updates & Phase 2 Multi-Device Purge Confirmation
     P->>P: Apply server updates & purge local tombstones
@@ -893,6 +993,7 @@ sequenceDiagram
      "device_id": "Pixel-8",
      "device_name": "Pixel 8 (Teacher Room 101)",
      "last_sync_timestamp": 1700000000,
+     "server_db_id": "550e8400-e29b-41d4-a716-446655440000",
      "sessions": [
        {
          "session_id": "S1",
@@ -928,6 +1029,7 @@ sequenceDiagram
      "action": "SYNC_REPLY",
      "status": "SUCCESS",
      "server_timestamp": 1700001000,
+     "server_db_id": "550e8400-e29b-41d4-a716-446655440000",
      "sessions_accepted": 1,
      "attendances_accepted": 1,
      "dropped_attendances": [
@@ -1006,16 +1108,14 @@ sequenceDiagram
 
 ---
 
-### 5.2 Offline Scans $\to$ Reconnection Reconcile $\to$ Late Scan Dropper
+### 5.2 Phone-Recorded Scans $\to$ Session Push or Synchronization
 
-When the Phone is disconnected from the Laptop:
-1. Scans are validated against the local `Phone_RFIDs` mirror.
-2. Verified scans are queued in `Phone_OfflineScans`.
-3. Unregistered cards and duplicate taps are rejected immediately on the Phone.
-4. Upon reconnecting, the Phone transmits queued scans in `SYNC_PUSH`.
-5. **Laptop Late Scan Filter**:
-   - If a scan occurred at $T_{\text{scan}} \le T_{\text{scheduled\_end}}$, the Laptop records the scan and returns `attendances_accepted += 1`.
-   - If $T_{\text{scan}} > T_{\text{scheduled\_end}}$, the scan is **dropped**, and its attendance ID is reported in `dropped_attendances`:
+Whether the Phone is offline or connected during an active session:
+1. Scans are recorded and verified locally on the Phone.
+2. Unregistered cards and duplicate taps are rejected immediately on the Phone.
+3. **Connected Session End (`SESSION_PUSH`)**: When a session finishes while connected & authenticated, the Phone sends `SESSION_PUSH` (`session_id`, `class_id`, `attendances`). The Laptop trusts the Phone's session metadata and attendance records unconditionally, writes the session and attendances into the master database, refreshes Desktop UI views, and responds with `SESSION_PUSH_ACK` containing updated `attendance_metrics` filtered strictly to that session's subject.
+4. **Offline / Fallback Sync (`SYNC_PUSH`)**: If disconnected when the session ends (or for deferred batch sync), the Phone retains the session and transmits **only unsynced attendances** in its next `SYNC_PUSH` (never re-sending scans that were already delivered earlier):
+   - In `SYNC_PUSH`, the Laptop still validates session window timestamps ($T_{\text{started\_at}} \le T_{\text{scan}} \le T_{\text{scheduled\_end}}$) and reports rejected attendance IDs in `dropped_attendances`:
      ```json
      [
        "att-uuid-late-99"
@@ -1031,13 +1131,14 @@ When the Phone is disconnected from the Laptop:
 | `CONN_REQ` | Phone $\to$ Laptop | `token`, `device_type`, `device_id` | `CONN_ACK` (`AUTHENTICATED` / `ERROR`) | Minimal auth. Phone may sync or send `AUTO_SYNC_ON` |
 | `AUTO_SYNC_ON` | Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: true`) | Subscribes phone to live event broadcast stream |
 | `AUTO_SYNC_OFF`| Phone $\to$ Laptop | — | `AUTO_SYNC_ACK` (`status: "SUCCESS"`, `auto_sync: false`) | Mutes unsolicited live pushes while keeping request channel open |
-| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `sessions`, `attendances`, `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas, tombstones & `full_resync_required` if stale) | Phone updates local mirror & sends `DELETE_ACK` |
+| `SESSION_PUSH` | Phone $\to$ Laptop | `session_id`, `class_id`, optional `started_at`/`scheduled_end`, `attendances` | `SESSION_PUSH_ACK` (`SUCCESS` with `message` & subject-only `attendance_metrics` / `ERROR`) | Creates session (if new), saves attendances unconditionally, emits `SyncCompletedEvent`; Phone updates subject metrics & purges delivered closed session |
+| `SYNC_PUSH` | Phone $\to$ Laptop | `device_id`, `last_sync_timestamp`, `server_db_id`, `sessions`, `attendances` (unsynced only), `students` (or legacy `modified_entries`, `new_students`) | `SYNC_REPLY` (`SUCCESS` with deltas/full snapshot, rejections, tombstones, `server_db_id` & `full_resync_required`) | If `server_db_id` mismatches or is missing (Option B), rejects all pushed items into `dropped_attendances`/`rejected_registrations` (+ `ScansDroppedEvent`) and sends full DB (`full_resync_required: true`). Otherwise applies push, updates local mirror, purges closed synced sessions & sends `DELETE_ACK`; Laptop broadcasts `STUDENT_UPDATED` for modified students |
 | `DELETE_ACK` | Phone $\to$ Laptop | `device_id`, `deleted_confirmed` | `DELETE_ACK` (`status: "SUCCESS"` with `purged_count`) | Evaluates 30d active min_sync, purges eligible tombstones; emits `SyncCompletedEvent` |
-| `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phone, `ROSTER_UPDATED` to ESP32 |
+| `REGISTER_STUDENT` | Phone $\to$ Laptop | `rfid`, `student_serial_number`, `student_name`, `faculty` | `REGISTER_STUDENT` (`SUCCESS` (`action`, `status`, `message`) / `ERROR`) | On `SUCCESS`: broadcasts `STUDENT_UPDATED` to Phones (`AUTO_SYNC_ON`) and ESP32s |
 | `SEARCH_CLASSES (OPTIONAL)` | Phone $\to$ Laptop | `query_str`, `subject_query`, `room_query`, `class_type`, `day_name` | `SEARCH_CLASSES` (`status: "SUCCESS"`, `classes`) | Updates timetable search results (optional; phone can query local mirror) |
 | `DISCONNECT` | Phone $\to$ Laptop | — | `DISCONNECT_ACK` (`status: "SUCCESS"`) | Graceful link layer termination |
-| `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfid`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & `Phone_RFIDs` |
-| `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` |
-| `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` |
+| `STUDENT_UPDATED` | Laptop $\to$ Phone | `rfids`, `student_serial`, `student_name`, `faculty` | None (Broadcast push) | Upserts record into `Phone_Students` & synchronizes `Phone_RFIDs` to match `rfids` |
+| `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` (also emitted per item on soft table erase) |
+| `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` (also emitted per item on soft table erase) |
 | `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror (also triggered by subject color changes) |
-| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions) |
+| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions & soft table erase) |

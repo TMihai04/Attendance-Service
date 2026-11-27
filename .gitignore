@@ -71,6 +71,7 @@ proguard/
 
 # Logs and profiling
 *.log
+bleak_logs.txt
 *.hprof
 
 # Lint

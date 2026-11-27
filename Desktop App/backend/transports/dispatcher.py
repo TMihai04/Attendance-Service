@@ -4,6 +4,8 @@ import logging
 from typing import Any, Callable, Dict, Optional, Union
 
 from backend.core.config import DEVICE_AUTH_TOKEN
+from backend.core.events import ScansDroppedEvent
+from backend.core.time_utils import get_current_epoch
 from backend.services.attendance_service import AttendanceService
 from backend.services.session_service import SessionService
 from backend.services.student_service import StudentService
@@ -32,7 +34,6 @@ class ActionDispatcher:
         self.student_service = student_service
         self.timetable_service = timetable_service
         self.sync_service = sync_service
-        self.session_resolver: Optional[Callable[[Dict[str, Any]], Any]] = None
 
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "CONN_REQ": self._handle_conn_req,
@@ -47,6 +48,7 @@ class ActionDispatcher:
             "BUFFER_FLUSH": self._handle_buffer_flush,
             "REGISTER_STUDENT": self._handle_register_student,
             "SYNC_PUSH": self._handle_sync_push,
+            "SESSION_PUSH": self._handle_session_push,
             "DELETE_ACK": self._handle_delete_ack,
             "SEARCH_CLASSES": self._handle_search_classes,
             "SUGGEST_CLASSES": self._handle_suggest_classes,
@@ -123,7 +125,8 @@ class ActionDispatcher:
         Handles initial device authentication handshake.
         Validates token using constant-time comparison against DEVICE_AUTH_TOKEN.
         If unauthorized, returns opaque UNAUTHORIZED status with zero information leakage.
-        If authenticated, echoes token back and provisions initial active session state.
+        If authenticated, echoes token back; ESP32 devices start Idle (active_session=None)
+        until the operator manually assigns a session.
         """
         token = payload.get("token")
         device_type = str(payload.get("device_type", "")).strip().upper()
@@ -147,34 +150,7 @@ class ActionDispatcher:
         }
 
         if device_type == "ESP32":
-            resolved_sid = None
-            has_resolved = False
-            if hasattr(self, "session_resolver") and callable(self.session_resolver):
-                try:
-                    res_tuple = self.session_resolver(payload)
-                    if isinstance(res_tuple, tuple):
-                        has_resolved, resolved_sid = res_tuple
-                    else:
-                        has_resolved, resolved_sid = True, res_tuple
-                except Exception as res_err:
-                    logger.warning(f"[Dispatcher] Error resolving ESP session: {res_err}")
-
-            if not has_resolved:
-                resolved_sid = self.session_service.selected_session_id
-
-            if resolved_sid:
-                session = self.session_service.session_repo.get_by_id(resolved_sid)
-                if session and session.is_active:
-                    response["active_session"] = {
-                        "session_id": session.session_id,
-                        "display_title": self.session_service.get_session_display_name(resolved_sid),
-                        "scheduled_end": session.scheduled_end,
-                        "roster": self.student_service.student_repo.get_compact_roster(),
-                    }
-                else:
-                    response["active_session"] = None
-            else:
-                response["active_session"] = None
+            response["active_session"] = None
 
         return response
 
@@ -277,7 +253,9 @@ class ActionDispatcher:
             }
 
         session_id = payload.get("session_id")
-        scan_time = payload.get("scan_time")
+        # Live scans arriving at the server are instantaneous events:
+        # overwrite timestamp to the authoritative current system epoch.
+        scan_time = get_current_epoch()
         source = payload.get("source", "ESP32" if rfid else "PHONE")
 
         res = self.attendance_service.record_scan(
@@ -291,10 +269,13 @@ class ActionDispatcher:
         raw_status = ack.get("status")
         if raw_status in ("OK", "RECORDED", "SUCCESS"):
             ack["status"] = "SUCCESS"
+            ack["action"] = "SCAN_ACK"
         else:
             ack["status"] = "ERROR"
-            ack["reason"] = raw_status
-        ack["action"] = "SCAN_ACK"
+            if not ack.get("reason"):
+                ack["reason"] = raw_status
+            if not ack.get("action"):
+                ack["action"] = "SCAN_ACK"
         return ack
 
     def _handle_buffer_flush(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -333,6 +314,8 @@ class ActionDispatcher:
         accepted_count = 0
         duplicate_count = 0
         rejected_count = 0
+        has_invalid_timestamp = False
+        dropped_details = []
 
         for item in scans:
             student_serial = None
@@ -351,6 +334,12 @@ class ActionDispatcher:
 
             if not student_serial and not rfid:
                 rejected_count += 1
+                dropped_details.append({
+                    "identifier": "Unknown",
+                    "scan_time": scan_time,
+                    "reason": "Missing student serial and RFID",
+                    "session_id": target_session_id,
+                })
                 continue
 
             res = self.attendance_service.record_scan(
@@ -368,16 +357,42 @@ class ActionDispatcher:
                 duplicate_count += 1
             else:
                 rejected_count += 1
+                reason = res.get("reason") or res.get("message") or "Unknown error"
+                if reason == "Invalid timestamp" or res.get("reason") == "Invalid timestamp":
+                    has_invalid_timestamp = True
+                dropped_details.append({
+                    "identifier": student_serial or rfid or "Unknown",
+                    "scan_time": scan_time,
+                    "reason": reason,
+                    "session_id": target_session_id,
+                })
 
-        return {
+        if dropped_details and getattr(self.attendance_service, "event_bus", None):
+            device_label = payload.get("port") or payload.get("address") or "ESP32"
+            self.attendance_service.event_bus.publish(
+                ScansDroppedEvent(
+                    source="ESP32",
+                    dropped_items=dropped_details,
+                    timestamp=get_current_epoch(),
+                    session_id=target_session_id,
+                    device_label=str(device_label),
+                )
+            )
+
+        ack = {
             "action": "BUFFER_FLUSH_ACK",
-            "status": "SUCCESS",
+            "status": "ERROR" if has_invalid_timestamp else "SUCCESS",
             "session_id": target_session_id,
             "processed_count": len(scans),
             "accepted_count": accepted_count,
             "duplicate_count": duplicate_count,
             "rejected_count": rejected_count,
         }
+        if has_invalid_timestamp:
+            ack["reason"] = "INVALID_TIMESTAMP"
+            ack["message"] = "At least one scan was sent with a timestamp earlier than the session start timestamp."
+
+        return ack
 
     def _handle_register_student(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         rfid = payload.get("rfid")
@@ -398,6 +413,12 @@ class ActionDispatcher:
             student_name=student_name,
             faculty=faculty,
         ))
+        if res.get("status") == "SUCCESS":
+            return {
+                "action": "REGISTER_STUDENT",
+                "status": "SUCCESS",
+                "message": res.get("message", "Student card registered successfully."),
+            }
         res["action"] = "REGISTER_STUDENT"
         return res
 
@@ -408,6 +429,17 @@ class ActionDispatcher:
         out = dict(reply)
         out["action"] = "SYNC_REPLY"
         return out
+
+    def _handle_session_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.sync_service:
+            return {
+                "action": "SESSION_PUSH_ACK",
+                "status": "ERROR",
+                "message": "SyncService is not configured on dispatcher.",
+            }
+        reply = dict(self.sync_service.process_session_push(payload))
+        reply["action"] = "SESSION_PUSH_ACK"
+        return reply
 
     def _handle_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.sync_service:

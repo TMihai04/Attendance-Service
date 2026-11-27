@@ -111,6 +111,14 @@ class StudentRepository(BaseRepository):
         rows = self._query_all(query, (serial,))
         return [r["RFID"] for r in rows]
 
+    def get_all_rfids(self, include_deleted: bool = False) -> List[RFIDModel]:
+        """Returns RFID card records across the database."""
+        query = "SELECT * FROM RFIDs"
+        if not include_deleted:
+            query += " WHERE pending_delete = 0"
+        rows = self._query_all(query)
+        return [RFIDModel.from_row(r) for r in rows]
+
     def get_all(self, include_deleted: bool = False) -> List[StudentModel]:
         query = "SELECT * FROM Students"
         if not include_deleted:

@@ -616,10 +616,9 @@ class EditStudentDialog(QDialog):
             QMessageBox.warning(self, "Validation", "Name and faculty cannot be empty.")
             return
 
-        # Update all rows with this serial
-        now = int(datetime.datetime.now().timestamp())
-        self.student_service.student_repo.update_student_details(
-            serial=self.serial_num, name=name, faculty=faculty, updated_at=now
+        # Update student profile via service so StudentUpdatedEvent is published
+        self.student_service.update_student_profile(
+            serial=self.serial_num, name=name, faculty=faculty
         )
         self.accept()
 

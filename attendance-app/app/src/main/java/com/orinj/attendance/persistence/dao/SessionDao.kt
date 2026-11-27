@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.orinj.attendance.persistence.entity.Attendance
 import com.orinj.attendance.persistence.entity.Session
 import com.orinj.attendance.utils.Constants
 import kotlinx.coroutines.flow.Flow
@@ -32,4 +33,12 @@ interface SessionDao {
 
     @Query("select * from ${Constants.Db.SESSIONS_TABLE_NAME} where updatedAt >= :timestamp")
     fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>>
+
+    @Query("""
+        select ${Constants.Db.SESSIONS_TABLE_NAME}.*, ${Constants.Db.ATTENDANCES_TABLE_NAME}.*
+        from ${Constants.Db.SESSIONS_TABLE_NAME}
+        join ${Constants.Db.ATTENDANCES_TABLE_NAME} on ${Constants.Db.SESSIONS_TABLE_NAME}.id = ${Constants.Db.ATTENDANCES_TABLE_NAME}.sessionId
+        where ${Constants.Db.SESSIONS_TABLE_NAME}.expiresAt <= :timestamp
+    """)
+    fun getExpiredSessionsWithAttendance(timestamp: Long): Flow<Map<Session, List<Attendance>>>
 }

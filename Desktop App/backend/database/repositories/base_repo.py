@@ -49,3 +49,12 @@ class BaseRepository:
             return cursor.fetchall()
         finally:
             conn.close()
+
+    def mark_database_reset(self, reset_at: Optional[int] = None) -> str:
+        """Rotates DB instance ID, records reset timestamp, and clears SyncedDevices."""
+        from backend.database.schema import mark_database_reset
+        conn = self.db_conn.get_connection()
+        try:
+            return mark_database_reset(conn, reset_at=reset_at)
+        finally:
+            conn.close()

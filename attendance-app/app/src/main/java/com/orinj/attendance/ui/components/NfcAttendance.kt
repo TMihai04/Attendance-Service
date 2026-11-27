@@ -114,7 +114,6 @@ fun NfcAttendance(
                             }
                         }
                         if (isSelectorOpen) {
-                            // TODO: If no sessions are available either display a message or keep selector off by default
                             val lazyState = rememberLazyListState()
 
                             HorizontalDivider(

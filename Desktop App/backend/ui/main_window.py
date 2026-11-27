@@ -22,6 +22,7 @@ from backend.core.events import (
     DeviceConnectionEvent,
     EspDiscoveryUpdatedEvent,
     ScanReceivedEvent,
+    ScansDroppedEvent,
     SessionEndedEvent,
     SessionSelectedEvent,
     SessionStartedEvent,
@@ -36,7 +37,7 @@ from backend.ui.views import (
     ActiveSessionsDialog,
     AdvancedView,
     AttendanceView,
-    ConnectEspSessionDialog,
+    DroppedScansDialog,
     MainView,
     SessionsView,
     StudentsView,
@@ -143,6 +144,7 @@ class MainWindow(QMainWindow):
             session_service=self.app.session_service,
             attendance_service=self.app.attendance_service,
             student_service=self.app.student_service,
+            app=self.app,
             parent=self,
         )
         self.students_view = StudentsView(
@@ -175,12 +177,14 @@ class MainWindow(QMainWindow):
         self.sidebar.open_active_sessions_requested.connect(self._on_open_active_sessions_dialog)
         self.sidebar.stop_current_session_requested.connect(self._on_sidebar_stop_current_session)
         self.sidebar.disconnect_device_requested.connect(self._on_disconnect_device_requested)
-        self.sidebar.connect_esp_requested.connect(self._on_connect_esp_requested)
+        if hasattr(self.sidebar, "connect_device_requested"):
+            self.sidebar.connect_device_requested.connect(self._on_connect_device_requested)
 
         # Wire view signals
         self.main_view.session_selected_requested.connect(self.handle_session_select_request)
         self.main_view.unbind_session_requested.connect(self._on_unbind_session_requested)
         self.sessions_view.session_selected_requested.connect(self.handle_session_select_request)
+        self.sessions_view.unbind_session_requested.connect(self._on_unbind_session_from_all_requested)
         self.timetable_view.class_changed.connect(self._on_classes_changed)
         self.sessions_view.session_changed.connect(self._on_sessions_changed)
         self.students_view.student_changed.connect(self._on_students_changed)
@@ -199,6 +203,7 @@ class MainWindow(QMainWindow):
         self.event_bridge.student_registered.connect(self._on_student_registered)
         self.event_bridge.sync_completed.connect(self._on_sync_completed)
         self.event_bridge.esp_discovery_updated.connect(self._on_esp_discovery_updated)
+        self.event_bridge.scans_dropped.connect(self._on_scans_dropped)
 
         # Initial sidebar sync
         self._sync_sidebar_state()
@@ -261,11 +266,27 @@ class MainWindow(QMainWindow):
             )
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 selected_ports = dialog.get_selected_ports()
+                # Unbind any ESP previously running this session that was deselected
+                for esp in connected_esps:
+                    port = esp.get("port")
+                    if port and esp.get("assigned_session_id") == session_id and port not in selected_ports:
+                        self.app.unbind_session_from_device(port)
                 if selected_ports:
                     self.app.provision_session_to_devices(session_id, selected_ports)
                 self._refresh_all_views()
+                self._sync_sidebar_state()
         else:
             self._refresh_all_views()
+            self._sync_sidebar_state()
+
+    def _on_unbind_session_from_all_requested(self, session_id: str) -> None:
+        try:
+            if hasattr(self.app, "unbind_session_from_all_devices"):
+                self.app.unbind_session_from_all_devices(session_id)
+            self._refresh_all_views()
+            self._sync_sidebar_state()
+        except Exception as e:
+            logger.warning(f"Error handling unbind all for session {session_id}: {e}")
 
     def _on_sidebar_target_selected(self, session_id: str) -> None:
         self.handle_session_select_request(session_id)
@@ -311,43 +332,34 @@ class MainWindow(QMainWindow):
 
     def _on_disconnect_device_requested(self, port: str) -> None:
         logger.info(f"User requested disconnection of device: {port}")
+        clean_p = port.replace("BLE:", "").strip()
+        if hasattr(self.sidebar, "_connecting_devices"):
+            self.sidebar._connecting_devices.discard(port)
+            self.sidebar._connecting_devices.discard(clean_p)
+        if hasattr(self.sidebar, "_connecting_esps"):
+            self.sidebar._connecting_esps.discard(port)
+            self.sidebar._connecting_esps.discard(clean_p)
+        if hasattr(self.sidebar, "_connecting_phones"):
+            self.sidebar._connecting_phones.discard(port)
+            self.sidebar._connecting_phones.discard(clean_p)
         self.app.disconnect_device(port)
         self.main_view.refresh()
         self._sync_sidebar_state()
 
-    def _on_connect_esp_requested(self, address_or_port: str) -> None:
-        logger.info(f"User requested connection to ESP32: {address_or_port}")
-        active_sessions = self.app.session_service.get_active_sessions() if hasattr(self.app, "session_service") else []
-        if len(active_sessions) >= 1:
-            dev_name = address_or_port
-            if hasattr(self.app, "get_discovered_esps"):
-                for d in self.app.get_discovered_esps():
-                    if d.get("address") == address_or_port:
-                        dev_name = d.get("name") or address_or_port
-                        break
-
-            dialog = ConnectEspSessionDialog(
-                address_or_port=address_or_port,
-                device_name=dev_name,
-                session_service=self.app.session_service,
-                event_bus=self.app.event_bus,
-                parent=self,
-            )
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                target_sid = dialog.get_selected_session_id()
-                self.app.set_pending_esp_session(address_or_port, target_sid)
-                self.app.connect_to_esp(address_or_port)
-            else:
-                # Cancelled by user: clear connecting tracking in sidebar
-                if hasattr(self.sidebar, "update_discovered_esps") and hasattr(self.app, "get_discovered_esps"):
-                    self.sidebar._connecting_esps.discard(address_or_port)
-                    self.sidebar.update_discovered_esps(self.app.get_discovered_esps())
-        else:
-            self.app.set_pending_esp_session(address_or_port, None)
+    def _on_connect_device_requested(self, address_or_port: str) -> None:
+        logger.info(f"User requested connection to discovered device: {address_or_port}")
+        if hasattr(self.app, "connect_device"):
+            self.app.connect_device(address_or_port)
+        elif hasattr(self.app, "connect_to_esp"):
             self.app.connect_to_esp(address_or_port)
 
     def _on_esp_discovery_updated(self, event: EspDiscoveryUpdatedEvent) -> None:
+        disc_devs = getattr(event, "discovered_devices", None) or getattr(event, "discovered_esps", None) or []
+        if hasattr(self.sidebar, "update_ready_devices"):
+            self.sidebar.update_ready_devices(disc_devs)
         self.sidebar.update_discovered_esps(event.discovered_esps)
+        if hasattr(event, "discovered_phones") and hasattr(self.sidebar, "update_discovered_phones"):
+            self.sidebar.update_discovered_phones(event.discovered_phones)
 
     def _on_session_selected_from_view(self, session_id: str) -> None:
         self._sync_sidebar_state()
@@ -383,6 +395,10 @@ class MainWindow(QMainWindow):
             self.sidebar.update_esp_devices(esps)
             phones = self.app.get_connected_phones()
             self.sidebar.update_phone_devices(phones)
+            if hasattr(self.app, "get_discovered_devices") and hasattr(self.sidebar, "update_ready_devices"):
+                self.sidebar.update_ready_devices(self.app.get_discovered_devices())
+            elif hasattr(self.app, "get_discovered_phones") and hasattr(self.sidebar, "update_discovered_phones"):
+                self.sidebar.update_discovered_phones(self.app.get_discovered_phones())
 
     # -------------------------------------------------------------------------
     # Reactive Event Bus Signal Handlers
@@ -446,6 +462,16 @@ class MainWindow(QMainWindow):
         self.students_view.refresh()
         self.attendance_view.refresh()
         self._sync_sidebar_state()
+
+    def _on_scans_dropped(self, event: ScansDroppedEvent) -> None:
+        """Displays a warning dialog when scans or sync attendances are dropped."""
+        dialog = DroppedScansDialog(
+            source=event.source,
+            dropped_items=event.dropped_items,
+            device_label=event.device_label,
+            parent=self,
+        )
+        dialog.exec()
 
     def closeEvent(self, event) -> None:
         """Ensures instant window close and clean shutdown of backend services."""

@@ -105,9 +105,6 @@ class SessionService:
             )
         )
 
-        # Automatically select the new session ONLY IF there is no currently selected active session
-        if not self.get_selected_session():
-            self.select_session(session.session_id, timestamp=now)
         return session
 
     def select_session(
@@ -357,6 +354,8 @@ class SessionService:
         self.selected_session_id = None
         self.selected_session_updated_at = get_current_epoch()
         if complete_wipe:
-            return self.session_repo.truncate_sessions()
+            count = self.session_repo.truncate_sessions()
+            self.session_repo.mark_database_reset()
+            return count
         now = get_current_epoch()
         return self.session_repo.mark_all_pending_delete(updated_at=now)

@@ -1,6 +1,8 @@
 package com.orinj.attendance.persistence
 
 import android.util.Log
+import com.orinj.attendance.ble.BleManager
+import com.orinj.attendance.ble.request.peripheric.RegisterStudent
 import com.orinj.attendance.persistence.dao.AttendanceCountDao
 import com.orinj.attendance.persistence.dao.AttendanceDao
 import com.orinj.attendance.persistence.dao.CardDao
@@ -18,6 +20,7 @@ import com.orinj.attendance.utils.getUtcNow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlin.math.min
 
 class OfflineDataRepository(
@@ -28,6 +31,8 @@ class OfflineDataRepository(
     private val sessionDao: SessionDao,
     private val attendanceCountDao: AttendanceCountDao,
 ): DataRepository {
+    val TAG = "DataRepository"
+
     // Card operations
     override suspend fun insertCard(card: Card): Long = cardDao.insert(card)
 
@@ -51,6 +56,21 @@ class OfflineDataRepository(
                 studentDao.delete(student)
             }
             return -1L
+        }
+
+        // Perform ble operation if auto-sync is enabled
+        if (BleManager.isAutoSyncEnabled.first()) {
+            try {
+                val result = BleManager.sendMessage(
+                    RegisterStudent.fromData(student, card)
+                )
+
+                if (!result) {
+                    Log.w(TAG, "Failed to send `REGISTER_STUDENT` message to external device")
+                }
+            } catch (e: SecurityException) {
+                e.message?.let { Log.e(TAG, it) }
+            }
         }
 
         return result1
@@ -129,4 +149,6 @@ class OfflineDataRepository(
     override fun getSessionsForCourse(courseId: String): Flow<List<Session>> = sessionDao.getSessionsForCourse(courseId)
 
     override fun getSessionsAfterTimestamp(timestamp: Long): Flow<List<Session>> = sessionDao.getSessionsAfterTimestamp(timestamp)
+
+    override fun getExpiredSessionsWithAttendance(timestamp: Long): Flow<Map<Session, List<Attendance>>> = sessionDao.getExpiredSessionsWithAttendance(timestamp)
 }

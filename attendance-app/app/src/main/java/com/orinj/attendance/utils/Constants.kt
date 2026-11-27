@@ -24,6 +24,7 @@ object Constants {
     }
 
     object BleAction {
+        const val SOURCE = "PHONE"
         const val STATUS_ERROR = "ERROR"
         const val STATUS_SUCCESS = "SUCCESS"
         const val STATUS_AUTHENTICATED = "AUTHENTICATED"
@@ -38,11 +39,20 @@ object Constants {
         const val AUTO_SYNC_ON = "AUTO_SYNC_ON"
         const val AUTO_SYNC_OFF = "AUTO_SYNC_OFF"
         const val AUTO_SYNC_ACK = "AUTO_SYNC_ACK"
+        const val REGISTER_STUDENT = "REGISTER_STUDENT"
+        const val STUDENT_UPDATED = "STUDENT_UPDATED"
+        const val STUDENT_DELETED = "STUDENT_DELETED"
+        const val RFID_DELETED = "RFID_DELETED"
+        const val CLASS_UPDATED = "CLASS_UPDATED"
+        const val CLASS_DELETED = "CLASS_DELETED"
+        const val SESSION_PUSH = "SESSION_PUSH"
+        const val SESSION_PUSH_ACK = "SESSION_PUSH_ACK"
     }
 
     object Preferences {
         const val DOCUMENT_BLE = "ble_config"
         val APP_ID = stringPreferencesKey("app_id")
         val SYNC_TIMESTAMP = longPreferencesKey("sync_timestamp")
+        val DB_GENERATION_ID = stringPreferencesKey("db_gen_id")
     }
 }

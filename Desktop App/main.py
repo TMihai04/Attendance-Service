@@ -14,7 +14,7 @@ from backend.ui.main_window import MainWindow
 
 
 def setup_logging():
-    """Configures console logging with --debug mode support."""
+    """Configures console logging with --debug mode support and routes bleak logs to bleak_logs.txt."""
     is_debug = "--debug" in sys.argv
     log_level = logging.DEBUG if is_debug else logging.INFO
     log_format = "%(asctime)s [%(levelname)s] (%(threadName)s) %(name)s: %(message)s" if is_debug else "[%(levelname)s] %(message)s"
@@ -26,9 +26,29 @@ def setup_logging():
         stream=sys.stdout,
         force=True,
     )
+
+    # Clear bleak_logs.txt on startup and write all bleak logs there cleanly
+    bleak_log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bleak_logs.txt")
+    bleak_logger = logging.getLogger("bleak")
+    for handler in list(bleak_logger.handlers):
+        bleak_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+    bleak_handler = logging.FileHandler(bleak_log_path, mode="w", encoding="utf-8")
+    bleak_handler.setLevel(logging.DEBUG)
+    bleak_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s [%(levelname)s] (%(threadName)s) %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        )
+    )
+    bleak_logger.setLevel(logging.DEBUG)
+    bleak_logger.addHandler(bleak_handler)
+    bleak_logger.propagate = False
+
     if is_debug:
-        # Silence noisy 3rd-party library internal loggers (e.g. bleak advertisement scanner)
-        logging.getLogger("bleak").setLevel(logging.INFO)
         logging.info("--- DEBUG MODE ACTIVATED (live terminal logging enabled) ---")
 
 

@@ -9,16 +9,14 @@ import androidx.annotation.RequiresPermission
 import com.google.gson.JsonParseException
 import com.orinj.attendance.ble.message.MessageDeserializer
 import com.orinj.attendance.ble.message.MessageJSONable
-import com.orinj.attendance.ble.request.peripheric.AuthRequest
 import com.orinj.attendance.ble.request.peripheric.DisconnectRequest
 import java.util.UUID
 import kotlin.math.min
 import kotlin.reflect.KClass
 
 class BleBackgroundWorker(
-    private val methods: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>,
+    private val callbacks: Map<KClass<out MessageJSONable>, (MessageJSONable) -> Unit>,
     private val gattServer: BluetoothGattServer,
-    private val appId: String,
     serviceUuid: UUID,
     characteristicUuid: UUID,
 ) {
@@ -63,7 +61,7 @@ class BleBackgroundWorker(
         }
 
         // Handle requests
-        methods[message::class]?.invoke(message)
+        callbacks[message::class]?.invoke(message)
         return message
     }
 
@@ -115,17 +113,5 @@ class BleBackgroundWorker(
                 )
             }
         }
-    }
-
-    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private fun sendAuthenticateDevice(device: BluetoothDevice) {
-        sendMessage(
-            device,
-            AuthRequest(deviceId = appId)
-        )
-    }
-
-    private fun syncPhaseOne(device: BluetoothDevice) {
-
     }
 }

@@ -1,5 +1,6 @@
 package com.orinj.attendance.ui.components
 
+import android.bluetooth.BluetoothDevice
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -50,6 +51,7 @@ fun BleConnector(
     onToggleAutoSync: (Boolean) -> Unit,
     isSyncing: Boolean,
     onSync: () -> Unit,
+    connectedDevice: BluetoothDevice?,
 ) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -73,6 +75,7 @@ fun BleConnector(
                             BleConnectorViewModel.BLE_STATE_ADVERTISE -> R.drawable.ic_bt_searching
                             BleConnectorViewModel.BLE_STATE_CONNECTING -> R.drawable.ic_bt_searching
                             BleConnectorViewModel.BLE_STATE_CONNECTED -> R.drawable.ic_bt_connected
+                            BleConnectorViewModel.BLE_STATE_DISCONNECTING -> R.drawable.ic_bt_connected
                             else -> R.drawable.ic_bt_disconnected
                         }
 
@@ -88,6 +91,20 @@ fun BleConnector(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Start
                             ) {
+                                val displayText = if (connectedDevice != null) {
+                                    try {
+                                        """
+                                        Device connected
+                                        Name: ${connectedDevice.name ?: "No registered name"}
+                                        Mac: ${connectedDevice.address}
+                                    """.trimIndent()
+                                    } catch (_: SecurityException) {
+                                        "Security Exception"
+                                    }
+                                } else {
+                                    "No device connected"
+                                }
+
                                 OutlinedCard {
                                     Icon(
                                         painter = painterResource(displayIconId),
@@ -98,7 +115,7 @@ fun BleConnector(
                                     )
                                 }
                                 Spacer(Modifier.width(16.dp))
-                                Text("This will show the bluetooth state. Maybe add a `Row()` instead of only a `Text()` composable")
+                                Text(text = displayText)
                             }
 
                             if (bleState == BleConnectorViewModel.BLE_STATE_CONNECTED) {
@@ -165,6 +182,7 @@ fun BleConnector(
                     Button(
                         onClick = onAdvertise,
                         enabled = bleState != BleConnectorViewModel.BLE_STATE_CONNECTING
+                                && bleState != BleConnectorViewModel.BLE_STATE_DISCONNECTING
                     ) {
                         Text(
                             text = when (bleState) {
@@ -172,6 +190,7 @@ fun BleConnector(
                                 BleConnectorViewModel.BLE_STATE_ADVERTISE -> "Cancel"
                                 BleConnectorViewModel.BLE_STATE_CONNECTING -> "Connecting"
                                 BleConnectorViewModel.BLE_STATE_CONNECTED -> "Disconnect"
+                                BleConnectorViewModel.BLE_STATE_DISCONNECTING -> "Disconnecting"
                                 else -> "Oops"
                             }
                         )
@@ -260,6 +279,7 @@ fun PreviewBleConnectorNoPermissions() {
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
+            connectedDevice = null,
         )
     }
 }
@@ -279,6 +299,7 @@ fun PreviewBleConnectorNoAdvertising() {
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
+            connectedDevice = null,
         )
     }
 }
@@ -298,6 +319,7 @@ fun PreviewBleConnectorAdvertising() {
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
+            connectedDevice = null,
         )
     }
 }
@@ -317,6 +339,7 @@ fun PreviewBleConnectorConnected() {
             isSyncing = false,
             onToggleAutoSync = {},
             onSync = {},
+            connectedDevice = null,
         )
     }
 }

@@ -37,7 +37,6 @@ fun NfcRegister(
     tagContent: TagContent?,
     onCancelAction: () -> Unit,
     onSuccessAction: () -> Unit,
-    onSave: () -> Unit,
 ) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -118,7 +117,7 @@ fun NfcRegister(
                         }
                     },
                     confirmButton = {
-                        Button(onClick = { onSave(); onSuccessAction() }) {
+                        Button(onClick = onSuccessAction) {
                             Text("Save")
                         }
                     },
@@ -162,7 +161,6 @@ fun PreviewNfcRegisterValid() {
             tagContent = null,
             onCancelAction = {},
             onSuccessAction = {},
-            onSave = {},
         )
     }
 }
@@ -180,7 +178,6 @@ fun PreviewNfcRegisterInvalid() {
             tagContent = null,
             onCancelAction = {},
             onSuccessAction = {},
-            onSave = {},
         )
     }
 }
@@ -202,7 +199,6 @@ fun PreviewNfcRegisterGotTag() {
             tagContent = TagContent(null),
             onCancelAction = {},
             onSuccessAction = {},
-            onSave = {},
         )
     }
 }
