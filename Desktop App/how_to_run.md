@@ -79,7 +79,8 @@ uv run main.py
 ```
 - Opens the interactive dark-themed dashboard.
 - USB serial connections (COM ports) are **ignored by default**, preventing plugged-in ESP32 devices (used for charging or flashing) from being seized or probed over serial.
-- Scans for nearby BLE devices advertising `COMMS_UUID` and lists them under **Ready to connect** until clicked (`+ Connect`) and classified into **Phones** or **ESP32s**.
+- Scans for nearby BLE devices advertising `COMMS_UUID` and lists them under **Ready to connect** until clicked (`+ Connect`) and classified into **Phones** or **ESP32s** (pausing background scans briefly while an active connect/auth handshake completes).
+- Writes detailed `bleak`, `backend.transports.ble_transport`, and `backend.transports.dispatcher` debug logs to `bleak_logs.txt` (truncated on each startup) while keeping the normal terminal uncluttered.
 - Closing the GUI window exits instantly without lingering background processes.
 
 ---
@@ -111,7 +112,7 @@ uv run main.py --debug
   - **Session state transitions**: `[SessionService] Session started`, `Session selected`
   - **Mobile sync summaries**: `[SyncService] Phase 1 PUSH completed: 1 sessions accepted, 2 attendances accepted`
   - **BLE discovery & connections**: `[BLEManager] Discovered matching BLE device: 'Room 101 Reader'`
-- **No Log Flooding**: Third-party BLE advertisement scanner logs (`bleak`) are silenced, keeping your console clean and readable.
+- **No Log Flooding**: Third-party BLE advertisement scanner logs (`bleak`) are silenced on the console and routed—together with `backend.transports.ble_transport` and `backend.transports.dispatcher` debug events—to `bleak_logs.txt`, keeping your terminal clean and readable.
 
 ---
 
@@ -185,14 +186,14 @@ The system decouples hardware readers from a single global target session, allow
    - To bind a session to one or more connected scanners, the operator selects an active session (from the sidebar carousel, Main tab, or Sessions tab `Bind ESP` / `Manage ESPs` action).
 2. **`TargetDevicesDialog` (Selective Multi-Device Provisioning)**:
    - Selecting an active session when scanners are connected opens `TargetDevicesDialog`, letting the operator choose which ESP readers receive and run that session.
-3. **`Unbind Session` Action**:
+3. **`Unbind Session` Action & Automatic Unbinding on Delete/Reset**:
    - Each ESP card in the Main tab features an `Unbind Session` button.
    - Clicking it sends `{"action": "END_SESSION", "session_id": "..."}` specifically to that individual ESP reader, clearing its RAM and reverting it to Idle mode without ending the session on other devices or the desktop.
-   - The same packet is sent when a session ends due to timeout or when stopped by the user.
+   - The same packet is sent automatically when a session expires, is stopped, is soft- or hard-deleted, when sessions/classes/tables are erased, or when the database is reset or imported.
 4. **Reactive Real-Time UI Updates**:
    - The left sidebar ESP list dynamically displays real-time countdowns `(XXh YYm remaining)` and immediately resets to `Idle` upon unbind.
    - Main tab ESP cards display the assigned session's subject theme color via an accent left border and color swatch dot.
-   - The Main tab ESP list automatically refreshes when readers connect or disconnect.
+   - Both the Main tab ESP list and the **Sessions** tab session cards automatically refresh bound-reader status immediately whenever readers connect or disconnect.
 
 ---
 

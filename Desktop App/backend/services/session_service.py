@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from backend.core.events import (
     ClassDeletedEvent,
+    DatabaseResetEvent,
     EventBus,
     SessionEndedEvent,
     SessionReopenedEvent,
@@ -351,11 +352,29 @@ class SessionService:
 
     def erase_sessions(self, complete_wipe: bool = False) -> int:
         """Erases the ClassSessions table either via complete wipe or pending delete."""
+        now = get_current_epoch()
+        active_ids = [s.session_id for s in self.session_repo.get_all_active(current_time=now)]
+        all_existing = self.session_repo.get_all(include_deleted=bool(complete_wipe))
+        affected_ids = [s.session_id for s in all_existing]
+        if self.selected_session_id and self.selected_session_id in affected_ids and self.selected_session_id not in active_ids:
+            active_ids.append(self.selected_session_id)
+
         self.selected_session_id = None
-        self.selected_session_updated_at = get_current_epoch()
+        self.selected_session_updated_at = now
         if complete_wipe:
             count = self.session_repo.truncate_sessions()
             self.session_repo.mark_database_reset()
-            return count
-        now = get_current_epoch()
-        return self.session_repo.mark_all_pending_delete(updated_at=now)
+        else:
+            count = self.session_repo.mark_all_pending_delete(updated_at=now)
+
+        if self.event_bus:
+            for sid in active_ids:
+                self.event_bus.publish(SessionEndedEvent(session_id=sid, ended_at=now))
+            self.event_bus.publish(
+                DatabaseResetEvent(
+                    scope="sessions",
+                    complete_wipe=bool(complete_wipe),
+                    affected_session_ids=affected_ids,
+                )
+            )
+        return count

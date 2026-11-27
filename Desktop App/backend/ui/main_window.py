@@ -344,6 +344,7 @@ class MainWindow(QMainWindow):
             self.sidebar._connecting_phones.discard(clean_p)
         self.app.disconnect_device(port)
         self.main_view.refresh()
+        self.sessions_view.refresh()
         self._sync_sidebar_state()
 
     def _on_connect_device_requested(self, address_or_port: str) -> None:
@@ -450,6 +451,7 @@ class MainWindow(QMainWindow):
             display_name=getattr(event, "display_name", None),
         )
         self.main_view.refresh()
+        self.sessions_view.refresh()
         self._sync_sidebar_state()
 
     def _on_student_registered(self, event: StudentRegisteredEvent) -> None:

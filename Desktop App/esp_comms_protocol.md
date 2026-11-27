@@ -460,6 +460,7 @@ Emitted by the Laptop to an assigned ESP32 reader under any of the following con
 3. **Desubscription via `TargetDevicesDialog`**: When updating device assignments via `Manage ESPs`, any ESP reader that is unselected is sent `END_SESSION` to clear its active session and revert to Idle.
 4. **Session Expiration**: The running session reaches its `scheduled_end` timestamp.
 5. **Session Stopped / Closed**: The operator actively closes or stops the session in the desktop application (e.g. from the Main tab or Active Sessions dialog).
+6. **Session Deletion / Table Erase / Database Reset or Import**: Soft- or hard-deleting a session, erasing `ClassSessions`/`Classes`/`Subjects`/`All Tables`, deleting a subject or room with active bound sessions, resetting after archive export, or importing a database automatically sends `END_SESSION` to any connected ESP32 readers bound to the affected session(s) without disturbing ESP32s bound to unrelated active sessions.
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -700,6 +701,6 @@ sequenceDiagram
 | `BUFFER_FLUSH` | ESP32 $\to$ Laptop | `session_id`, `scans: [["serial", ts], ...]`, `source: "ESP32"` | `BUFFER_FLUSH_ACK` (`status: "SUCCESS"` / `status: "ERROR"`) | Single-packet batch ingestion of offline scans; clears local buffer on success |
 | `DISCONNECT` | ESP32 $\to$ Laptop | None | `DISCONNECT_ACK` (`status: "SUCCESS"`) | Graceful teardown of serial/BLE transport connection |
 | `START_SESSION` | Laptop $\to$ ESP32 | `session_id`, `display_title`, `scheduled_end`, `roster` | Fire-and-forget push command | Loads roster into RAM (no attendances); Green LED ready flash; enters Active mode |
-| `END_SESSION` | Laptop $\to$ ESP32 | `session_id` | Fire-and-forget push command | Clears `active_session` from RAM; retains `last_session_id`; enters Idle mode. Triggered on timeout, session close, or operator clicking `Unbind Session`. |
+| `END_SESSION` | Laptop $\to$ ESP32 | `session_id` | Fire-and-forget push command | Clears `active_session` from RAM; retains `last_session_id`; enters Idle mode. Triggered on timeout, session close, session deletion/reset, or operator clicking `Unbind Session`. |
 | `STUDENT_UPDATED` | Laptop $\to$ ESP32 | `student_serial`, `rfids: ["CARD-...", ...]` | Fire-and-forget push command | Upserts student RFIDs in RAM roster (zero PII) |
 | `STUDENT_DELETED` | Laptop $\to$ ESP32 | `student_serial` | Fire-and-forget push command | Purges all cards belonging to student from RAM roster |

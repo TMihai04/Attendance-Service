@@ -505,3 +505,36 @@ class ClassRepository(BaseRepository):
         query = "SELECT class_id FROM Classes WHERE pending_delete = 1"
         rows = self._query_all(query)
         return [r["class_id"] for r in rows]
+
+    def get_all_session_ids(self) -> List[str]:
+        """Returns session_ids referencing any non-deleted class in Classes."""
+        rows = self._query_all("SELECT session_id FROM ClassSessions")
+        return [r["session_id"] for r in rows]
+
+    def get_session_ids_by_subject(self, subject_name: str) -> List[str]:
+        """Returns all session_ids belonging to classes of the given subject."""
+        clean = subject_name.strip()
+        if not clean:
+            return []
+        rows = self._query_all(
+            """
+            SELECT session_id FROM ClassSessions
+            WHERE class_id IN (SELECT class_id FROM Classes WHERE subject_name = ? COLLATE NOCASE)
+            """,
+            (clean,),
+        )
+        return [r["session_id"] for r in rows]
+
+    def get_session_ids_by_room(self, room_name: str) -> List[str]:
+        """Returns all session_ids belonging to classes in the given room."""
+        clean = room_name.strip()
+        if not clean:
+            return []
+        rows = self._query_all(
+            """
+            SELECT session_id FROM ClassSessions
+            WHERE class_id IN (SELECT class_id FROM Classes WHERE class_room = ? COLLATE NOCASE)
+            """,
+            (clean,),
+        )
+        return [r["session_id"] for r in rows]

@@ -4,6 +4,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from backend.core.events import (
+    DatabaseResetEvent,
     EventBus,
     RfidDeletedEvent,
     StudentDeletedEvent,
@@ -232,11 +233,28 @@ class StudentService:
         if complete_wipe:
             count = self.student_repo.truncate_students()
             self.student_repo.mark_database_reset()
+            if self.event_bus:
+                self.event_bus.publish(DatabaseResetEvent(scope="students", complete_wipe=True))
             return count
         now = get_current_epoch()
         active_students = self.student_repo.get_all(include_deleted=False)
+        active_serials = {s.student_serial_number for s in active_students}
+        active_rfids = [
+            r
+            for r in self.student_repo.get_all_rfids(include_deleted=False)
+            if r.student_serial_number in active_serials
+        ]
         count = self.student_repo.mark_all_students_pending_delete(updated_at=now)
-        if count > 0 and self.event_bus:
+        if active_rfids:
+            self.student_repo.mark_rfids_pending_delete_for_deleted_students(updated_at=now)
+        if (count > 0 or active_rfids) and self.event_bus:
+            for rfid_item in active_rfids:
+                self.event_bus.publish(
+                    RfidDeletedEvent(
+                        rfid=rfid_item.rfid,
+                        student_serial=rfid_item.student_serial_number,
+                    )
+                )
             for student in active_students:
                 self.event_bus.publish(
                     StudentDeletedEvent(student_serial=student.student_serial_number)
@@ -248,6 +266,8 @@ class StudentService:
         if complete_wipe:
             count = self.student_repo.truncate_rfids()
             self.student_repo.mark_database_reset()
+            if self.event_bus:
+                self.event_bus.publish(DatabaseResetEvent(scope="rfids", complete_wipe=True))
             return count
         now = get_current_epoch()
         active_rfids = self.student_repo.get_all_rfids(include_deleted=False)

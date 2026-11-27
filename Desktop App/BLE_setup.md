@@ -72,7 +72,7 @@ classDiagram
 | Entity | Active Configuration (Custom UART Service) | Standard Fallback Option | Description |
 | :--- | :--- | :--- | :--- |
 | **Primary Service** | `0e262960-ebfc-4437-9142-ae016b51a917` | `0000ffe0-0000-1000-8000-00805f9b34fb` | Advertised by the device. Primary container for comms. |
-| **RX Characteristic** | `0e262961-ebfc-4437-9142-ae016b51a917` | `0000ffe1-0000-1000-8000-00805f9b34fb` | **Write** property. Laptop sends commands to device here. |
+| **RX Characteristic** | `0e262961-ebfc-4437-9142-ae016b51a917` | `0000ffe1-0000-1000-8000-00805f9b34fb` | **Write** property (Laptop prefers `WRITE` with response when supported, falling back to `WRITE_WITHOUT_RESPONSE`). Laptop sends commands to device here. |
 | **TX Characteristic** | `0e262962-ebfc-4437-9142-ae016b51a917` | `0000ffe1-0000-1000-8000-00805f9b34fb` | **Notify** property. Device pushes scans & events to laptop here. |
 | **Client Config (CCCD)** | `00002902-0000-1000-8000-00805f9b34fb` | `00002902-0000-1000-8000-00805f9b34fb` | Standard BLE descriptor enabling notifications on TX. |
 
@@ -88,7 +88,7 @@ The laptop's scanner discovers nearby devices **by the advertised `COMMS_UUID`**
   - The laptop **never connects automatically** in the background to either ESP32s or Phones.
   - **Device Naming Prior to Connection**: The UI renders the advertised local name (`adv.local_name` / `d.name`) if broadcast by the peripheral. If no local name is advertised, it falls back to a clean device label derived from its Bluetooth address: `BLE Device (xx:xx)` using the last octets of the MAC address.
 - **Authoritative Classification upon Connection**:
-  - When the operator clicks `+ Connect`, the laptop connects to the peripheral and transmits `LAPTOP_ANNOUNCE`.
+  - When the operator clicks `+ Connect`, the laptop temporarily pauses new background BLE scans during the connection/authentication handshake, queries fresh uncached GATT services (`use_cached_services=False` on Windows), subscribes to TX notifications, and sequentially writes `LAPTOP_ANNOUNCE` (preferring acknowledged `WRITE` with response whenever RX exposes `PROPERTY_WRITE`).
   - The device responds with `CONN_REQ` including its authoritative `"device_type"` (`"ESP32"` or `"PHONE"`) and `"device_id"`.
   - Once authenticated, the laptop automatically moves the device from **Ready to connect** into its designated section (**Phones** or **ESP32s**). Newly connected ESP32 scanners always start in **Idle** mode (`"active_session": null` on `CONN_ACK`) until the operator manually binds a session to them.
 - **Three-Section Hardware Sidebar**:

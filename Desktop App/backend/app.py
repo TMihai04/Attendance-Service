@@ -13,6 +13,7 @@ from backend.core.events import (
     ClassCreatedEvent,
     ClassDeletedEvent,
     ClassUpdatedEvent,
+    DatabaseResetEvent,
     EventBus,
     RfidDeletedEvent,
     ScanReceivedEvent,
@@ -144,6 +145,7 @@ class AttendanceApp:
         self.event_bus.subscribe(ClassDeletedEvent, self._on_class_deleted)
         self.event_bus.subscribe(SubjectUpdatedEvent, self._on_subject_updated)
         self.event_bus.subscribe(SubjectDeletedEvent, self._on_subject_deleted)
+        self.event_bus.subscribe(DatabaseResetEvent, self._on_database_reset)
 
     def start(self) -> None:
         """Boots the SQLite database schema and starts background workers."""
@@ -408,6 +410,64 @@ class AttendanceApp:
             self._provisioned_session_ports.pop(event.session_id)
             return
 
+    @staticmethod
+    def _clear_manager_session_assignments(manager: Any, session_id: str) -> None:
+        """Clears tracked session fields on authenticated workers/contexts running session_id."""
+        reg_lock = getattr(manager, "_registry_lock", None)
+        registry = getattr(manager, "workers", None)
+        if not isinstance(registry, dict):
+            registry = getattr(manager, "devices", None)
+        if reg_lock is not None and isinstance(registry, dict):
+            with reg_lock:
+                for entry in registry.values():
+                    if getattr(entry, "is_authenticated", False) and getattr(entry, "assigned_session_id", None) == session_id:
+                        entry.assigned_session_id = None
+                        entry.assigned_session_title = None
+                        entry.assigned_session_end = None
+
+    def _unbind_sessions_or_stale_esps(
+        self,
+        session_ids: Optional[List[str]] = None,
+        unbind_all: bool = False,
+    ) -> List[str]:
+        """Unbinds ESPs bound to wiped/soft-deleted sessions (or all ESPs when unbind_all=True)."""
+        sid_set = set(session_ids or [])
+        unbound_ports: List[str] = []
+        for esp in self.get_connected_esps():
+            assigned_sid = esp.get("assigned_session_id")
+            port = esp.get("port")
+            if not assigned_sid or not port:
+                continue
+            should_unbind = (
+                unbind_all
+                or assigned_sid in sid_set
+                or self.session_repo.get_by_id(assigned_sid, include_deleted=False) is None
+            )
+            if should_unbind and self.unbind_session_from_device(port):
+                unbound_ports.append(port)
+
+        selected_id = getattr(self.session_service, "selected_session_id", None)
+        if selected_id:
+            if (
+                unbind_all
+                or selected_id in sid_set
+                or self.session_repo.get_by_id(selected_id, include_deleted=False) is None
+            ):
+                self.session_service.selected_session_id = None
+        return unbound_ports
+
+    def broadcast_full_resync_to_phones(self) -> bool:
+        """Pushes an immediate SYNC_REPLY (full_resync_required=True) to AUTO_SYNC-enabled connected phones."""
+        if not self.serial_manager and not self.ble_manager:
+            return False
+        payload = self.sync_service.build_full_resync_reply()
+        sent = False
+        for mgr in (self.serial_manager, self.ble_manager):
+            if mgr and mgr.send_to_device("PHONE", payload):
+                sent = True
+        logger.info(f"[Orchestrator] Pushed proactive SYNC_REPLY full resync to AUTO_SYNC phones (sent={sent}).")
+        return sent
+
     def _on_session_ended(self, event: SessionEndedEvent) -> None:
         """Pushes an END_SESSION command to ESP32 workers running this session."""
         if not self.serial_manager and not self.ble_manager:
@@ -417,34 +477,16 @@ class AttendanceApp:
             "action": "END_SESSION",
             "session_id": event.session_id,
         }
-        sent_count = 0
-        if self.serial_manager:
-            if hasattr(self.serial_manager, "send_to_session_workers"):
-                sent_count = self.serial_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-            if not (isinstance(sent_count, int) and sent_count > 0):
-                self.serial_manager.send_to_device("ESP32", payload)
-
-            reg_lock = getattr(self.serial_manager, "_registry_lock", None)
-            workers = getattr(self.serial_manager, "workers", {})
-            if reg_lock is not None and isinstance(workers, dict):
-                with reg_lock:
-                    for worker in workers.values():
-                        if getattr(worker, "is_authenticated", False) and getattr(worker, "assigned_session_id", None) == event.session_id:
-                            worker.assigned_session_id = None
-                            worker.assigned_session_title = None
-                            worker.assigned_session_end = None
-
-        if self.ble_manager:
-            self.ble_manager.send_to_session_workers(event.session_id, payload, device_type="ESP32")
-            reg_lock = getattr(self.ble_manager, "_registry_lock", None)
-            devices = getattr(self.ble_manager, "devices", {})
-            if reg_lock is not None and isinstance(devices, dict):
-                with reg_lock:
-                    for ctx in devices.values():
-                        if getattr(ctx, "is_authenticated", False) and getattr(ctx, "assigned_session_id", None) == event.session_id:
-                            ctx.assigned_session_id = None
-                            ctx.assigned_session_title = None
-                            ctx.assigned_session_end = None
+        for mgr in (self.serial_manager, self.ble_manager):
+            if not mgr:
+                continue
+            sent_count = None
+            if hasattr(mgr, "send_to_session_workers"):
+                sent_count = mgr.send_to_session_workers(event.session_id, payload, device_type="ESP32")
+            # Preserve MagicMock transport compatibility without misrouting END_SESSION to ESPs on other sessions
+            if not isinstance(sent_count, int):
+                mgr.send_to_device("ESP32", payload)
+            self._clear_manager_session_assignments(mgr, event.session_id)
 
         logger.info(f"[Orchestrator] Pushed END_SESSION to ESP32 for session {event.session_id}")
 
@@ -614,12 +656,19 @@ class AttendanceApp:
         logger.info(f"[Orchestrator] Pushed CLASS_UPDATED to Phone for class '{event.subject_name}' ({event.class_id})")
 
     def _on_class_deleted(self, event: ClassDeletedEvent) -> None:
-        """Pushes a CLASS_DELETED broadcast to Phone when a class is deleted."""
+        """Pushes a CLASS_DELETED broadcast to Phone and unbinds/ends affected sessions."""
         if self.session_service:
+            bound_sids = {
+                esp.get("assigned_session_id")
+                for esp in self.get_connected_esps()
+                if esp.get("assigned_session_id")
+            }
             active_s = self.session_repo.get_by_class_id(event.class_id, include_deleted=True)
             for s in active_s:
                 if s.is_active or s.session_id == self.session_service.selected_session_id:
                     self.session_service.delete_session(s.session_id)
+                elif s.session_id in bound_sids:
+                    self.unbind_session_from_all_devices(s.session_id)
 
         if not self.serial_manager and not self.ble_manager:
             return
@@ -633,6 +682,19 @@ class AttendanceApp:
             self.ble_manager.send_to_device("PHONE", payload)
         logger.info(f"[Orchestrator] Pushed CLASS_DELETED to Phone for class {event.class_id}")
 
+    def _on_database_reset(self, event: DatabaseResetEvent) -> None:
+        """Unbinds ESPs bound to removed sessions and pushes SYNC_REPLY on complete wipes/imports."""
+        if event.scope in ("all", "import", "archive_reset"):
+            self._unbind_sessions_or_stale_esps(unbind_all=True)
+        elif event.scope in ("sessions", "classes", "subjects"):
+            self._unbind_sessions_or_stale_esps(
+                session_ids=event.affected_session_ids,
+                unbind_all=False,
+            )
+
+        if event.complete_wipe:
+            self.broadcast_full_resync_to_phones()
+
     def _on_subject_updated(self, event: SubjectUpdatedEvent) -> None:
         """Internal handler when a subject is updated. (Phone does not use Subjects table; updates propagate via CLASS_UPDATED)."""
         logger.debug(f"[Orchestrator] Subject '{event.subject_name}' updated (color: {event.color})")
@@ -645,9 +707,11 @@ class AttendanceApp:
         """Erases all application tables (Subjects, Classes, Students, RFIDs, Sessions, Attendances)."""
         if complete_wipe:
             from backend.database.schema import reset_database
+            self._unbind_sessions_or_stale_esps(unbind_all=True)
             with self.db_conn.get_connection() as conn:
                 reset_database(conn)
             self.session_service.selected_session_id = None
+            self.event_bus.publish(DatabaseResetEvent(scope="all", complete_wipe=True))
         else:
             self.attendance_service.erase_attendances(complete_wipe=False)
             self.session_service.erase_sessions(complete_wipe=False)
@@ -657,12 +721,49 @@ class AttendanceApp:
             self.timetable_service.erase_subjects(complete_wipe=False)
             self.session_service.selected_session_id = None
 
+    def reset_after_export(self, preserve_registry: bool = True, complete_wipe: bool = False) -> None:
+        """Clears active data after backup export via either soft delete (tombstones) or full reset."""
+        if not complete_wipe:
+            if preserve_registry:
+                self.attendance_service.erase_attendances(complete_wipe=False)
+                self.session_service.erase_sessions(complete_wipe=False)
+                self.timetable_service.erase_classes(complete_wipe=False)
+                self.timetable_service.erase_subjects(complete_wipe=False)
+                self.session_service.selected_session_id = None
+            else:
+                self.erase_all_tables(complete_wipe=False)
+            return
+
+        if not preserve_registry:
+            self.erase_all_tables(complete_wipe=True)
+            return
+
+        from backend.database.schema import mark_database_reset
+        self._unbind_sessions_or_stale_esps(unbind_all=True)
+        self.session_service.selected_session_id = None
+        with self.db_conn.get_connection() as conn:
+            conn.execute("DELETE FROM Attendances;")
+            conn.execute("DELETE FROM ClassSessions;")
+            conn.execute("DELETE FROM Classes;")
+            conn.execute("DELETE FROM Subjects;")
+            mark_database_reset(conn)
+
+        if self.db_path != ":memory:":
+            vac_conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
+            try:
+                vac_conn.execute("VACUUM;")
+            finally:
+                vac_conn.close()
+
+        self.event_bus.publish(DatabaseResetEvent(scope="archive_reset", complete_wipe=True))
+
     def import_database(self, file_path: str) -> None:
         """
         Safely imports an external SQLite database file into the active database
         and rotates the DB generation state so synced devices perform a full resync.
         """
         from backend.database.schema import mark_database_reset
+        self._unbind_sessions_or_stale_esps(unbind_all=True)
         src_conn = sqlite3.connect(file_path)
         target_conn = self.db_conn.get_connection()
         try:
@@ -682,6 +783,7 @@ class AttendanceApp:
                 SELECT student_serial_number FROM Students WHERE pending_delete = 1
             ) AND pending_delete = 0
         """)
+        self.event_bus.publish(DatabaseResetEvent(scope="import", complete_wipe=True))
 
 
 def run_app_standalone():

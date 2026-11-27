@@ -224,3 +224,11 @@ class ScansDroppedEvent:
     timestamp: int
     session_id: Optional[str] = None
     device_label: Optional[str] = None
+
+
+@dataclass
+class DatabaseResetEvent:
+    """Emitted when a table or entire database undergoes a hard wipe, full reset, or import."""
+    scope: str  # "all", "classes", "subjects", "sessions", "students", "rfids", "attendances", "import", "archive_reset"
+    complete_wipe: bool = True
+    affected_session_ids: List[str] = field(default_factory=list)

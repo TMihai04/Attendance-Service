@@ -26,16 +26,12 @@ def setup_logging():
         stream=sys.stdout,
         force=True,
     )
+    # Keep root console handlers at log_level even when BLE transport/dispatcher capture DEBUG to bleak_logs.txt
+    for root_handler in logging.getLogger().handlers:
+        root_handler.setLevel(log_level)
 
-    # Clear bleak_logs.txt on startup and write all bleak logs there cleanly
+    # Clear bleak_logs.txt on startup and write bleak + BLE transport/dispatcher debug logs there cleanly
     bleak_log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bleak_logs.txt")
-    bleak_logger = logging.getLogger("bleak")
-    for handler in list(bleak_logger.handlers):
-        bleak_logger.removeHandler(handler)
-        try:
-            handler.close()
-        except Exception:
-            pass
     bleak_handler = logging.FileHandler(bleak_log_path, mode="w", encoding="utf-8")
     bleak_handler.setLevel(logging.DEBUG)
     bleak_handler.setFormatter(
@@ -44,9 +40,23 @@ def setup_logging():
             datefmt="%H:%M:%S",
         )
     )
-    bleak_logger.setLevel(logging.DEBUG)
-    bleak_logger.addHandler(bleak_handler)
-    bleak_logger.propagate = False
+
+    for target_name, should_propagate in (
+        ("bleak", False),
+        ("backend.transports.ble_transport", True),
+        ("backend.transports.dispatcher", True),
+    ):
+        target_logger = logging.getLogger(target_name)
+        for existing_h in list(target_logger.handlers):
+            if isinstance(existing_h, logging.FileHandler):
+                target_logger.removeHandler(existing_h)
+                try:
+                    existing_h.close()
+                except Exception:
+                    pass
+        target_logger.setLevel(logging.DEBUG)
+        target_logger.addHandler(bleak_handler)
+        target_logger.propagate = should_propagate
 
     if is_debug:
         logging.info("--- DEBUG MODE ACTIVATED (live terminal logging enabled) ---")

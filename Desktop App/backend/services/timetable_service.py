@@ -7,6 +7,7 @@ from backend.core.events import (
     ClassCreatedEvent,
     ClassDeletedEvent,
     ClassUpdatedEvent,
+    DatabaseResetEvent,
     SubjectUpdatedEvent,
     SubjectDeletedEvent,
     EventBus,
@@ -232,11 +233,20 @@ class TimetableService:
             self.event_bus.publish(ClassDeletedEvent(class_id=class_id))
         return success
 
-    def erase_classes(self, complete_wipe: bool = False) -> int:
+    def erase_classes(self, complete_wipe: bool = False, _emit_reset_event: bool = True) -> int:
         """Erases the Classes table either via complete wipe or pending delete."""
         if complete_wipe:
+            affected_sids = self.class_repo.get_all_session_ids()
             count = self.class_repo.truncate_classes()
             self.class_repo.mark_database_reset()
+            if _emit_reset_event and self.event_bus:
+                self.event_bus.publish(
+                    DatabaseResetEvent(
+                        scope="classes",
+                        complete_wipe=True,
+                        affected_session_ids=affected_sids,
+                    )
+                )
             return count
         now = get_current_epoch()
         active_classes = self.class_repo.get_all(include_deleted=False)
@@ -288,8 +298,9 @@ class TimetableService:
         if not self.subject_repo:
             return False
         clean_name = subject_name.strip()
-        # Find active classes associated with this subject before deletion
+        # Find active classes and sessions associated with this subject before deletion
         affected_classes = self.class_repo.get_by_subject(clean_name, include_deleted=False) if self.class_repo else []
+        affected_sids = self.class_repo.get_session_ids_by_subject(clean_name) if (complete_wipe and self.class_repo) else []
 
         # Explicit cascade deletion of all classes associated with this subject
         if self.class_repo:
@@ -302,8 +313,17 @@ class TimetableService:
         else:
             ok = self.subject_repo.soft_delete(clean_name)
         if ok and self.event_bus:
-            for c in affected_classes:
-                self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
+            if complete_wipe:
+                self.event_bus.publish(
+                    DatabaseResetEvent(
+                        scope="subjects",
+                        complete_wipe=True,
+                        affected_session_ids=affected_sids,
+                    )
+                )
+            else:
+                for c in affected_classes:
+                    self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
             self.event_bus.publish(SubjectDeletedEvent(subject_name=clean_name))
         return ok
 
@@ -311,9 +331,9 @@ class TimetableService:
         """Erases all subjects from the database and cascades to classes."""
         if not self.subject_repo:
             return 0
-        all_classes = self.class_repo.get_all(include_deleted=False) if (complete_wipe and self.class_repo) else []
+        affected_sids = self.class_repo.get_all_session_ids() if (complete_wipe and self.class_repo) else []
         if self.class_repo:
-            self.erase_classes(complete_wipe=complete_wipe)
+            self.erase_classes(complete_wipe=complete_wipe, _emit_reset_event=False)
         if complete_wipe:
             count = self.subject_repo.hard_erase_all()
             self.subject_repo.mark_database_reset()
@@ -321,8 +341,13 @@ class TimetableService:
             count = self.subject_repo.soft_erase_all()
         if self.event_bus:
             if complete_wipe:
-                for c in all_classes:
-                    self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
+                self.event_bus.publish(
+                    DatabaseResetEvent(
+                        scope="subjects",
+                        complete_wipe=True,
+                        affected_session_ids=affected_sids,
+                    )
+                )
             self.event_bus.publish(SubjectDeletedEvent(subject_name="*"))
         return count
 
@@ -389,8 +414,9 @@ class TimetableService:
         clean = room_name.strip()
         if not clean:
             return False
-        # Find active classes in this room before deletion
+        # Find active classes and sessions in this room before deletion
         affected_classes = self.class_repo.get_classes_in_room(clean, include_deleted=False) if self.class_repo else []
+        affected_sids = self.class_repo.get_session_ids_by_room(clean) if (complete_wipe and self.class_repo) else []
 
         # Cascade deletion/tombstone of all classes, sessions, and attendances in this room
         if self.class_repo:
@@ -398,8 +424,17 @@ class TimetableService:
             self.class_repo.delete_room(clean)
 
         if self.event_bus:
-            for c in affected_classes:
-                self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
+            if complete_wipe:
+                self.event_bus.publish(
+                    DatabaseResetEvent(
+                        scope="classes",
+                        complete_wipe=True,
+                        affected_session_ids=affected_sids,
+                    )
+                )
+            else:
+                for c in affected_classes:
+                    self.event_bus.publish(ClassDeletedEvent(class_id=c.class_id))
         return True
 
     def get_all_subjects(self) -> List[SubjectModel]:

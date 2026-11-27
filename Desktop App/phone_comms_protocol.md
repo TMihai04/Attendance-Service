@@ -810,7 +810,7 @@ Emitted when a student is registered via `REGISTER_STUDENT`, edited in the Lapto
 ### 4.2 `STUDENT_DELETED` (Live Student Deletion Broadcast)
 
 #### Trigger
-Emitted for each deleted student when a student is deleted from the Laptop UI or when soft-erasing the `Students` table with tombstones (`erase_students(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
+Emitted for each deleted student when a student is deleted from the Laptop UI, when soft-erasing the `Students` table with tombstones (`erase_students(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`), or during a non-preserved Soft Archive & Reset. Only forwarded to connected Phones with `AUTO_SYNC` enabled (`AUTO_SYNC_ON`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -839,7 +839,7 @@ Emitted for each deleted student when a student is deleted from the Laptop UI or
 ### 4.3 `RFID_DELETED` (Live RFID Card Unassignment Broadcast)
 
 #### Trigger
-Emitted for each removed card when an RFID tag is unassigned on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view) or when soft-erasing the `RFIDs` table with tombstones (`erase_rfids(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
+Emitted for each removed card when an RFID tag is unassigned on the Laptop UI (e.g. user pressed `x` on the RFID card chip in the Students view), when soft-erasing the `RFIDs` table or standalone `Students` table with tombstones (`erase_rfids(complete_wipe=False)` / `erase_students(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`), or during a non-preserved Soft Archive & Reset. Only forwarded to connected Phones with `AUTO_SYNC` enabled (`AUTO_SYNC_ON`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -909,7 +909,7 @@ Emitted when a new timetable class is created or updated on the Laptop.
 ### 4.5 `CLASS_DELETED` (Live Timetable Class Deletion Broadcast)
 
 #### Trigger
-Emitted for each deleted class when a timetable class is deleted on the Laptop, when deleting/erasing subjects, or when soft-erasing the `Classes` table with tombstones (`erase_classes(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)`).
+Emitted for each deleted class when a timetable class is deleted on the Laptop, when soft-deleting/erasing subjects or rooms, or when soft-erasing the `Classes` table with tombstones (`erase_classes(complete_wipe=False)` / `erase_all_tables(complete_wipe=False)` / Soft Archive & Reset). Only forwarded to connected Phones with `AUTO_SYNC` enabled (`AUTO_SYNC_ON`).
 
 #### Parameters / Payload
 | Field | Type | Description |
@@ -931,6 +931,27 @@ Emitted for each deleted class when a timetable class is deleted on the Laptop, 
   "class_id": "c7a10001-0000-0000-0000-000000000005"
 }
 ```
+
+---
+
+### 4.6 `SYNC_REPLY` (Proactive Full Resync Push on Hard Wipe / Reset / Import)
+
+#### Trigger
+Unconditionally pushed by the Laptop when a hard database operation completes (`erase_* (complete_wipe=True)`, `erase_all_tables(complete_wipe=True)`, Full Reset after archive export, `delete_subject(..., complete_wipe=True)`, `delete_room(..., complete_wipe=True)`, or `import_database`). Forwarded **only** to connected, authenticated Phones that have `AUTO_SYNC` enabled (`AUTO_SYNC_ON`). *(Connected phones with `AUTO_SYNC` disabled do not receive this push and will perform a full resync on their next `SYNC_PUSH`.)*
+
+#### Parameters / Payload
+Identical schema to Section 3.2's `SYNC_REPLY` with:
+- `action`: `"SYNC_REPLY"`
+- `status`: `"SUCCESS"`
+- `sessions_accepted`: `0`, `attendances_accepted`: `0`, `dropped_attendances`: `[]`, `rejected_registrations`: `[]`
+- `tombstones_to_delete`: `{"classes": [], "students": [], "rfids": []}`
+- `full_resync_required`: `true`
+- `server_db_id`: Newly rotated desktop database generation UUID
+- `server_updates` & `attendance_metrics`: Complete active remaining snapshot (empty lists/maps on full wipe, or preserved/imported active records)
+
+#### Phone Client Actions Triggered & Response
+1. Drops its local mirror tables and stale synced state (`full_resync_required: true`), stores the new `server_db_id`, and loads `server_updates` and `attendance_metrics`.
+2. Sends a standard `DELETE_ACK` back to the Laptop so `SyncedDevices` records the phone's alignment with the new `db_instance_id`.
 
 ---
 
@@ -1141,4 +1162,5 @@ Whether the Phone is offline or connected during an active session:
 | `STUDENT_DELETED` | Laptop $\to$ Phone | `student_serial` | None (Broadcast push) | Deletes record from `Phone_Students` and cascades in `Phone_RFIDs` (also emitted per item on soft table erase) |
 | `RFID_DELETED` | Laptop $\to$ Phone | `rfid` | None (Broadcast push) | Deletes card entry from `Phone_RFIDs` (also emitted per item on soft table erase) |
 | `CLASS_UPDATED` | Laptop $\to$ Phone | `class_id`, `subject_name`, `class_type`, `class_room`, `scheduled_start_hours`, `standard_duration_hours`, `week_parity`, `color` | None (Broadcast push) | Upserts class in `Phone_Classes` mirror (also triggered by subject color changes) |
-| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions & soft table erase) |
+| `CLASS_DELETED` | Laptop $\to$ Phone | `class_id` | None (Broadcast push) | Removes class from `Phone_Classes` mirror (also triggered by subject deletions & soft table erase; `AUTO_SYNC_ON` only) |
+| `SYNC_REPLY` (Push) | Laptop $\to$ Phone | `server_db_id`, `server_updates`, `attendance_metrics`, `full_resync_required: true` | Phone sends `DELETE_ACK` | Pushed on hard wipes, full Archive & Reset, and DB imports exclusively to `AUTO_SYNC_ON` phones to immediately drop and reload local mirror |

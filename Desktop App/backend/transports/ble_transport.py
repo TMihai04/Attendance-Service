@@ -80,6 +80,7 @@ class BleDeviceContext:
     auto_sync_enabled: bool = False
     write_response: bool = True
     consecutive_write_failures: int = 0
+    write_lock: Optional[asyncio.Lock] = field(default=None, repr=False)
 
 
 class BLEManager:
@@ -205,6 +206,35 @@ class BLEManager:
                 pass
             self._loop.close()
 
+    def _has_pending_handshake(self) -> bool:
+        """Returns True while any BLE connect or pre-authentication handshake is in flight."""
+        with self._registry_lock:
+            return bool(
+                self._connecting
+                or any(not ctx.is_authenticated for ctx in self.devices.values())
+            )
+
+    @staticmethod
+    def _build_client_kwargs(ble_device: Any, timeout: float = 10.0) -> Dict[str, Any]:
+        """Builds BleakClient keyword arguments with uncached Windows GATT discovery."""
+        client_kwargs: Dict[str, Any] = {"timeout": timeout}
+        if not sys.platform.startswith("win"):
+            return client_kwargs
+
+        winrt_kwargs: Dict[str, Any] = {"use_cached_services": False}
+        if hasattr(ble_device, "details"):
+            raw = getattr(ble_device, "details", None)
+            args = getattr(raw, "adv", None) or getattr(raw, "scan", None)
+            if args and hasattr(args, "bluetooth_address_type"):
+                val = getattr(args.bluetooth_address_type, "value", args.bluetooth_address_type)
+                if val == 1:
+                    winrt_kwargs["address_type"] = "random"
+                elif val == 0:
+                    winrt_kwargs["address_type"] = "public"
+
+        client_kwargs["winrt"] = winrt_kwargs
+        return client_kwargs
+
     async def _main_async_supervisor(self) -> None:
         """Periodically scans for target BLE devices and attaches GATT client workers."""
         if not BLEAK_AVAILABLE:
@@ -212,6 +242,11 @@ class BLEManager:
             return
 
         while not self.stop_event.is_set():
+            # Pause new scans while connecting or awaiting CONN_REQ to avoid radio/WinRT contention
+            if self._has_pending_handshake():
+                await asyncio.sleep(0.25)
+                continue
+
             try:
                 # Run scan in a cancellable task so stopping the manager interrupts the 2.0s scan immediately
                 scan_task = asyncio.create_task(self._scan_and_connect())
@@ -446,21 +481,7 @@ class BLEManager:
             if curr_task:
                 self._active_connect_tasks[addr] = curr_task
 
-        # Resolve WinRT address type when available to prevent 'Device not found' on Windows
-        winrt_kwargs = {}
-        if hasattr(ble_device, "details"):
-            raw = getattr(ble_device, "details", None)
-            args = getattr(raw, "adv", None) or getattr(raw, "scan", None)
-            if args and hasattr(args, "bluetooth_address_type"):
-                val = getattr(args.bluetooth_address_type, "value", args.bluetooth_address_type)
-                if val == 1 and sys.platform.startswith("win"):
-                    winrt_kwargs["address_type"] = "random"
-                elif val == 0 and sys.platform.startswith("win"):
-                    winrt_kwargs["address_type"] = "public"
-
-        client_kwargs = {"timeout": 10.0}
-        if winrt_kwargs:
-            client_kwargs["winrt"] = winrt_kwargs
+        client_kwargs = self._build_client_kwargs(ble_device, timeout=10.0)
 
         client = BleakClient(
             ble_device,
@@ -489,16 +510,7 @@ class BLEManager:
                 )
                 fresh_dev = await BleakScanner.find_device_by_address(addr, timeout=6.0)
                 if fresh_dev:
-                    f_kwargs = {"timeout": 10.0}
-                    if hasattr(fresh_dev, "details"):
-                        f_raw = getattr(fresh_dev, "details", None)
-                        f_args = getattr(f_raw, "adv", None) or getattr(f_raw, "scan", None)
-                        if f_args and hasattr(f_args, "bluetooth_address_type"):
-                            f_val = getattr(f_args.bluetooth_address_type, "value", f_args.bluetooth_address_type)
-                            if f_val == 1 and sys.platform.startswith("win"):
-                                f_kwargs["winrt"] = {"address_type": "random"}
-                            elif f_val == 0 and sys.platform.startswith("win"):
-                                f_kwargs["winrt"] = {"address_type": "public"}
+                    f_kwargs = self._build_client_kwargs(fresh_dev, timeout=10.0)
                     client = BleakClient(
                         fresh_dev,
                         disconnected_callback=lambda c, a=addr: self._on_device_disconnected_callback(a),
@@ -579,12 +591,12 @@ class BLEManager:
                     break
 
             if rx_obj:
-                if "write-without-response" in rx_obj.properties:
-                    ctx.write_response = False
-                    logger.info(f"[BLEManager] Configured write-without-response (no ACK) for {port_label} on {rx_char}")
-                elif "write" in rx_obj.properties:
+                if "write" in rx_obj.properties:
                     ctx.write_response = True
                     logger.info(f"[BLEManager] Configured write-with-response (ACK required) for {port_label} on {rx_char}")
+                elif "write-without-response" in rx_obj.properties:
+                    ctx.write_response = False
+                    logger.info(f"[BLEManager] Configured write-without-response (no ACK) for {port_label} on {rx_char}")
 
             # Subscribe to inbound notifications on TX characteristic
             try:
@@ -613,20 +625,11 @@ class BLEManager:
                 "room": self.current_room,
                 "timestamp": get_current_epoch(),
             }
-            self._write_raw(ctx, json.dumps(announce_payload))
             logger.info(
-                f"[BLEManager] Sent LAPTOP_ANNOUNCE to {port_label}: "
+                f"[BLEManager] Sending LAPTOP_ANNOUNCE to {port_label}: "
                 f"laptop='{LAPTOP_NAME}', room='{self.current_room}'"
             )
-
-            # Read initial value if present (enables instant handshake from GATT servers / nRF Connect)
-            try:
-                initial_bytes = await client.read_gatt_char(tx_char)
-                if initial_bytes:
-                    logger.info(f"[BLEManager] Read initial value ({len(initial_bytes)} bytes) from {tx_char}")
-                    self._on_notification_received(addr, bytearray(initial_bytes))
-            except Exception as read_err:
-                logger.debug(f"[BLEManager] Initial characteristic read on {tx_char}: {read_err}")
+            await self._write_payload_async(ctx, json.dumps(announce_payload))
 
             # Keep alive loop while connected
             while not self.stop_event.is_set() and client.is_connected:
@@ -805,14 +808,17 @@ class BLEManager:
             if response_str:
                 self._write_raw(ctx, response_str)
 
-    def _write_raw(self, ctx: BleDeviceContext, message: str) -> None:
-        """Schedules a thread-safe outbound write to a device's RX characteristic."""
-        if not self._loop or not self._loop.is_running() or not ctx.client or not ctx.client.is_connected:
+    async def _write_payload_async(self, ctx: BleDeviceContext, message: str) -> None:
+        """Chunks and writes an outbound JSON payload to a device's RX characteristic."""
+        if not ctx.client or not ctx.client.is_connected:
             return
         payload = (message.strip() + "\n").encode("utf-8")
 
-        async def _do_write():
-            try:
+        if ctx.write_lock is None:
+            ctx.write_lock = asyncio.Lock()
+
+        try:
+            async with ctx.write_lock:
                 # BLE ATT MTU chunking:
                 # Typically MTU is 247 on Windows/Android, payload size max is MTU - 3.
                 # If mtu_size is not available or large, clamp chunk size to max 240 bytes.
@@ -831,24 +837,28 @@ class BLEManager:
                         await asyncio.sleep(0.005)
 
                 ctx.consecutive_write_failures = 0
-            except Exception as e:
-                ctx.consecutive_write_failures += 1
-                logger.warning(
-                    f"[BLEManager] Write error on {ctx.port_label} "
-                    f"({ctx.consecutive_write_failures}/3): {e}"
+        except Exception as e:
+            ctx.consecutive_write_failures += 1
+            logger.warning(
+                f"[BLEManager] Write error on {ctx.port_label} "
+                f"({ctx.consecutive_write_failures}/3): {e}"
+            )
+            if ctx.consecutive_write_failures >= 3:
+                logger.error(
+                    f"[BLEManager] Persistent write failures on {ctx.port_label} (threshold 3 reached). "
+                    "Terminating broken connection to free peripheral slot."
                 )
-                if ctx.consecutive_write_failures >= 3:
-                    logger.error(
-                        f"[BLEManager] Persistent write failures on {ctx.port_label} (threshold 3 reached). "
-                        "Terminating broken connection to free peripheral slot."
-                    )
-                    try:
-                        await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
-                    except Exception:
-                        pass
-                    self._cleanup_device(ctx.address)
+                try:
+                    await asyncio.wait_for(ctx.client.disconnect(), timeout=1.5)
+                except Exception:
+                    pass
+                self._cleanup_device(ctx.address)
 
-        asyncio.run_coroutine_threadsafe(_do_write(), self._loop)
+    def _write_raw(self, ctx: BleDeviceContext, message: str) -> None:
+        """Schedules a thread-safe outbound write to a device's RX characteristic."""
+        if not self._loop or not self._loop.is_running() or not ctx.client or not ctx.client.is_connected:
+            return
+        asyncio.run_coroutine_threadsafe(self._write_payload_async(ctx, message), self._loop)
 
     def _on_device_disconnected_callback(self, addr: str) -> None:
         """Callback invoked immediately by Bleak/WinRT when a device disconnects at the Link Layer."""

@@ -60,9 +60,10 @@ EXPECTED_TABLE_COLUMNS = {
 class ArchiveResetConfirmDialog(QDialog):
     """5-second countdown confirmation dialog before emptying active database."""
 
-    def __init__(self, preserve_registry: bool, parent: Optional[QWidget] = None):
+    def __init__(self, preserve_registry: bool, full_reset: bool = False, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.preserve_registry = preserve_registry
+        self.full_reset = full_reset
         self.seconds_left = 5
 
         self.setWindowTitle("Confirm Database Reset")
@@ -98,13 +99,19 @@ class ArchiveResetConfirmDialog(QDialog):
         w_layout.addWidget(title_lbl)
 
         reg_info = (
-            "<b>Students and RFIDs will be preserved.</b> Classes, Sessions, and Attendances will be emptied."
+            "<b>Students and RFIDs will be preserved.</b> Classes, Subjects, Sessions, and Attendances will be cleared."
             if preserve_registry
-            else "<b>ALL tables including Students and RFIDs will be permanently emptied!</b>"
+            else "<b>ALL tables including Students and RFIDs will be cleared!</b>"
+        )
+        mode_info = (
+            "<b>Full Reset (Hard Wipe):</b> Records are permanently deleted immediately and connected auto-sync phones perform a full resync."
+            if full_reset
+            else "<b>Soft Reset (Pending Delete):</b> Records are marked pending_delete and deletion events are broadcast to connected auto-sync phones."
         )
         msg_lbl = QLabel(
             f"You have requested to empty the active database after backup.<br><br>"
             f"{reg_info}<br><br>"
+            f"{mode_info}<br><br>"
             "This action cannot be undone once confirmed."
         )
         msg_lbl.setWordWrap(True)
@@ -350,6 +357,13 @@ class AdvancedView(QWidget):
         self.preserve_registry_cb.setEnabled(False)
         self.preserve_registry_cb.setStyleSheet(self._checkbox_style(enabled=False, indent_px=0))
         options_box.addWidget(self.preserve_registry_cb)
+
+        self.full_reset_after_export_cb = QCheckBox("Full reset (hard wipe immediately instead of soft delete)")
+        self.full_reset_after_export_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.full_reset_after_export_cb.setChecked(False)
+        self.full_reset_after_export_cb.setEnabled(False)
+        self.full_reset_after_export_cb.setStyleSheet(self._checkbox_style(enabled=False, indent_px=0))
+        options_box.addWidget(self.full_reset_after_export_cb)
         layout.addLayout(options_box)
 
         action_row = QHBoxLayout()
@@ -368,6 +382,8 @@ class AdvancedView(QWidget):
         is_checked = (state == Qt.CheckState.Checked.value or state == 2)
         self.preserve_registry_cb.setEnabled(is_checked)
         self.preserve_registry_cb.setStyleSheet(self._checkbox_style(enabled=is_checked, indent_px=0))
+        self.full_reset_after_export_cb.setEnabled(is_checked)
+        self.full_reset_after_export_cb.setStyleSheet(self._checkbox_style(enabled=is_checked, indent_px=0))
 
     def _on_export_clicked(self) -> None:
         save_path, _ = QFileDialog.getSaveFileName(
@@ -381,9 +397,10 @@ class AdvancedView(QWidget):
 
         empty_after = self.empty_after_export_cb.isChecked()
         preserve_reg = self.preserve_registry_cb.isChecked()
+        full_reset = self.full_reset_after_export_cb.isChecked()
 
         if empty_after:
-            confirm_dlg = ArchiveResetConfirmDialog(preserve_reg, parent=self)
+            confirm_dlg = ArchiveResetConfirmDialog(preserve_reg, full_reset=full_reset, parent=self)
             if confirm_dlg.exec() != QDialog.DialogCode.Accepted:
                 return
 
@@ -399,21 +416,27 @@ class AdvancedView(QWidget):
 
             logger.info(f"Database backed up successfully to: {save_path}")
 
-            # 2. If empty requested, execute table clearing
+            # 2. If empty requested, execute table clearing via service/app layer
             if empty_after:
-                with self.app.db_conn.get_connection() as conn:
-                    if preserve_reg:
-                        conn.execute("DELETE FROM Attendances;")
-                        conn.execute("DELETE FROM ClassSessions;")
-                        conn.execute("DELETE FROM Classes;")
-                        conn.execute("DELETE FROM Subjects;")
-                        conn.execute("VACUUM;")
-                        mark_database_reset(conn)
-                    else:
-                        reset_database(conn)
+                if hasattr(self.app, "reset_after_export"):
+                    self.app.reset_after_export(
+                        preserve_registry=preserve_reg,
+                        complete_wipe=full_reset,
+                    )
+                else:
+                    with self.app.db_conn.get_connection() as conn:
+                        if preserve_reg:
+                            conn.execute("DELETE FROM Attendances;")
+                            conn.execute("DELETE FROM ClassSessions;")
+                            conn.execute("DELETE FROM Classes;")
+                            conn.execute("DELETE FROM Subjects;")
+                            mark_database_reset(conn)
+                        else:
+                            reset_database(conn)
 
                 self.database_modified.emit()
-                msg = f"Database exported successfully to:\n{save_path}\n\nActive database has been safely cleared."
+                mode_label = "Full hard reset" if full_reset else "Soft reset (pending_delete)"
+                msg = f"Database exported successfully to:\n{save_path}\n\nActive database cleared ({mode_label})."
                 if preserve_reg:
                     msg += " (Students & RFIDs registry preserved)."
                 QMessageBox.information(self, "Backup & Reset Complete", msg)
@@ -726,7 +749,7 @@ class AdvancedView(QWidget):
             }
         """
 
-        self.erase_all_tables_btn = QPushButton("⚠️ Erase All Database Tables (Full Reset)")
+        self.erase_all_tables_btn = QPushButton("⚠️ Erase All Database Tables (Soft or Full Reset)")
         self.erase_all_tables_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.erase_all_tables_btn.setStyleSheet(all_danger_btn_style)
         self.erase_all_tables_btn.clicked.connect(self._on_erase_all_tables)

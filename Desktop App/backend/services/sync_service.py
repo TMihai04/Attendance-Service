@@ -69,18 +69,8 @@ class SyncService:
         self.subject_repo = subject_repo
         self.device_repo = device_repo
 
-    def process_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Processes Step 1 of the synchronization handshake."""
-        now = get_current_epoch()
-        last_sync = payload.get("last_sync_timestamp", 0)
-        device_id = payload.get("device_id")
-        device_name = payload.get("device_name")
-
-        # 0. Check Multi-Device Tracking, DB Generation/Reset State, & 30-day eviction for full_resync_required upfront
-        active_cutoff = now - (30 * 86400)
-        full_resync_required = False
-        phone_db_id = payload.get("server_db_id")
-
+    def _get_current_db_metadata(self) -> Tuple[Optional[str], int]:
+        """Returns (db_instance_id, db_reset_at) from DeviceRepository or DatabaseMetadata."""
         current_db_id = self.device_repo.get_db_instance_id() if self.device_repo else None
         db_reset_at = self.device_repo.get_db_reset_at() if self.device_repo else 0
 
@@ -94,6 +84,111 @@ class SyncService:
                     db_reset_at = int(r_rst["value"])
             except Exception:
                 pass
+        return current_db_id, db_reset_at
+
+    def _collect_server_snapshot(
+        self, since_ts: int, full_resync: bool
+    ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[str]]]:
+        """Collects active reference entities modified since since_ts and active tombstones."""
+        def _strip_pending_delete(d: Dict[str, Any]) -> Dict[str, Any]:
+            res = dict(d)
+            res.pop("pending_delete", None)
+            return res
+
+        server_updates = {
+            "classes": [
+                _strip_pending_delete(c.to_dict())
+                for c in self.class_repo.get_modified_since(since_ts)
+                if not c.pending_delete
+            ],
+            "students": [
+                _strip_pending_delete(s.to_dict())
+                for s in self.student_repo.get_modified_since(since_ts)
+                if not s.pending_delete
+            ],
+            "rfids": [
+                _strip_pending_delete(r.to_dict())
+                for r in self.student_repo.get_modified_rfids_since(since_ts)
+                if not r.pending_delete
+            ],
+        }
+        if full_resync:
+            tombstones = {"classes": [], "students": [], "rfids": []}
+        else:
+            tombstones = {
+                "classes": self.class_repo.get_pending_deletion_ids(),
+                "students": self.student_repo.get_pending_deletion_serials(),
+                "rfids": self.student_repo.get_pending_deletion_rfids(),
+            }
+        return server_updates, tombstones
+
+    def _build_sync_reply(
+        self,
+        *,
+        server_timestamp: int,
+        sessions_accepted: int,
+        attendances_accepted: int,
+        dropped_attendances: List[str],
+        rejected_registrations: List[str],
+        server_updates: Dict[str, List[Dict[str, Any]]],
+        tombstones_to_delete: Dict[str, List[str]],
+        attendance_metrics: Dict[str, Any],
+        full_resync_required: bool,
+        current_db_id: Optional[str],
+        include_action: bool = False,
+    ) -> Dict[str, Any]:
+        """Constructs a standardized SYNC_REPLY payload."""
+        reply: Dict[str, Any] = {
+            "status": "SUCCESS",
+            "server_timestamp": server_timestamp,
+            "sessions_accepted": sessions_accepted,
+            "attendances_accepted": attendances_accepted,
+            "dropped_attendances": dropped_attendances,
+            "rejected_registrations": rejected_registrations,
+            "server_updates": server_updates,
+            "tombstones_to_delete": tombstones_to_delete,
+            "attendance_metrics": attendance_metrics,
+            "full_resync_required": full_resync_required,
+        }
+        if include_action:
+            reply["action"] = "SYNC_REPLY"
+        if current_db_id:
+            reply["server_db_id"] = current_db_id
+        return reply
+
+    def build_full_resync_reply(self) -> Dict[str, Any]:
+        """Builds an unsolicited SYNC_REPLY forcing full_resync_required=True with the active master snapshot."""
+        now = get_current_epoch()
+        current_db_id, _ = self._get_current_db_metadata()
+        server_updates, tombstones = self._collect_server_snapshot(since_ts=0, full_resync=True)
+        attendance_metrics = self.attendance_repo.get_all_student_attendance_metrics()
+        return self._build_sync_reply(
+            server_timestamp=now,
+            sessions_accepted=0,
+            attendances_accepted=0,
+            dropped_attendances=[],
+            rejected_registrations=[],
+            server_updates=server_updates,
+            tombstones_to_delete=tombstones,
+            attendance_metrics=attendance_metrics,
+            full_resync_required=True,
+            current_db_id=current_db_id,
+            include_action=True,
+        )
+
+    def process_sync_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Processes Step 1 of the synchronization handshake."""
+        now = get_current_epoch()
+        last_sync = payload.get("last_sync_timestamp", 0)
+        device_id = payload.get("device_id")
+        device_name = payload.get("device_name")
+
+        # 0. Check Multi-Device Tracking, DB Generation/Reset State, & 30-day eviction for full_resync_required upfront
+        active_cutoff = now - (30 * 86400)
+        full_resync_required = False
+        phone_db_id = payload.get("server_db_id")
+
+        current_db_id, db_reset_at = self._get_current_db_metadata()
 
         dev = self.device_repo.get_device(device_id) if (self.device_repo and device_id) else None
         # Option B: Require phone's server_db_id to match the current Desktop db_instance_id
@@ -120,42 +215,13 @@ class SyncService:
         # When a full resync is required, query with effective timestamp 0 to dump the complete active master DB
         effective_sync_ts = 0 if full_resync_required else last_sync
 
-        def _strip_pending_delete(d: Dict[str, Any]) -> Dict[str, Any]:
-            res = dict(d)
-            res.pop("pending_delete", None)
-            return res
-
         # Snapshot server delta updates & active tombstones BEFORE applying phone's inbound modifications
         # (Prevents echoing inbound students, classes, or RFIDs back in server_updates, omits subjects,
         # completely strips pending_delete field, and strictly excludes soft-deleted items from updates)
-        updated_classes = [
-            _strip_pending_delete(c.to_dict())
-            for c in self.class_repo.get_modified_since(effective_sync_ts)
-            if not c.pending_delete
-        ]
-        updated_students = [
-            _strip_pending_delete(s.to_dict())
-            for s in self.student_repo.get_modified_since(effective_sync_ts)
-            if not s.pending_delete
-        ]
-        updated_rfids = [
-            _strip_pending_delete(r.to_dict())
-            for r in self.student_repo.get_modified_rfids_since(effective_sync_ts)
-            if not r.pending_delete
-        ]
-
-        if full_resync_required:
-            tombstones_to_delete = {
-                "classes": [],
-                "students": [],
-                "rfids": [],
-            }
-        else:
-            tombstones_to_delete = {
-                "classes": self.class_repo.get_pending_deletion_ids(),
-                "students": self.student_repo.get_pending_deletion_serials(),
-                "rfids": self.student_repo.get_pending_deletion_rfids(),
-            }
+        server_updates, tombstones_to_delete = self._collect_server_snapshot(
+            since_ts=effective_sync_ts,
+            full_resync=full_resync_required,
+        )
 
         if db_mismatch:
             # Option B: reject all inbound SYNC_PUSH items when server_db_id is missing or mismatched
@@ -213,25 +279,18 @@ class SyncService:
                     )
                 )
 
-        reply: Dict[str, Any] = {
-            "status": "SUCCESS",
-            "server_timestamp": now,
-            "sessions_accepted": sessions_accepted,
-            "attendances_accepted": accepted_count,
-            "dropped_attendances": dropped_attendances,
-            "rejected_registrations": rejected_registrations,
-            "server_updates": {
-                "classes": updated_classes,
-                "students": updated_students,
-                "rfids": updated_rfids,
-            },
-            "tombstones_to_delete": tombstones_to_delete,
-            "attendance_metrics": attendance_metrics,
-            "full_resync_required": full_resync_required,
-        }
-        if current_db_id:
-            reply["server_db_id"] = current_db_id
-        return reply
+        return self._build_sync_reply(
+            server_timestamp=now,
+            sessions_accepted=sessions_accepted,
+            attendances_accepted=accepted_count,
+            dropped_attendances=dropped_attendances,
+            rejected_registrations=rejected_registrations,
+            server_updates=server_updates,
+            tombstones_to_delete=tombstones_to_delete,
+            attendance_metrics=attendance_metrics,
+            full_resync_required=full_resync_required,
+            current_db_id=current_db_id,
+        )
 
     def process_delete_ack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -244,7 +303,12 @@ class SyncService:
         now = get_current_epoch()
 
         if self.device_repo and device_id:
-            self.device_repo.upsert_device_sync(device_id=device_id, last_sync_timestamp=now)
+            current_db_id, _ = self._get_current_db_metadata()
+            self.device_repo.upsert_device_sync(
+                device_id=device_id,
+                last_sync_timestamp=now,
+                db_instance_id=current_db_id,
+            )
 
         purged_count = 0
 

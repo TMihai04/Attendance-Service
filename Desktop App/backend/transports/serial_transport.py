@@ -285,13 +285,19 @@ class SerialWorker(threading.Thread):
             except Exception:
                 pass
 
-        if self.is_authenticated:
-            dev_name = self.device_type or "UNKNOWN"
+        was_authenticated = self.is_authenticated
+        dev_name = (self.device_type or "UNKNOWN") if was_authenticated else None
+        if was_authenticated:
             self.is_authenticated = False
             self.device_type = None
             self.assigned_session_id = None
             self.assigned_session_title = None
             self.assigned_session_end = None
+
+        if self.on_disconnect_callback:
+            self.on_disconnect_callback(self.port)
+
+        if was_authenticated and dev_name is not None:
             self.event_bus.publish(
                 DeviceConnectionEvent(
                     device_name=dev_name,
@@ -303,9 +309,6 @@ class SerialWorker(threading.Thread):
                 )
             )
             logger.info(f"[{self.name}] Disconnected {dev_name} on {self.port}.")
-
-        if self.on_disconnect_callback:
-            self.on_disconnect_callback(self.port)
 
 
 class SerialManager:
@@ -448,17 +451,15 @@ class SerialManager:
 
     def disconnect_port(self, port: str) -> bool:
         """Explicitly disconnects and terminates a worker on a specific port or device_id."""
+        target_worker = None
         with self._registry_lock:
-            target_port = None
-            target_worker = None
             for p, worker in self.workers.items():
                 if p == port or getattr(worker, "device_id", None) == port:
-                    target_port = p
                     target_worker = worker
                     break
-            if target_worker and target_port:
-                target_worker.stop()
-                return True
+        if target_worker:
+            target_worker.stop()
+            return True
         return False
 
     def send_to_port(self, port: str, payload: Dict[str, Any]) -> bool:

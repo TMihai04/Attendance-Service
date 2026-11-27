@@ -4,7 +4,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.core.events import AttendanceDeletedEvent, EventBus, ScanReceivedEvent
+from backend.core.events import AttendanceDeletedEvent, DatabaseResetEvent, EventBus, ScanReceivedEvent
 from backend.core.time_utils import get_current_epoch
 from backend.database.models import AttendanceModel
 from backend.database.repositories import AttendanceRepository, StudentRepository
@@ -323,6 +323,8 @@ class AttendanceService:
             count = self.attendance_repo.truncate_attendances()
             self.attendance_repo.mark_database_reset()
             logger.debug("[AttendanceService] Erased attendances via complete wipe: %d records cleared", count)
+            if self.event_bus:
+                self.event_bus.publish(DatabaseResetEvent(scope="attendances", complete_wipe=True))
             return count
         now = get_current_epoch()
         count = self.attendance_repo.mark_all_pending_delete(updated_at=now)

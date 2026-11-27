@@ -378,6 +378,20 @@ class StudentRepository(BaseRepository):
         cursor = self._execute(query, (updated_at,))
         return cursor.rowcount
 
+    def mark_rfids_pending_delete_for_deleted_students(self, updated_at: Optional[int] = None) -> int:
+        """Marks active RFIDs as pending delete when their owning student is pending_delete."""
+        updated_at = updated_at or int(time.time())
+        query = """
+        UPDATE RFIDs
+        SET pending_delete = 1, updated_at = ?
+        WHERE pending_delete = 0
+          AND student_serial_number IN (
+              SELECT student_serial_number FROM Students WHERE pending_delete = 1
+          )
+        """
+        cursor = self._execute(query, (updated_at,))
+        return cursor.rowcount
+
     def get_compact_roster(self) -> List[Dict[str, str]]:
         """
         Returns a compact list of active cards: [{"rfid": ..., "serial": ...}]

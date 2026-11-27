@@ -90,7 +90,7 @@ class EraseDatabaseDialog(QDialog):
         mode_box = QVBoxLayout()
         mode_box.setSpacing(6)
 
-        self.wipe_checkbox = QCheckBox("Complete wipe of the database")
+        self.wipe_checkbox = QCheckBox("Full reset (complete wipe of the database)")
         self.wipe_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
         self.wipe_checkbox.setStyleSheet(f"""
             QCheckBox {{
