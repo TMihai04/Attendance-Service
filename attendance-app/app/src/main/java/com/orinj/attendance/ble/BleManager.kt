@@ -733,6 +733,7 @@ object BleManager {
             e.message?.let { Log.e(TAG, it) }
         }
 
+        setConnectedDevice(null) // So connection isn't hanging when gatt server dies
         setIsSyncing(false)
         setAutoSyncProcessing(false)
         setAutoSync(false)
