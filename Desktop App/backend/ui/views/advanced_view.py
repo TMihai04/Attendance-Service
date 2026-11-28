@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -185,6 +186,122 @@ class ArchiveResetConfirmDialog(QDialog):
             self.confirm_btn.setEnabled(True)
 
 
+class EditLaptopIdentityDialog(QDialog):
+    """Modal dialog with single-line inputs for editing laptop name and classroom."""
+
+    def __init__(self, laptop_name: str, room: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Laptop Identity & Room")
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {COLOR_BG_DARK};
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 10px;
+            }}
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+
+        title_lbl = QLabel("Edit Laptop Identity & Room")
+        title_lbl.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        layout.addWidget(title_lbl)
+
+        input_style = f"""
+            QLineEdit {{
+                background-color: #181818;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 6px;
+                padding: 7px 10px;
+                color: {COLOR_TEXT_PRIMARY};
+                font-size: 12px;
+            }}
+            QLineEdit:focus {{
+                border-color: {COLOR_ACCENT_BLUE};
+            }}
+        """
+        lbl_style = f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;"
+
+        name_lbl = QLabel("Laptop Name")
+        name_lbl.setStyleSheet(lbl_style)
+        layout.addWidget(name_lbl)
+
+        self.name_input = QLineEdit(laptop_name)
+        self.name_input.setPlaceholderText("Enter laptop display name")
+        self.name_input.setStyleSheet(input_style)
+        layout.addWidget(self.name_input)
+
+        room_lbl = QLabel("Room")
+        room_lbl.setStyleSheet(lbl_style)
+        layout.addWidget(room_lbl)
+
+        self.room_input = QLineEdit(room)
+        self.room_input.setPlaceholderText("Enter classroom identifier")
+        self.room_input.setStyleSheet(input_style)
+        layout.addWidget(self.room_input)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: #262626;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 6px;
+                padding: 7px 16px;
+                color: {COLOR_TEXT_PRIMARY};
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: #333333;
+            }}
+        """)
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.save_btn = QPushButton("Save")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_ACCENT_BLUE};
+                border: 1px solid {COLOR_ACCENT_BLUE};
+                border-radius: 6px;
+                padding: 7px 16px;
+                color: #ffffff;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: #1d4ed8;
+                border-color: #1d4ed8;
+            }}
+        """)
+        self.save_btn.clicked.connect(self._on_save_clicked)
+        btn_row.addWidget(self.save_btn)
+
+        layout.addSpacing(4)
+        layout.addLayout(btn_row)
+
+    def _on_save_clicked(self) -> None:
+        name = self.name_input.text().strip()
+        room = self.room_input.text().strip()
+        if not name or not room:
+            QMessageBox.warning(self, "Invalid Input", "Both Laptop Name and Room are required.")
+            return
+        self.name_input.setText(name)
+        self.room_input.setText(room)
+        self.accept()
+
+    def get_values(self) -> Tuple[str, str]:
+        return self.name_input.text().strip(), self.room_input.text().strip()
+
+
 class AdvancedView(QWidget):
     """
     Advanced administration view:
@@ -240,6 +357,9 @@ class AdvancedView(QWidget):
         title_box.addWidget(title_lbl)
         title_box.addWidget(sub_lbl)
         layout.addLayout(title_box)
+
+        # Card 0: Laptop Identity & Room
+        layout.addWidget(self._create_identity_card())
 
         # Card 1: Database Backup & Reset
         layout.addWidget(self._create_export_card())
@@ -319,6 +439,86 @@ class AdvancedView(QWidget):
                 background-color: transparent;
             }}
         """
+
+    # -------------------------------------------------------------------------
+    # Card 0: Laptop Identity & Room
+    # -------------------------------------------------------------------------
+    def _create_identity_card(self) -> QFrame:
+        card = QFrame()
+        card.setStyleSheet(self._card_frame_style())
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        header = QLabel("LAPTOP IDENTITY & CLASSROOM")
+        header.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {COLOR_TEXT_MUTED}; border: none; background: transparent;")
+        layout.addWidget(header)
+
+        desc = QLabel(
+            "Configure the laptop display name and classroom identifier broadcast over Bluetooth when connecting to phones and ESP32 readers."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY}; border: none; background: transparent;")
+        layout.addWidget(desc)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 0)
+        row.setSpacing(12)
+
+        info_pill_style = f"""
+            background-color: #181818;
+            border: 1px solid {COLOR_BORDER};
+            border-radius: 6px;
+            padding: 6px 12px;
+            color: {COLOR_TEXT_PRIMARY};
+            font-size: 12px;
+            font-weight: 600;
+        """
+
+        self.laptop_name_value_lbl = QLabel()
+        self.laptop_name_value_lbl.setStyleSheet(info_pill_style)
+        row.addWidget(self.laptop_name_value_lbl)
+
+        self.room_value_lbl = QLabel()
+        self.room_value_lbl.setStyleSheet(info_pill_style)
+        row.addWidget(self.room_value_lbl)
+
+        self.edit_identity_btn = QPushButton("Edit")
+        self.edit_identity_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_identity_btn.setStyleSheet(self._button_style(COLOR_ACCENT_BLUE, "#1d4ed8"))
+        self.edit_identity_btn.clicked.connect(self._on_edit_identity_clicked)
+        row.addWidget(self.edit_identity_btn)
+        row.addStretch()
+
+        layout.addLayout(row)
+        self._refresh_identity_display()
+        return card
+
+    def _get_current_identity(self) -> Tuple[str, str]:
+        if hasattr(self.app, "get_laptop_settings"):
+            return self.app.get_laptop_settings()
+        from backend.core.config import load_laptop_settings
+        return load_laptop_settings()
+
+    def _refresh_identity_display(self) -> None:
+        name, room = self._get_current_identity()
+        self.laptop_name_value_lbl.setText(f"Laptop Name: {name}")
+        self.room_value_lbl.setText(f"Room: {room}")
+
+    def _on_edit_identity_clicked(self) -> None:
+        cur_name, cur_room = self._get_current_identity()
+        dlg = EditLaptopIdentityDialog(cur_name, cur_room, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_name, new_room = dlg.get_values()
+            try:
+                if hasattr(self.app, "update_laptop_settings"):
+                    self.app.update_laptop_settings(new_name, new_room)
+                else:
+                    from backend.core.config import save_laptop_settings
+                    save_laptop_settings(new_name, new_room)
+                self._refresh_identity_display()
+            except Exception as e:
+                QMessageBox.critical(self, "Settings Error", f"Failed to update laptop identity:\n\n{e}")
 
     # -------------------------------------------------------------------------
     # Card 1: Database Backup & Reset
@@ -802,4 +1002,4 @@ class AdvancedView(QWidget):
 
     def refresh(self) -> None:
         """Called when tab is displayed."""
-        pass
+        self._refresh_identity_display()

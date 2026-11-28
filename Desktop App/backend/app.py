@@ -1,13 +1,20 @@
 """Master application container and orchestrator."""
 
 import logging
+from pathlib import Path
 import signal
 import sqlite3
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.core.config import DEFAULT_DB_PATH, ENABLE_SERIAL
+from backend.core.config import (
+    DEFAULT_DB_PATH,
+    ENABLE_SERIAL,
+    SETTINGS_FILE_PATH,
+    load_laptop_settings,
+    save_laptop_settings,
+)
 from backend.core.events import (
     AttendanceDeletedEvent,
     ClassCreatedEvent,
@@ -60,8 +67,11 @@ class AttendanceApp:
         enable_ble: bool = True,
         baudrate: int = 115200,
         scan_interval: float = 2.0,
+        settings_path: Optional[str] = None,
     ):
         self.db_path = db_path or DEFAULT_DB_PATH
+        self.settings_path = Path(settings_path) if settings_path else SETTINGS_FILE_PATH
+        self.laptop_name, self.current_room = load_laptop_settings(self.settings_path)
         self.enable_serial = ENABLE_SERIAL if enable_serial is None else enable_serial
         self.enable_ble = enable_ble
         self.baudrate = baudrate
@@ -127,6 +137,8 @@ class AttendanceApp:
             self.ble_manager: Optional[BLEManager] = BLEManager(
                 dispatcher=self.dispatcher,
                 event_bus=self.event_bus,
+                laptop_name=self.laptop_name,
+                current_room=self.current_room,
             )
         else:
             self.ble_manager = None
@@ -337,10 +349,31 @@ class AttendanceApp:
                     unbound_ports.append(port)
         return unbound_ports
 
-    def set_current_room(self, room: str) -> None:
-        """Sets the active room identifier for laptop announcements."""
+    def get_laptop_settings(self) -> Tuple[str, str]:
+        """Returns the current (laptop_name, room) announced over BLE."""
+        return self.laptop_name, self.current_room
+
+    def update_laptop_settings(self, laptop_name: str, room: str) -> Tuple[str, str]:
+        """Persists and applies updated (laptop_name, room) for subsequent BLE announcements."""
+        clean_name, clean_room = save_laptop_settings(
+            laptop_name=laptop_name,
+            room=room,
+            settings_path=self.settings_path,
+        )
+        self.laptop_name = clean_name
+        self.current_room = clean_room
         if self.ble_manager:
-            self.ble_manager.set_current_room(room)
+            self.ble_manager.set_laptop_name(clean_name)
+            self.ble_manager.set_current_room(clean_room)
+        logger.info(f"[Orchestrator] Updated laptop identity: name='{clean_name}', room='{clean_room}'")
+        return clean_name, clean_room
+
+    def set_current_room(self, room: str) -> None:
+        """Updates and persists the active room identifier for laptop announcements."""
+        clean_room = str(room or "").strip()
+        if not clean_room:
+            return
+        self.update_laptop_settings(self.laptop_name, clean_room)
 
     def provision_session_to_devices(self, session_id: str, target_ports: List[str]) -> bool:
         """
@@ -804,7 +837,7 @@ def run_app_standalone():
     if enable_serial:
         logging.info("[Hardware] USB/Serial port scanner is ENABLED.")
     else:
-        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial or set ENABLE_SERIAL=true to enable.")
+        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial to enable.")
 
     app = AttendanceApp(enable_serial=enable_serial)
     app.start()

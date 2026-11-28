@@ -77,7 +77,7 @@ classDiagram
 | **Client Config (CCCD)** | `00002902-0000-1000-8000-00805f9b34fb` | `00002902-0000-1000-8000-00805f9b34fb` | Standard BLE descriptor enabling notifications on TX. |
 
 > [!NOTE]
-> The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `config.py` (or `.env`). The active configuration uses the custom Transparent UART Service UUIDs (`0e262960-...`, `0e262961-...`, `0e262962-...`). If placeholders are detected, it automatically falls back to development UUIDs (`0000ffe0-...`).
+> The laptop reads `COMMS_UUID`, `COMMS_CHAR_RX_UUID`, and `COMMS_CHAR_TX_UUID` from `backend/core/config.py`. The active configuration uses the custom Transparent UART Service UUIDs (`0e262960-...`, `0e262961-...`, `0e262962-...`). If placeholders are detected, it automatically falls back to development UUIDs (`0000ffe0-...`). Laptop display name and room can also be configured dynamically inside the **Advanced** tab and persisted to `settings.json`.
 
 ### 2.2 Device Discovery & Advertisement Rules
 The laptop's scanner discovers nearby devices **by the advertised `COMMS_UUID`**:
@@ -130,7 +130,7 @@ This implementation uses the official ESP32 BLE library included with the ESP32 
 #include <BLE2902.h>
 
 // -----------------------------------------------------------------------------
-// BLE Configuration (Must match laptop config.py / .env)
+// BLE Configuration (Must match laptop backend/core/config.py)
 // -----------------------------------------------------------------------------
 #define DEVICE_NAME            "ESP32-Reader-1"
 #define SERVICE_UUID           "0e262960-ebfc-4437-9142-ae016b51a917"
@@ -431,7 +431,7 @@ class AttendanceBleServer(
     companion object {
         private const val TAG = "AttendanceBleServer"
 
-        // Active Custom Transparent UART Service UUID configuration (matches laptop config.py / .env)
+        // Active Custom Transparent UART Service UUID configuration (matches laptop backend/core/config.py)
         val SERVICE_UUID: UUID = UUID.fromString("0e262960-ebfc-4437-9142-ae016b51a917")
         val RX_CHAR_UUID: UUID = UUID.fromString("0e262961-ebfc-4437-9142-ae016b51a917") // Laptop writes to Phone
         val TX_CHAR_UUID: UUID = UUID.fromString("0e262962-ebfc-4437-9142-ae016b51a917") // Phone notifies Laptop

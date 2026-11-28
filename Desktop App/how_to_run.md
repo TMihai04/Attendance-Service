@@ -43,30 +43,18 @@ This automatically:
 
 ---
 
-## 3. Configuration (`.env`)
+## 3. Configuration (`backend/core/config.py` & Laptop Identity Settings)
 
-A local `.env` file in the project root allows customizing ports, tokens, and BLE UUIDs without touching the codebase.
+Core protocol constants are built directly into [`backend/core/config.py`](backend/core/config.py) (no `.env` file required):
+- **`DEVICE_AUTH_TOKEN`**: `"er_secure_token_2026"` (pre-shared token matching ESP32 & Phone firmware)
+- **`ENABLE_SERIAL`**: `False` (USB serial scanning is disabled by default; pass `--serial` to enable on a run)
+- **`COMMS_UUID` / `COMMS_CHAR_RX_UUID` / `COMMS_CHAR_TX_UUID`**: Custom Transparent UART GATT UUIDs (`0e262960-...`, `0e262961-...`, `0e262962-...`)
+- **`DEFAULT_LAPTOP_NAME`**: Defaults to the machine hostname (`socket.gethostname()`), dynamically editable from **Advanced $\to$ Laptop Identity & Classroom (`Edit`)**
+- **`DEFAULT_ROOM`**: `"PR301"` initially, dynamically editable from **Advanced $\to$ Laptop Identity & Classroom (`Edit`)**
 
-If it does not already exist, create a `.env` file in the project root:
-```env
-# Pre-Shared Authentication Token (Must match ESP32 & Phone firmware)
-DEVICE_AUTH_TOKEN=er_secure_token_2026
-
-# Physical Serial / USB Connections (Defaults to false to ignore USB connections; set true or pass --serial to enable)
-ENABLE_SERIAL=false
-
-LAPTOP_NAME=Laptop-Name
-DEFAULT_ROOM=Room
-
-# Bluetooth Low Energy (BLE) Configuration
-# Active default: Custom Transparent UART GATT Service
-# COMMS_UUID=0e262960-ebfc-4437-9142-ae016b51a917
-# COMMS_CHAR_RX_UUID=0e262961-ebfc-4437-9142-ae016b51a917
-# COMMS_CHAR_TX_UUID=0e262962-ebfc-4437-9142-ae016b51a917
-
-# SQLite Database Location (Defaults to attendance.db in project root)
-# RFID_DB_PATH=attendance.db
-```
+**Runtime Paths (Source vs. Frozen Executable):**
+- When running from source, `attendance.db`, `bleak_logs.txt`, and `settings.json` are stored in the project directory.
+- When running as a frozen executable (`getattr(sys, "frozen", False)`), read-only bundle resources resolve relative to the executable / `sys._MEIPASS`, while writable data (`attendance.db`, `bleak_logs.txt`, `settings.json`) is stored under `%LOCALAPPDATA%\RFID Attendance Manager\`.
 
 ---
 
@@ -80,7 +68,7 @@ uv run main.py
 - Opens the interactive dark-themed dashboard.
 - USB serial connections (COM ports) are **ignored by default**, preventing plugged-in ESP32 devices (used for charging or flashing) from being seized or probed over serial.
 - Scans for nearby BLE devices advertising `COMMS_UUID` and lists them under **Ready to connect** until clicked (`+ Connect`) and classified into **Phones** or **ESP32s** (pausing background scans briefly while an active connect/auth handshake completes).
-- Writes detailed `bleak`, `backend.transports.ble_transport`, and `backend.transports.dispatcher` debug logs to `bleak_logs.txt` (truncated on each startup) while keeping the normal terminal uncluttered.
+- Writes detailed `bleak`, `backend.transports.ble_transport`, and `backend.transports.dispatcher` debug logs to `bleak_logs.txt` (located in the project root from source, or `%LOCALAPPDATA%\RFID Attendance Manager\bleak_logs.txt` in frozen builds, truncated on each startup) while keeping the normal terminal uncluttered.
 - Closing the GUI window exits instantly without lingering background processes.
 
 ---
@@ -91,7 +79,6 @@ By default, the desktop app runs in wireless BLE-only mode and ignores USB COM p
   ```powershell
   uv run main.py --serial
   ```
-  *(or set `ENABLE_SERIAL=true` in `.env`)*
 - To explicitly force-disable USB serial:
   ```powershell
   uv run main.py --no-serial

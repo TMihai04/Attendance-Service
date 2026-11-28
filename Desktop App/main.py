@@ -9,12 +9,27 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from backend.app import AttendanceApp, run_app_standalone
-from backend.core.config import ENABLE_SERIAL
+from backend.core.config import ENABLE_SERIAL, LOG_FILE_PATH
 from backend.ui.main_window import MainWindow
+
+_DEVNULL_STREAMS = []
+
+
+def ensure_stdio_streams() -> None:
+    """Redirects None sys.stdout/sys.stderr to os.devnull for windowed GUI builds."""
+    if sys.stdout is None:
+        out_stream = open(os.devnull, "w", encoding="utf-8")
+        _DEVNULL_STREAMS.append(out_stream)
+        sys.stdout = out_stream
+    if sys.stderr is None:
+        err_stream = open(os.devnull, "w", encoding="utf-8")
+        _DEVNULL_STREAMS.append(err_stream)
+        sys.stderr = err_stream
 
 
 def setup_logging():
-    """Configures console logging with --debug mode support and routes bleak logs to bleak_logs.txt."""
+    """Configures console logging with --debug mode support and routes bleak logs cleanly."""
+    ensure_stdio_streams()
     is_debug = "--debug" in sys.argv
     log_level = logging.DEBUG if is_debug else logging.INFO
     log_format = "%(asctime)s [%(levelname)s] (%(threadName)s) %(name)s: %(message)s" if is_debug else "[%(levelname)s] %(message)s"
@@ -31,7 +46,10 @@ def setup_logging():
         root_handler.setLevel(log_level)
 
     # Clear bleak_logs.txt on startup and write bleak + BLE transport/dispatcher debug logs there cleanly
-    bleak_log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bleak_logs.txt")
+    bleak_log_path = LOG_FILE_PATH
+    log_dir = os.path.dirname(os.path.abspath(bleak_log_path))
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
     bleak_handler = logging.FileHandler(bleak_log_path, mode="w", encoding="utf-8")
     bleak_handler.setLevel(logging.DEBUG)
     bleak_handler.setFormatter(
@@ -64,6 +82,7 @@ def setup_logging():
 
 def run_gui():
     """Boots the PySide6 desktop GUI."""
+    ensure_stdio_streams()
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName("RFID Attendance Manager")
 
@@ -79,7 +98,7 @@ def run_gui():
     if enable_serial:
         logging.info("[Hardware] USB/Serial port scanner is ENABLED.")
     else:
-        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial or set ENABLE_SERIAL=true in .env to enable.")
+        logging.info("[Hardware] USB/Serial connections are IGNORED (BLE-only mode). Pass --serial to enable.")
 
     backend_app = AttendanceApp(enable_serial=enable_serial)
     backend_app.start()
@@ -102,6 +121,7 @@ def run_gui():
 
 
 if __name__ == "__main__":
+    ensure_stdio_streams()
     setup_logging()
     if "--headless" in sys.argv:
         run_app_standalone()

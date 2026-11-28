@@ -99,6 +99,8 @@ class BLEManager:
         char_tx_uuid: Optional[str] = None,
         scan_interval: float = 3.0,
         write_response: bool = True,
+        laptop_name: Optional[str] = None,
+        current_room: Optional[str] = None,
     ):
         self.dispatcher = dispatcher
         self.event_bus = event_bus
@@ -128,7 +130,8 @@ class BLEManager:
         self.discovered_phones = self.discovered_devices
         self._logged_discovered_phones = self._logged_discovered_devices
         self.pending_phone_connections = self.pending_device_connections
-        self.current_room: str = DEFAULT_ROOM
+        self.laptop_name: str = (laptop_name or LAPTOP_NAME).strip()
+        self.current_room: str = (current_room or DEFAULT_ROOM).strip()
         self._registry_lock = threading.Lock()
         self.stop_event = threading.Event()
         self._loop_ready = threading.Event()
@@ -621,13 +624,13 @@ class BLEManager:
             # Outbound LAPTOP_ANNOUNCE (Option B: broadcast laptop name and classroom room to Phone/ESP)
             announce_payload = {
                 "action": "LAPTOP_ANNOUNCE",
-                "laptop_name": LAPTOP_NAME,
+                "laptop_name": self.laptop_name,
                 "room": self.current_room,
                 "timestamp": get_current_epoch(),
             }
             logger.info(
                 f"[BLEManager] Sending LAPTOP_ANNOUNCE to {port_label}: "
-                f"laptop='{LAPTOP_NAME}', room='{self.current_room}'"
+                f"laptop='{self.laptop_name}', room='{self.current_room}'"
             )
             await self._write_payload_async(ctx, json.dumps(announce_payload))
 
@@ -1047,9 +1050,17 @@ class BLEManager:
         """Backward-compatible alias for get_discovered_devices."""
         return self.get_discovered_devices()
 
+    def set_laptop_name(self, laptop_name: str) -> None:
+        """Updates the laptop display name sent in LAPTOP_ANNOUNCE broadcasts."""
+        clean = str(laptop_name).strip()
+        if clean:
+            self.laptop_name = clean
+
     def set_current_room(self, room: str) -> None:
         """Updates the active room sent in LAPTOP_ANNOUNCE broadcasts."""
-        self.current_room = str(room).strip()
+        clean = str(room).strip()
+        if clean:
+            self.current_room = clean
 
     # -------------------------------------------------------------------------
     # Public Unified Device Transport Interface
