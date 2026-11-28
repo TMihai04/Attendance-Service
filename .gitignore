@@ -94,3 +94,6 @@ bleak_logs.txt
 .DS_Store
 *.db
 desktop.ini
+
+# Compiler Junk
+Digital Attendance.spec
