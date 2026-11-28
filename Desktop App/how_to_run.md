@@ -1,6 +1,6 @@
 # How to Run & Environment Setup Guide
 
-This guide explains how to set up the Python environment using `uv` and `pyproject.toml`, configure environment variables, and launch the **RFID Attendance Manager** desktop application in normal, debug, and headless modes.
+This guide explains how to set up the Python environment using `uv` and `pyproject.toml`, configure environment variables, and launch the **Digital Attendance** desktop application in normal, debug, and headless modes.
 
 ---
 
@@ -54,7 +54,7 @@ Core protocol constants are built directly into [`backend/core/config.py`](backe
 
 **Runtime Paths (Source vs. Frozen Executable):**
 - When running from source, `attendance.db`, `bleak_logs.txt`, and `settings.json` are stored in the project directory.
-- When running as a frozen executable (`getattr(sys, "frozen", False)`), read-only bundle resources (such as `assets/app.ico` for the window and Windows taskbar icon) resolve relative to the executable / `sys._MEIPASS`, while writable data (`attendance.db`, `bleak_logs.txt`, `settings.json`) is stored under `%LOCALAPPDATA%\RFID Attendance Manager\`.
+- When running as a frozen executable (`getattr(sys, "frozen", False)`), read-only bundle resources (such as `assets/app.ico` for the window and Windows taskbar icon) resolve relative to the executable / `sys._MEIPASS`, while writable data (`attendance.db`, `bleak_logs.txt`, `settings.json`) is stored under `%LOCALAPPDATA%\Digital Attendance\`.
 
 ---
 
@@ -68,7 +68,7 @@ uv run main.py
 - Opens the interactive dark-themed dashboard.
 - USB serial connections (COM ports) are **ignored by default**, preventing plugged-in ESP32 devices (used for charging or flashing) from being seized or probed over serial.
 - Scans for nearby BLE devices advertising `COMMS_UUID` and lists them under **Ready to connect** until clicked (`+ Connect`) and classified into **Phones** or **ESP32s** (pausing background scans briefly while an active connect/auth handshake completes).
-- Writes detailed `bleak`, `backend.transports.ble_transport`, and `backend.transports.dispatcher` debug logs to `bleak_logs.txt` (located in the project root from source, or `%LOCALAPPDATA%\RFID Attendance Manager\bleak_logs.txt` in frozen builds, truncated on each startup) while keeping the normal terminal uncluttered.
+- Writes detailed `bleak`, `backend.transports.ble_transport`, and `backend.transports.dispatcher` debug logs to `bleak_logs.txt` (located in the project root from source, or `%LOCALAPPDATA%\Digital Attendance\bleak_logs.txt` in frozen builds, truncated on each startup) while keeping the normal terminal uncluttered.
 - Closing the GUI window exits instantly without lingering background processes.
 
 ---

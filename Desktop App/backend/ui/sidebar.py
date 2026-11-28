@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend.core.config import APP_NAME
 from backend.ui.styles import (
     COLOR_ACCENT_GREEN,
     COLOR_ACCENT_RED,
@@ -29,7 +30,7 @@ from backend.ui.styles import (
 class SidebarWidget(QWidget):
     """
     Permanent left sidebar hosting:
-    1. Branding Header (RFID Attendance v1.0)
+    1. Branding Header (Digital Attendance v1.0)
     2. Vertical Navigation Menu (Main, Classes, Sessions, Students, Attendance)
     3. Target Session Quick-Switcher Card with dropdown
     4. Hardware Connection Status Badges (ESP32 and Phone)
@@ -62,8 +63,8 @@ class SidebarWidget(QWidget):
         header_layout = QHBoxLayout()
         header_layout.setSpacing(8)
 
-        title_label = QLabel("RFID Attendance")
-        title_label.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
+        self.title_label = QLabel(APP_NAME)
+        self.title_label.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {COLOR_TEXT_PRIMARY}; border: none; background: transparent;")
 
         badge_label = QLabel("v1.0")
         badge_label.setStyleSheet("""
@@ -76,7 +77,7 @@ class SidebarWidget(QWidget):
             border: none;
         """)
 
-        header_layout.addWidget(title_label)
+        header_layout.addWidget(self.title_label)
         header_layout.addWidget(badge_label)
         header_layout.addStretch()
         main_layout.addLayout(header_layout)

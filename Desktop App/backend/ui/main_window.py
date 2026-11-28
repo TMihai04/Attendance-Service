@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from backend.app import AttendanceApp
-from backend.core.config import get_app_icon_path
+from backend.core.config import APP_NAME, get_app_icon_path
 from backend.core.events import (
     DeviceConnectionEvent,
     EspDiscoveryUpdatedEvent,
@@ -64,7 +64,7 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.app = app
 
-        self.setWindowTitle("RFID Attendance Manager")
+        self.setWindowTitle(APP_NAME)
         if self.windowIcon().isNull():
             icon_path = get_app_icon_path()
             if icon_path:

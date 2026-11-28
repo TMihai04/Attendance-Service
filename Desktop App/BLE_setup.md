@@ -1,6 +1,6 @@
 # Bluetooth Low Energy (BLE) Device Setup & Implementation Guide
 
-This guide provides the complete specification and implementation reference for enabling wireless Bluetooth Low Energy (BLE) communication with the **RFID Attendance Manager Laptop Application** (`main.py` / `backend/app.py`).
+This guide provides the complete specification and implementation reference for enabling wireless Bluetooth Low Energy (BLE) communication with the **Digital Attendance Laptop Application** (`main.py` / `backend/app.py`).
 
 It covers:
 1. **Architecture & BLE Topology**: How devices discover, connect, and negotiate bandwidth.

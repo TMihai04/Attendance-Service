@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
-APP_NAME = "RFID Attendance Manager"
-APP_USER_MODEL_ID = "ER.RFIDAttendanceManager.Desktop.1"
+APP_NAME = "Digital Attendance"
+APP_USER_MODEL_ID = "ER.DigitalAttendance.Desktop.1"
 APP_ICON_REL_PATH = "assets/app.ico"
 
 
@@ -24,7 +24,7 @@ def get_runtime_paths(
     - When frozen (PyInstaller):
       * bundle_dir -> sys._MEIPASS (or executable dir)
       * exec_dir   -> sys.executable parent
-      * data_dir   -> %LOCALAPPDATA%/RFID Attendance Manager
+      * data_dir   -> %LOCALAPPDATA%/Digital Attendance
     - When running from source:
       * all paths point to the Desktop App project root.
     """
