@@ -5,7 +5,9 @@ import os
 from typing import Optional
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from backend.app import AttendanceApp
+from backend.core.config import get_app_icon_path
 from backend.core.events import (
     DeviceConnectionEvent,
     EspDiscoveryUpdatedEvent,
@@ -62,6 +65,15 @@ class MainWindow(QMainWindow):
         self.app = app
 
         self.setWindowTitle("RFID Attendance Manager")
+        if self.windowIcon().isNull():
+            icon_path = get_app_icon_path()
+            if icon_path:
+                icon = QIcon(str(icon_path))
+                if not icon.isNull():
+                    self.setWindowIcon(icon)
+                    qt_app = QApplication.instance()
+                    if qt_app and qt_app.windowIcon().isNull():
+                        qt_app.setWindowIcon(icon)
         self.resize(1280, 800)
         self.setMinimumSize(1080, 700)
         self.setStyleSheet(DARK_THEME_QSS)

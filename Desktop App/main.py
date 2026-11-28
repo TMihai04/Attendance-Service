@@ -1,15 +1,23 @@
 """Application entrypoint for RFID Attendance System (GUI and Headless modes)."""
 
+import ctypes
 import logging
 import os
 import sys
 
 import signal
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from backend.app import AttendanceApp, run_app_standalone
-from backend.core.config import ENABLE_SERIAL, LOG_FILE_PATH
+from backend.core.config import (
+    APP_NAME,
+    APP_USER_MODEL_ID,
+    ENABLE_SERIAL,
+    LOG_FILE_PATH,
+    get_app_icon_path,
+)
 from backend.ui.main_window import MainWindow
 
 _DEVNULL_STREAMS = []
@@ -80,11 +88,33 @@ def setup_logging():
         logging.info("--- DEBUG MODE ACTIVATED (live terminal logging enabled) ---")
 
 
+def set_windows_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> None:
+    """Registers an explicit Windows AppUserModelID so the taskbar uses the app's own icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception as exc:
+        logging.debug(f"[Startup] Could not set Windows AppUserModelID: {exc}")
+
+
+def load_app_icon() -> QIcon:
+    """Loads the application icon from assets/app.ico if present."""
+    icon_path = get_app_icon_path()
+    return QIcon(str(icon_path)) if icon_path else QIcon()
+
+
 def run_gui():
     """Boots the PySide6 desktop GUI."""
     ensure_stdio_streams()
+    # Must run before QApplication so Windows associates the taskbar entry with our AppUserModelID.
+    set_windows_app_user_model_id()
+
     qt_app = QApplication(sys.argv)
-    qt_app.setApplicationName("RFID Attendance Manager")
+    qt_app.setApplicationName(APP_NAME)
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        qt_app.setWindowIcon(app_icon)
 
     is_serial_cli = "--serial" in sys.argv
     is_no_serial_cli = "--no-serial" in sys.argv

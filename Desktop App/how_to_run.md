@@ -54,7 +54,7 @@ Core protocol constants are built directly into [`backend/core/config.py`](backe
 
 **Runtime Paths (Source vs. Frozen Executable):**
 - When running from source, `attendance.db`, `bleak_logs.txt`, and `settings.json` are stored in the project directory.
-- When running as a frozen executable (`getattr(sys, "frozen", False)`), read-only bundle resources resolve relative to the executable / `sys._MEIPASS`, while writable data (`attendance.db`, `bleak_logs.txt`, `settings.json`) is stored under `%LOCALAPPDATA%\RFID Attendance Manager\`.
+- When running as a frozen executable (`getattr(sys, "frozen", False)`), read-only bundle resources (such as `assets/app.ico` for the window and Windows taskbar icon) resolve relative to the executable / `sys._MEIPASS`, while writable data (`attendance.db`, `bleak_logs.txt`, `settings.json`) is stored under `%LOCALAPPDATA%\RFID Attendance Manager\`.
 
 ---
 

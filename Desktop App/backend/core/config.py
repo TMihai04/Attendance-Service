@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 APP_NAME = "RFID Attendance Manager"
+APP_USER_MODEL_ID = "ER.RFIDAttendanceManager.Desktop.1"
+APP_ICON_REL_PATH = "assets/app.ico"
 
 
 def get_runtime_paths(
@@ -58,6 +60,12 @@ def resolve_resource_path(relative_path: str) -> Path:
     if exec_candidate.exists():
         return exec_candidate
     return BUNDLE_DIR / relative_path
+
+
+def get_app_icon_path() -> Optional[Path]:
+    """Returns the resolved path to assets/app.ico if present, else None."""
+    icon_path = resolve_resource_path(APP_ICON_REL_PATH)
+    return icon_path if icon_path.is_file() else None
 
 
 DEFAULT_DB_PATH = str(DATA_DIR / "attendance.db")
